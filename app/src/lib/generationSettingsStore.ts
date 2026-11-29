@@ -36,6 +36,7 @@ const MANAGED_SETTINGS: ReadonlyArray<
   readonly [relPath: string, legacyKey: string]
 > = [
   ["settings/appearance.v1.json", "ultragamestudio.appearance.v1"],
+  ["settings/temporaryChat.v1.json", "ultragamestudio.temporaryChat.v1"],
   ["settings/imageGeneration.v1.json", "ultragamestudio.imageGeneration.v1"],
   ["settings/visionModel.v1.json", "ultragamestudio.visionModel.v1"],
   ["settings/videoGeneration.v1.json", "ultragamestudio.videoGeneration.v1"],
@@ -68,7 +69,7 @@ const MANAGED_SETTINGS: ReadonlyArray<
 const cache = new Map<string, string>();
 const profileRegistry = new Set<string>();
 let diskReady = false;
-const pendingDiskWrites = new Set<Promise<void>>();
+const pendingDiskWrites = new Map<string, Promise<void>>();
 
 function normalizeProfileId(
   profileId: string | null | undefined,
@@ -261,7 +262,10 @@ function diskWriteSoon(
   json: string,
   profileId: string | null = null,
 ): void {
-  const task = (async (): Promise<void> => {
+  const key = isRemoteSettingsProfile(profileId) ? `${profileId}\0${relPath}` : relPath;
+  // Rapid edits to one settings file must reach disk in the same order.
+  const previous = pendingDiskWrites.get(key) ?? Promise.resolve();
+  const task = previous.then(async () => {
     if (isRemoteSettingsProfile(profileId)) {
       try {
         const client = await remoteRunnerClientForProfile(profileId);
@@ -278,9 +282,11 @@ function diskWriteSoon(
     } catch (err) {
       console.error("[generationSettings] disk write failed", relPath, err);
     }
-  })();
-  pendingDiskWrites.add(task);
-  void task.finally(() => pendingDiskWrites.delete(task));
+  });
+  pendingDiskWrites.set(key, task);
+  void task.finally(() => {
+    if (pendingDiskWrites.get(key) === task) pendingDiskWrites.delete(key);
+  });
 }
 
 /**
@@ -418,7 +424,7 @@ export function writeSettingsRaw(
  * the app exits).
  */
 export async function flushGenerationSettings(): Promise<void> {
-  const inFlight = [...pendingDiskWrites];
+  const inFlight = [...pendingDiskWrites.values()];
   if (inFlight.length === 0) return;
   await Promise.all(inFlight);
 }

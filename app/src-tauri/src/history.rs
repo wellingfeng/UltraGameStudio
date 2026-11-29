@@ -507,14 +507,22 @@ fn reject_chunk_redirects(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn read_chunk_file(path: &Path, hash: &str) -> Result<Option<String>, String> {
-    use std::io::Read;
     reject_chunk_redirects(path)?;
-    let parents = match history_journal::history_journal_safety::lock_parents(path) {
-        Ok(parents) => parents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("读取分块目录失败: {error}")),
-    };
-    let mut file = match history_journal::history_journal_safety::open_bound(path, &parents) {
+    let Some(parents) = lock_chunk_parents(path)? else { return Ok(None) };
+    read_chunk_file_bound(path, hash, &parents)
+}
+
+fn lock_chunk_parents(path: &Path) -> Result<Option<Vec<fs::File>>, String> {
+    match history_journal::history_journal_safety::lock_parents(path) {
+        Ok(parents) => Ok(Some(parents)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("读取分块目录失败: {error}")),
+    }
+}
+
+fn read_chunk_file_bound(path: &Path, hash: &str, parents: &[fs::File]) -> Result<Option<String>, String> {
+    use std::io::Read;
+    let mut file = match history_journal::history_journal_safety::open_bound(path, parents) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("打开分块失败: {error}")),
@@ -624,10 +632,35 @@ pub async fn history_read_chunks(rel_paths: Vec<String>) -> Result<Vec<Option<St
 }
 
 fn history_read_chunks_at(root: &Path, rel_paths: &[String]) -> Result<Vec<Option<String>>, String> {
-    if rel_paths.len() > 16 || rel_paths.iter().any(|path| chunk_hash(path).is_none()) {
+    if rel_paths.len() > 16 {
         return Err("HISTORY_CHUNK_REFERENCE_INVALID".into());
     }
-    rel_paths.iter().map(|path| history_read_at(root, path)).collect()
+    let chunks = rel_paths.iter().map(|path| {
+        let hash = chunk_hash(path).filter(|_| path.ends_with(".json"))
+            .ok_or("HISTORY_CHUNK_REFERENCE_INVALID")?;
+        Ok((safe_join(root, path)?, hash))
+    }).collect::<Result<Vec<_>, String>>()?;
+    let _namespace = HISTORY_NAMESPACE.read().map_err(|_| "history namespace poisoned")?;
+    #[cfg(windows)]
+    let mut locked_dir = None;
+    chunks.iter().map(|(path, hash)| {
+        let _lane = history_lane(path)?;
+        #[cfg(windows)]
+        {
+            let dir = path.parent().ok_or("HISTORY_CHUNK_REFERENCE_INVALID")?;
+            // Relative opens validate each file. Keep the checked ancestors
+            // bound for adjacent files in the same directory.
+            if locked_dir.as_ref().is_none_or(|(last, _)| *last != dir) {
+                locked_dir = Some((dir, lock_chunk_parents(path)?));
+            }
+            match &locked_dir {
+                Some((_, Some(parents))) => read_chunk_file_bound(path, hash, parents),
+                _ => Ok(None),
+            }
+        }
+        #[cfg(not(windows))]
+        read_chunk_file(path, hash)
+    }).collect()
 }
 
 pub(crate) fn history_read_at(root: &Path, rel_path: &str) -> Result<Option<String>, String> {

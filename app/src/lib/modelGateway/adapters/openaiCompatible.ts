@@ -6,6 +6,7 @@ import {
   type ModelUsageReport,
 } from '@/lib/usageMeter';
 import { canUseProviderDirectTransport } from '@/lib/apiConfig';
+import { delay } from '@/runtime/concurrency';
 
 export async function completeOpenAICompatible(
   request: GatewayTextRequest,
@@ -22,22 +23,33 @@ export async function completeOpenAICompatible(
     'content-type': 'application/json',
   };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-  let res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(openAICompatibleBody(request, model, true)),
-    signal: request.signal,
-  });
+  const retryDelays = /^https:\/\/generativelanguage\.googleapis\.com(?::443)?\//i.test(endpoint)
+    ? [1000, 2000]
+    : [];
 
+  const send = async (includeUsage: boolean): Promise<Response> => {
+    const init = {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(openAICompatibleBody(request, model, includeUsage)),
+      signal: request.signal,
+    };
+    let response = await fetch(endpoint, init);
+    for (const delayMs of retryDelays) {
+      if (response.status !== 503 || response.headers.has('retry-after')) break;
+      await response.body?.cancel().catch(() => undefined);
+      await delay(delayMs);
+      request.signal?.throwIfAborted();
+      response = await fetch(endpoint, init);
+    }
+    return response;
+  };
+
+  let res = await send(true);
   if (!res.ok || !res.body) {
     const detail = await safeText(res);
     if (shouldRetryWithoutStreamUsage(res.status, detail)) {
-      res = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(openAICompatibleBody(request, model, false)),
-        signal: request.signal,
-      });
+      res = await send(false);
       if (res.ok && res.body) {
         return readOpenAICompatibleResponse(res, request);
       }
@@ -136,18 +148,21 @@ async function readOpenAICompatibleStream(
           choices?: Array<OpenAIChoice>;
           usage?: unknown;
         };
-        usage = mergeUsageReports(usage, usageReportFromOpenAI(evt.usage));
+        const report = usageReportFromOpenAI(evt.usage);
         const reason = evt.choices?.[0]?.finish_reason;
         if (typeof reason === 'string') {
           finishReason = reason;
         }
         full = appendOpenAIText(full, evt.choices?.[0], request);
+        if (report) {
+          usage = mergeUsageReports(usage, report);
+          if (usage) request.onUsage?.(usage);
+        }
       } catch {
         /* ignore malformed keep-alive lines */
       }
     }
   }
-  if (usage) request.onUsage?.(usage);
   if (!full.trim() && finishReason === 'content_filter') {
     throw new Error('模型返回空内容：响应被内容安全过滤器拦截。');
   }

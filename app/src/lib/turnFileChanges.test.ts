@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { collectSessionEditedFiles, collectSessionFileChanges, collectTurnFileChanges, supportsNativeFileChanges } from './turnFileChanges';
 import { encodeToolPatch } from '@/components/ai/lib/toolEvent';
 import { extractSessionFiles } from './sessionFiles';
@@ -13,6 +13,21 @@ const snapshot: WorkspaceChanges = {
 };
 
 describe('turn file changes', () => {
+  it('reuses a completed message’s file changes even when its trace exceeds the text cache', () => {
+    const patch = encodeToolPatch({ id: 'large-edit', name: 'Edit', status: 'done',
+      args: { file_path: 'src/App.ts' }, result: 'x'.repeat(1_000_000) });
+    const finished = { ...message(patch), completedAt: 2 };
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      expect(collectSessionFileChanges([finished])?.files[0]?.path).toBe('src/App.ts');
+      expect(collectTurnFileChanges([finished])?.files[0]?.path).toBe('src/App.ts');
+      expect(parse.mock.calls.filter(([input]) => input.includes('large-edit'))).toHaveLength(1);
+      finished.text = encodeToolPatch({ id: 'revised-edit', name: 'Edit', status: 'done',
+        args: { file_path: 'src/Updated.ts' } });
+      expect(collectSessionFileChanges([finished])?.files[0]?.path).toBe('src/Updated.ts');
+    } finally { parse.mockRestore(); }
+  });
+
   it('derives sidebar membership from saved turn totals while retaining activity metadata', () => {
     const messages: Message[] = [
       { id: 'u', role: 'user', text: 'edit', createdAt: 1 },

@@ -622,6 +622,16 @@ export async function listZcodeModels(cwd: string, cliCommand?: string): Promise
   return invoke<CodexCatalogModel[]>('list_zcode_models', { cwd, cliCommand: cliCommand ?? null });
 }
 
+export async function listGeminiAccountModels(): Promise<string[]> {
+  if (!tauriAvailable()) throw new Error('NO_BACKEND');
+  return (await getInvoke())<string[]>('list_gemini_account_models');
+}
+
+export async function openGeminiAccountLogin(): Promise<boolean> {
+  if (!tauriAvailable()) throw new Error('NO_BACKEND');
+  return (await getInvoke())<boolean>('open_gemini_account_login');
+}
+
 export async function listCodexModels(cliCommand?: string): Promise<CodexCatalogModel[]> {
   if (!tauriAvailable()) throw new Error('NO_BACKEND');
   const invoke = await getInvoke();

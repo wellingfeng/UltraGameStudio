@@ -13,6 +13,7 @@ import { PersistenceQueue } from './persistenceQueue';
 import { serializeHistory } from './serialization';
 import { sessionDelta } from './sessionDelta';
 import { estimateRetainedHistoryBytes } from './payloadBudget';
+import { inertJsonEqual } from './inertJsonEqual';
 import { hydrateSessionPayload, splitSessionPayload } from './chunkedSession';
 import {
   deriveWorkspaceId,
@@ -292,14 +293,36 @@ async function readSessionForGeneration(workspaceId: string, sessionId: string):
 // them, but the Rust backend's serde validator rejects the escape with
 // "unexpected end of hex escape", which aborts the whole history load. Replace
 // any unpaired surrogate with U+FFFD so every payload round-trips cleanly.
+// Ordering tokens only: producers keep their payloads in the existing bounded
+// write queue. Track actual serializer/IO lifetimes, not the size of a patch
+// that may expand to include old messages or run outputs when it executes.
+const activeJsonWrites = new Set<Promise<void>>();
 async function writeJson(relPath: string, value: unknown, streamCheckpoint = false): Promise<void> {
-  await serializeHistory(value, { relPath, onSerialized: async (json) => {
-    if (tauriAvailable()) {
-      await command<void>('history_write_json', { relPath, json, streamCheckpoint });
-      return;
-    }
-    localSet(FALLBACK_PREFIX + relPath, json);
-  } });
+  for (;;) {
+    let writing = false;
+    const attempt = serializeHistory(value, { relPath, onSerialized: async (json) => {
+      writing = true;
+      if (tauriAvailable()) {
+        await command<void>('history_write_json', { relPath, json, streamCheckpoint });
+        return;
+      }
+      localSet(FALLBACK_PREFIX + relPath, json);
+    } });
+    // Failure is still owned by its producer/flush. Other writers wait only
+    // for released permits; they must not consume or retry its IO failure.
+    const settled = attempt.then(() => {}, () => {});
+    activeJsonWrites.add(settled);
+    try { await attempt; return; }
+    catch (error) {
+      activeJsonWrites.delete(settled);
+      const reason = error instanceof Error ? error.message : String(error);
+      if (writing || reason !== 'HISTORY_SERIALIZATION_BYTES_FULL' || !activeJsonWrites.size) throw error;
+      // Remove ourselves BEFORE taking the fence. Waiting attempts hold no
+      // permits/tokens, so they cannot form a cycle or block a small sibling.
+      // A payload that fails alone still reaches the existing chunk fallback.
+      await Promise.all([...activeJsonWrites]);
+    } finally { activeJsonWrites.delete(settled); }
+  }
 }
 
 async function removePath(relPath: string, soft = true): Promise<void> {
@@ -1285,7 +1308,7 @@ async function createSessionInternal(
   input: SessionCreateInput,
 ): Promise<SessionRecord> {
   const ts = now();
-  const messages = input.messages ?? [];
+  const messages = uniqueSessionMessages(input.messages ?? []);
   const title = input.title ?? titleFromMessages(messages);
   const record: SessionRecord = {
     id: input.id ?? randomId(),
@@ -1325,9 +1348,9 @@ async function updateSessionInternal(
   const incomingMessages = patch.messages && removedIds
     ? patch.messages.filter((message) => !removedIds.has(message.id))
     : patch.messages;
-  const messages = incomingMessages
+  const messages = uniqueSessionMessages(incomingMessages
     ? patch.mergeMessages ? mergePersistedMessages(current.messages, incomingMessages) : incomingMessages
-    : current.messages;
+    : current.messages);
   const updatedAt = patch.preserveUpdatedAt
     ? current.updatedAt
     : patch.messages
@@ -1350,6 +1373,22 @@ async function updateSessionInternal(
   return writeSessionInternal(next, patch.streamCheckpoint === true, current, patch.terminalStatusOnly === true);
 }
 
+function persistedMessageFreshness(message: Message): number {
+  return Math.max(message.editedAt ?? 0, message.streamUpdatedAt ?? 0, message.completedAt ?? message.createdAt);
+}
+
+/** Preserve the first position and keep the freshest copy of a repeated ID. */
+function uniqueSessionMessages(messages: Message[]): Message[] {
+  const byId = new Map<string, Message>();
+  for (const message of messages) {
+    const first = byId.get(message.id);
+    if (!first || persistedMessageFreshness(message) > persistedMessageFreshness(first)) {
+      byId.set(message.id, message);
+    }
+  }
+  return byId.size === messages.length ? messages : [...byId.values()];
+}
+
 /** Only upsertMessage advances host-owned learning metadata on an existing id. */
 function mergePersistedMessages(current: Message[], updates: Message[]): Message[] {
   const merged = [...current];
@@ -1358,8 +1397,7 @@ function mergePersistedMessages(current: Message[], updates: Message[]): Message
     const index = merged.findIndex((message) => message.id === update.id);
     if (index >= 0) {
       const saved = merged[index];
-      const freshness = (message: Message) => Math.max(message.editedAt ?? 0, message.streamUpdatedAt ?? 0, message.completedAt ?? message.createdAt);
-      const newer = freshness(saved) > freshness(update) ? saved : update;
+      const newer = persistedMessageFreshness(saved) > persistedMessageFreshness(update) ? saved : update;
       // Preserve immutable old messages so a full UI snapshot sends only deltas.
       if (newer === saved) { anchor = index; continue; }
       merged[index] = { ...saved, ...newer,
@@ -1383,6 +1421,7 @@ async function appendMessageInternal(
 ): Promise<void> {
   const current = await getSessionInternal(workspaceId, sessionId);
   if (!current) return;
+  if (current.messages.some((message) => message.id === msg.id)) return;
   const messages = [...current.messages, msg];
   await updateSessionInternal(workspaceId, sessionId, {
     messages,
@@ -1590,10 +1629,15 @@ export const historyStore: HistoryStore = {
   },
 
   getSession(workspaceId, sessionId) {
-    // Preserve read-after-write ordering for this session without blocking on
-    // unrelated streaming checkpoints or cold loads.
-    return writeQueue.enqueue(afterOriginCaptures(() => getSessionInternal(workspaceId, sessionId)),
-      { workspaceId, sessionId }, JSON.stringify([workspaceId, sessionId]));
+    // The session lane orders this read after its writes. Origin captures
+    // fence mutations that could replace a record, so view reads can proceed.
+    return writeQueue.enqueue(async () => {
+      const record = await getSessionInternal(workspaceId, sessionId);
+      if (!record) return null;
+      // Keep the original baseline in the cache until a write repairs the disk.
+      const messages = uniqueSessionMessages(record.messages);
+      return messages === record.messages ? record : { ...record, messages };
+    }, { workspaceId, sessionId }, JSON.stringify([workspaceId, sessionId]));
   },
 
   getSessionComposerDraft(workspaceId, sessionId) {
@@ -1642,12 +1686,93 @@ export const historyStore: HistoryStore = {
   },
 
   updateSessionIfGeneration(workspaceId, sessionId, origin, patch, reconciliation, options) {
+    let nextPatch = patch;
+    let compactReconciliation: { originMessageIds: string[]; snapshot?: SessionFinalReconciliation['snapshot'] } | undefined;
+    if (reconciliation) {
+      try {
+        // These are separately bounded inert source graphs, not one JSON wire
+        // payload. Validate both before comparing any bytes or admitting work.
+        estimateRetainedHistoryBytes(patch);
+        estimateRetainedHistoryBytes(reconciliation);
+        // Admission checks JSON-visible data, not inherited method lookups or
+        // nonenumerable record fields. Read only the validated own data here.
+        const ownField = (record: object, key: string): unknown => {
+          const descriptor = Object.getOwnPropertyDescriptor(record, key);
+          if (!descriptor) return undefined;
+          if (!descriptor.enumerable || !('value' in descriptor)) throw new Error('HISTORY_PAYLOAD_UNSUPPORTED');
+          return descriptor.value;
+        };
+        const messageId = (message: Message): string => {
+          if (!message || typeof message !== 'object') throw new Error('HISTORY_PAYLOAD_UNSUPPORTED');
+          const id = ownField(message, 'id');
+          if (typeof id !== 'string') throw new Error('HISTORY_PAYLOAD_UNSUPPORTED');
+          return id;
+        };
+        const originMessages = ownField(reconciliation, 'originMessages');
+        if (!Array.isArray(originMessages)) throw new Error('HISTORY_PAYLOAD_UNSUPPORTED');
+        const initial = new Map<string, Message>();
+        const originLength = Object.getOwnPropertyDescriptor(originMessages, 'length')!.value;
+        for (let i = 0; i < originLength; i++) {
+          const message = Object.getOwnPropertyDescriptor(originMessages, String(i))?.value as Message;
+          initial.set(messageId(message), message);
+        }
+        const incoming = ownField(patch, 'messages');
+        if (incoming !== undefined && !Array.isArray(incoming)) throw new Error('HISTORY_PAYLOAD_UNSUPPORTED');
+        const messages: Message[] | undefined = incoming === undefined ? undefined : [];
+        const originMessageIds: string[] = [];
+        // A repeated ID may point to one large original object. Cache bounded
+        // key references across comparisons, never serialized text or values.
+        const comparisonKeys = new WeakMap<object, string[]>();
+        if (Array.isArray(incoming)) {
+          const length = Object.getOwnPropertyDescriptor(incoming, 'length')!.value;
+          for (let i = 0; i < length; i++) {
+            const descriptor = Object.getOwnPropertyDescriptor(incoming, String(i));
+            if (!descriptor) continue;
+            const message = descriptor.value as Message;
+            const id = messageId(message);
+            const before = initial.get(id);
+            if (before && inertJsonEqual(before, message, comparisonKeys)) continue;
+            Object.defineProperty(messages, String(messages!.length), { value: message, enumerable: true, configurable: true, writable: true });
+            if (initial.has(id)) Object.defineProperty(originMessageIds, String(originMessageIds.length), {
+              value: id, enumerable: true, configurable: true, writable: true,
+            });
+          }
+        }
+        // Project only validated JSON-visible data; spread also invokes symbol getters.
+        nextPatch = {};
+        for (const key in patch) {
+          const descriptor = Object.getOwnPropertyDescriptor(patch, key);
+          if (!descriptor || !descriptor.enumerable) continue;
+          if (!('value' in descriptor)) throw new Error('HISTORY_PAYLOAD_UNSUPPORTED');
+          Object.defineProperty(nextPatch, key, {
+            value: descriptor.value, enumerable: true, configurable: true, writable: true,
+          });
+        }
+        Object.defineProperty(nextPatch, 'messages', {
+          value: messages, enumerable: true, configurable: true, writable: true,
+        });
+        // Retain IDs only for changed historical messages. Presence is still
+        // checked against the authoritative incarnation INSIDE the write lane.
+        const snapshot = ownField(reconciliation, 'snapshot') as SessionFinalReconciliation['snapshot'];
+        compactReconciliation = { originMessageIds, ...(snapshot ? { snapshot } : {}) };
+      } catch (error) {
+        return writeQueue.rejectAdmission(error);
+      }
+    }
     // Every captured inert value is byte-admitted. No opaque payload callback,
     // no coalescing through a generation check, and no unbounded tombstone map.
     const payload = { workspaceId, sessionId,
       origin: { generation: origin.generation, createdAt: origin.createdAt, sourceFingerprint: origin.sourceFingerprint },
-      patch, reconciliation };
-    return writeQueue.enqueue(afterOriginCaptures(async (request: typeof payload) => {
+      patch: nextPatch, reconciliation: compactReconciliation };
+    // Snapshot the same bounded capture fence without Array.prototype method
+    // or iterator lookup on this synchronous preparation boundary.
+    let originFence: Promise<void> | undefined;
+    originCaptures.forEach(({ completion }) => {
+      const prior = originFence;
+      originFence = prior ? prior.then(() => completion) : completion;
+    });
+    return writeQueue.enqueue(async (request: typeof payload) => {
+      if (originFence) await originFence;
       // Maintenance may move/remove records behind a hydrated cache. The
       // persisted incarnation, not an LRU entry, is the authority for CAS.
       const current = await readSessionForGeneration(request.workspaceId, request.sessionId);
@@ -1657,10 +1782,10 @@ export const historyStore: HistoryStore = {
       rememberSessionRecord(current);
       let nextPatch = request.patch;
       if (request.reconciliation) {
-        const initial = new Map(request.reconciliation.originMessages.map((message) => [message.id, message]));
+        const initial = new Set(request.reconciliation.originMessageIds);
         const liveIds = new Set(current.messages.map((message) => message.id));
         const messages = request.patch.messages?.filter((message) => !initial.has(message.id) ||
-          liveIds.has(message.id) && JSON.stringify(initial.get(message.id)) !== JSON.stringify(message));
+          liveIds.has(message.id));
         const snapshot = request.reconciliation.snapshot;
         nextPatch = { ...request.patch, messages };
         if (snapshot) {
@@ -1674,7 +1799,7 @@ export const historyStore: HistoryStore = {
       }
       const record = await updateSessionInternal(request.workspaceId, request.sessionId, nextPatch);
       return { record, messages: nextPatch.messages ?? [] };
-    }), payload, JSON.stringify([workspaceId, sessionId]), undefined, true, options?.terminal);
+    }, payload, JSON.stringify([workspaceId, sessionId]), undefined, true, options?.terminal);
   },
 
   clearScheduledTaskHistory(workspaceId, sessionId, extraMessageIds) {

@@ -68,6 +68,16 @@ export type ProviderKind =
   | 'grok';
 export type ProviderTransport = 'direct' | 'cli';
 
+export const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
+
+export function usesGeminiGoogleAccount(provider: {
+  kind?: string;
+  apiKey?: string;
+  baseUrl?: string;
+}): boolean {
+  return provider.kind === 'gemini' && !provider.apiKey?.trim() && !provider.baseUrl?.trim();
+}
+
 /** One locally stored provider configuration. */
 export interface Provider {
   /** Stable local id (uuid). */
@@ -698,7 +708,7 @@ function providerTransport(provider: Provider): GatewayTransport {
   // Normalize first so legacy records without an explicit transport keep their
   // per-kind default (anthropic -> direct, codex/gemini -> cli).
   const transport = normalizeProviderTransport(provider.kind, provider.transport);
-  if (transport === 'cli') return 'cli';
+  if (usesGeminiGoogleAccount(provider) || transport === 'cli') return 'cli';
   // Direct: Anthropic speaks the Anthropic API; codex/gemini custom relays speak
   // the OpenAI-compatible API. This lets a browser-only build reach a local or
   // hosted OpenAI-style proxy without a desktop CLI.
@@ -712,6 +722,9 @@ function providerToGatewayProvider(provider: Provider): GatewayProvider {
     : undefined;
   const transport = providerTransport(provider);
   const adapter = providerAdapter(provider);
+  const baseUrl = provider.kind === 'gemini' && provider.apiKey.trim() && !provider.baseUrl.trim()
+    ? GEMINI_API_BASE_URL
+    : provider.baseUrl;
   return {
     id: provider.id,
     kind: provider.kind,
@@ -722,12 +735,12 @@ function providerToGatewayProvider(provider: Provider): GatewayProvider {
         id: 'default',
         name: model ?? 'Default',
         apiKey: provider.apiKey,
-        baseUrl: provider.baseUrl,
+        baseUrl,
         model,
         models,
         route: {
           transport,
-          baseUrl: provider.baseUrl,
+          baseUrl,
           model,
           models,
         },
@@ -955,7 +968,8 @@ export function getProviderRuntimeInfo(
   options: { canUseCliFallback?: boolean } = {},
 ): ProviderRuntimeInfo {
   const kind = normalizeProviderKind(provider.kind);
-  const transport = normalizeProviderTransport(kind, provider.transport);
+  const googleAccount = usesGeminiGoogleAccount(provider);
+  const transport = googleAccount ? 'cli' : normalizeProviderTransport(kind, provider.transport);
   const hasApiKey = provider.apiKey.trim().length > 0;
   const hasBaseUrl = provider.baseUrl.trim().length > 0;
   const baseUrlValid = isProviderBaseUrlValid(provider.baseUrl);
@@ -963,7 +977,7 @@ export function getProviderRuntimeInfo(
     provider.apiKey,
     provider.baseUrl,
   );
-  const canUseCliFallback = options.canUseCliFallback === true;
+  const canUseCliFallback = googleAccount ? tauriAvailable() : options.canUseCliFallback === true;
   // Direct transport is available to any kind now: Anthropic speaks the
   // Anthropic API, codex/gemini custom relays speak the OpenAI-compatible API.
   // A CLI-only environment still falls back to the local CLI when reachable.

@@ -1,13 +1,30 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { loadThinkingLevelsEnabled } from '@/lib/composerStorage';
+import { t } from '@/lib/i18n';
+import { THINKING_LEVEL_DEFAULT_ID, thinkingLevelLabelKey } from '@/lib/thinkingLevels';
+import {
+  loadTemporaryChatModels,
+  loadTemporaryChatSettings,
+  TEMPORARY_CHAT_SETTINGS_CHANGED,
+  temporaryChatModelIndex,
+  temporaryChatThinking,
+  temporaryChatThinkingOptions,
+  temporaryChatThinkingSource,
+  type ChatModel,
+  type TemporaryChatModelSelection,
+  type TemporaryChatThinking,
+} from '@/lib/temporaryChatSettings';
 import type { ChatContext, ContextSource } from './context';
 import { chatSessions, type ChatSession, type ChatSessions } from './sessions';
+import { useStore } from '@/store/useStore';
 
-export type ChatModel = { providerId: string; model: string; label: string };
+export type { ChatModel } from '@/lib/temporaryChatSettings';
 export type ChatTurn = { user: string; assistant: string; status: 'running' | 'done' | 'stopped' | 'error'; error?: string };
 export type ChatEvent = { type: 'delta'; text: string } | { type: 'done' } | { type: 'error'; message: string };
-export type ChatRequest = { requestId: string; providerId: string; model: string; messages: { role: string; content: string }[]; context?: { text: string; image?: { mime: string; base64: string } } };
+export type ChatRequest = { requestId: string; providerId: string; model: string; messages: { role: string; content: string }[]; context?: { text: string; image?: { mime: string; base64: string } }; thinking?: TemporaryChatThinking; projectRoot?: string };
 export type ChatState = {
   models: ChatModel[]; selected: number; turns: ChatTurn[]; busy: boolean; status: string; error: string;
+  thinkingOptions: { id: string; label: string }[][]; thinkingLevel?: string; showThinking: boolean;
   sessions: Pick<ChatSession, 'id' | 'title' | 'updatedAt'>[]; sessionId: string; scrollTop?: number; storageError: string; historyLoading: boolean;
   reference?: { label: string; status: 'loading' | 'ready' | 'error'; note?: string };
 };
@@ -15,9 +32,14 @@ export interface ChatPort {
   models(): Promise<ChatModel[]>;
   start(request: ChatRequest, onEvent: (event: ChatEvent) => void): Promise<void>;
   cancel(requestId: string): Promise<void>;
+  projectRoot?(): string | undefined;
 }
 const nativePort: ChatPort = {
-  models: () => invoke('temporary_chat_models'),
+  models: loadTemporaryChatModels,
+  projectRoot: () => {
+    const { composer, activeWorkspaceId, workspaces } = useStore.getState();
+    return composer.workspace.trim() || workspaces.find(item => item.id === activeWorkspaceId)?.path?.trim();
+  },
   start: (request, onEvent) => {
     const channel = new Channel<ChatEvent>();
     channel.onmessage = onEvent;
@@ -29,7 +51,7 @@ const nativePort: ChatPort = {
 type Active = { id: string; group: ChatSessions; session: ChatSession; turn: ChatTurn; started: Promise<void> };
 
 export class TemporaryChat {
-  state: ChatState = { models: [], selected: 0, turns: [], busy: false, status: '正在读取渠道…', error: '', sessions: [], sessionId: '', storageError: '', historyLoading: false };
+  state: ChatState = { models: [], selected: -1, thinkingOptions: [], showThinking: loadThinkingLevelsEnabled(), turns: [], busy: false, status: '正在读取渠道…', error: '', sessions: [], sessionId: '', storageError: '', historyLoading: false };
   private group: ChatSessions;
   private unsubscribe: () => void;
   private sourceKey?: string;
@@ -37,6 +59,14 @@ export class TemporaryChat {
   private active = new Set<Active>();
   private disposed = false;
   private loading = false;
+  private modelLoadError = '';
+  private modelOverride?: TemporaryChatModelSelection & { thinkingLevel?: string };
+  private settings = loadTemporaryChatSettings();
+  private readonly onSettingsChanged = () => {
+    this.settings = loadTemporaryChatSettings();
+    this.updateThinkingOptions();
+    this.sync();
+  };
   private context?: ChatContext;
   private referenceVersion = 0;
 
@@ -46,6 +76,7 @@ export class TemporaryChat {
     this.group = chatSessions(source?.key);
     this.state.sessionId = this.group.selectedId;
     this.unsubscribe = this.group.subscribe(() => this.sync());
+    window.addEventListener(TEMPORARY_CHAT_SETTINGS_CHANGED, this.onSettingsChanged);
     this.sync();
     if (source) void this.loadContext(source);
   }
@@ -75,11 +106,24 @@ export class TemporaryChat {
     this.state.busy = group.running.has(session.id);
     this.state.storageError = group.storageError;
     this.state.historyLoading = group.loading;
+    if (!this.state.busy) {
+      this.state.showThinking = loadThinkingLevelsEnabled();
+      const models = this.state.models;
+      const manual = this.modelOverride ? temporaryChatModelIndex(models, this.modelOverride) : -1;
+      const defaultIndex = temporaryChatModelIndex(models, this.settings.defaultModel);
+      this.state.selected = manual >= 0 ? manual : defaultIndex;
+      const level = manual >= 0 ? this.modelOverride?.thinkingLevel : undefined;
+      const preference = level ?? (this.state.selected === defaultIndex ? this.settings.thinkingLevel : undefined);
+      this.state.thinkingLevel = this.state.thinkingOptions[this.state.selected]?.some(({ id }) => id === preference) ? preference : undefined;
+      this.state.error = this.modelLoadError ||
+        (models.length && this.state.selected < 0 ? '设置中的默认模型已不可用，请在此处选择模型或修改随手聊设置。' : '');
+    }
     const last = session.turns.at(-1);
     if (group.loading) this.state.status = '正在读取随手聊历史…';
     else if (this.state.busy) this.state.status = last?.assistant ? '正在回复…' : '正在思考…';
     else if (last?.status === 'stopped') this.state.status = '已停止';
-    else if (last?.status === 'error') this.state.status = '发送失败，可重试';
+    else if (last?.status === 'error') this.state.status = '回答失败，可重试';
+    else if (this.state.models.length && this.state.selected < 0) this.state.status = '请选择模型';
     else if (this.state.models.length) this.state.status = last ? '可以继续追问' : '可以开始聊天';
     this.publish();
   }
@@ -109,6 +153,7 @@ export class TemporaryChat {
       this.context = context;
       this.state.reference = { label: context.label, status: 'ready', note: context.note };
       this.publish();
+      return context;
     } catch { /* Keep the previous snapshot. */ }
   }
   removeContext() { if (this.state.busy) return; this.source = undefined; ++this.referenceVersion; this.context = undefined; this.state.reference = undefined; this.publish(); }
@@ -117,20 +162,39 @@ export class TemporaryChat {
     if (this.state.busy || this.loading || this.disposed) return;
     this.loading = true;
     try {
-      const previous = this.state.models[this.state.selected];
       const models = await this.port.models();
       if (this.disposed) return;
       this.state.models = models;
-      this.state.selected = Math.max(0, models.findIndex(m => m.providerId === previous?.providerId && m.model === previous?.model));
-      this.state.error = models.length ? '' : '没有可用渠道，请在设置中配置 API 地址、密钥和模型，再点刷新。';
+      this.updateThinkingOptions();
+      this.modelLoadError = models.length ? '' : '没有可用渠道，请在设置中配置 API 地址、密钥和模型，再点刷新。';
       this.state.status = models.length ? '可以开始聊天' : '需要配置渠道';
     } catch (error) {
-      if (!this.disposed) { this.state.error = typeof error === 'string' ? error : '无法读取渠道，请在桌面版中重试'; this.state.status = '渠道读取失败'; }
+      if (!this.disposed) { this.modelLoadError = typeof error === 'string' ? error : '无法读取渠道，请在桌面版中重试'; this.state.status = '渠道读取失败'; }
     } finally { this.loading = false; this.sync(); }
   }
-  select(index: number) {
-    if (this.state.busy || !Number.isInteger(index) || !this.state.models[index]) return;
-    this.state.selected = index; this.state.error = ''; this.state.status = '可以开始聊天'; this.publish();
+  private updateThinkingOptions() {
+    this.state.thinkingOptions = this.state.models.map(model => temporaryChatThinkingOptions(model).map(({ id }) => {
+      const key = thinkingLevelLabelKey(id);
+      return { id, label: key ? t('zh-CN', key) : id };
+    }));
+  }
+  select(index: number, level?: string) {
+    const model = this.state.models[index];
+    if (this.state.busy || !Number.isInteger(index) || !model) return;
+    if (level !== undefined && level !== THINKING_LEVEL_DEFAULT_ID && !this.state.thinkingOptions[index]?.some(({ id }) => id === level)) return;
+    this.modelOverride = { providerId: model.providerId, model: model.model, thinkingLevel: level ?? (index === this.state.selected ? this.state.thinkingLevel : undefined) };
+    this.modelLoadError = '';
+    this.sync();
+  }
+  selectModel(providerId: string, model: string, level?: string) {
+    this.select(temporaryChatModelIndex(this.state.models, { providerId, model }), level);
+  }
+  selectProvider(providerId: string) {
+    if (this.state.models[this.state.selected]?.providerId === providerId) return;
+    const preferred = temporaryChatModelIndex(this.state.models, this.settings.defaultModel);
+    const index = this.state.models[preferred]?.providerId === providerId
+      ? preferred : this.state.models.findIndex(model => model.providerId === providerId);
+    this.select(index);
   }
   selectSession(id: string) {
     if (!this.group.sessions.some(s => s.id === id)) return;
@@ -139,6 +203,7 @@ export class TemporaryChat {
   }
   newSession() {
     const id = this.group.create();
+    this.modelOverride = undefined;
     this.state.sessionId = id;
     this.sync();
   }
@@ -149,6 +214,11 @@ export class TemporaryChat {
     const group = this.group;
     const session = group.sessions.find(s => s.id === this.state.sessionId);
     if (this.disposed || group.loading || !session || group.running.has(session.id) || (this.state.reference && this.state.reference.status !== 'ready') || !model || typeof text !== 'string' || !text.trim() || text.length > 20000) return;
+    const projectRoot = this.port.projectRoot?.();
+    const snapshot = this.context;
+    const live = this.source?.live ? this.source : undefined;
+    const thinking = this.state.thinkingLevel
+      ? temporaryChatThinking(temporaryChatThinkingSource(model), this.state.thinkingLevel) : undefined;
     if (retry) session.turns.pop();
     const history = session.turns.filter(t => (t.status === 'done' || t.status === 'stopped') && t.assistant.trim());
     const messages = history.flatMap(t => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.assistant }]);
@@ -162,10 +232,12 @@ export class TemporaryChat {
     this.active.add(active);
     group.running.set(session.id, { stop });
     group.notify(true);
-    const live = this.source?.live ? this.source : undefined;
-    const start = () => {
-      const context = this.context ? { text: this.context.text, image: this.context.image } : undefined;
-      return this.port.start({ requestId: active.id, providerId: model.providerId, model: model.model, messages, ...(context ? { context } : {}) }, onEvent);
+    const start = (shared = snapshot) => {
+      const context = shared ? { text: shared.text, image: shared.image } : undefined;
+      return this.port.start({
+        requestId: active.id, providerId: model.providerId, model: model.model, messages,
+        ...(context ? { context } : {}), ...(thinking ? { thinking } : {}), ...(projectRoot ? { projectRoot } : {}),
+      }, onEvent);
     };
     const onEvent = (event: ChatEvent) => {
       if (!this.active.has(active)) return;
@@ -178,7 +250,7 @@ export class TemporaryChat {
       }
     };
     const started = live
-      ? this.refreshLiveContext(live).then(() => this.active.has(active) ? start() : undefined)
+      ? this.refreshLiveContext(live).then(context => this.active.has(active) ? start(context) : undefined)
       : start();
     active.started = started.catch(error => {
       if (!this.active.has(active)) return;
@@ -202,6 +274,7 @@ export class TemporaryChat {
   dispose() {
     this.disposed = true;
     this.unsubscribe();
+    window.removeEventListener(TEMPORARY_CHAT_SETTINGS_CHANGED, this.onSettingsChanged);
     for (const active of this.active) this.stopActive(active);
   }
 }
@@ -216,7 +289,8 @@ export function handleChatAction(chat: TemporaryChat, data: unknown) {
     case 'send': if (typeof action.text === 'string') chat.send(action.text); break;
     case 'stop': chat.stop(); break;
     case 'retry': chat.retry(); break;
-    case 'select': if (typeof action.index === 'number') chat.select(action.index); break;
+    case 'select': if (typeof action.providerId === 'string' && typeof action.model === 'string' && (action.level === undefined || typeof action.level === 'string')) chat.selectModel(action.providerId, action.model, action.level); break;
+    case 'select-provider': if (typeof action.providerId === 'string') chat.selectProvider(action.providerId); break;
     case 'new-session': chat.newSession(); break;
     case 'select-session': if (typeof action.id === 'string') chat.selectSession(action.id); break;
     case 'scroll': if (typeof action.id === 'string' && typeof action.position === 'number') chat.setScrollPosition(action.id, action.position); break;

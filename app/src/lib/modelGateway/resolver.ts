@@ -8,6 +8,7 @@ import {
   canUseProviderDirectTransport,
   getActiveProviderId,
   providerBaseUrlHost,
+  usesGeminiGoogleAccount,
   type ProviderKind,
 } from '@/lib/apiConfig';
 import {
@@ -35,6 +36,7 @@ import {
   thinkingPlanEnv,
 } from '@/lib/thinkingLevels';
 import { loadThinkingLevelOverrides } from '@/lib/composerStorage';
+import { isTauri } from '@/lib/tauri';
 import {
   DEFAULT_GATEWAY_SELECTION,
   MODEL_CLASSES,
@@ -588,6 +590,8 @@ export function selectionFromKey(key: string): GatewaySelection | null {
   });
 }
 
+export const GEMINI_GOOGLE_ACCOUNT_ENV = 'UGS_GEMINI_GOOGLE_ACCOUNT';
+
 export function gatewayRouteEnv(
   route: Pick<
     ResolvedGatewayRoute,
@@ -616,6 +620,12 @@ export function gatewayRouteEnv(
   );
   if (thinkingPlan) Object.assign(env, thinkingPlanEnv(thinkingPlan));
   if (route.adapter === 'gemini') {
+    if (
+      route.providerId && route.transport === 'cli' &&
+      usesGeminiGoogleAccount({ kind: route.adapter, apiKey: route.apiKey, baseUrl: route.baseUrl })
+    ) {
+      env[GEMINI_GOOGLE_ACCOUNT_ENV] = '1';
+    }
     // route.env is consumed ONLY by the CLI subprocess path (aiEditViaCli) —
     // including the direct→cli network-failure fallback in modelGateway.ts.
     // The openai-compatible HTTP fetcher reads route.apiKey/baseUrl directly,
@@ -782,6 +792,9 @@ function gatewayChannelAvailable(
     return canUseProviderDirectTransport(apiKey, baseUrl);
   }
   if (transport === 'cli') {
+    if (usesGeminiGoogleAccount({ kind: provider.adapter, apiKey: channel.apiKey, baseUrl: channel.route.baseUrl ?? channel.baseUrl })) {
+      return isTauri();
+    }
     if (!isCliAdapterAvailable(provider.adapter, getCliRuntimeSnapshot())) {
       return false;
     }
@@ -811,6 +824,9 @@ function gatewayChannelHint(
   }
   if (transport === 'cli') {
     const baseUrl = channel.route.baseUrl ?? channel.baseUrl ?? '';
+    if (usesGeminiGoogleAccount({ kind: provider.adapter, apiKey: channel.apiKey, baseUrl })) {
+      return 'Google Antigravity';
+    }
     const host = baseUrl.trim() ? ` · ${providerBaseUrlHost(baseUrl)}` : '';
     return `${runtimeAdapterLabel(provider.adapter)} CLI${host}`;
   }

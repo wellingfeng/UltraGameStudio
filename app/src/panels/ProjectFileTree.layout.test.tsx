@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defaultComposer } from '@/store/sampleSessions';
 import { useStore } from '@/store/useStore';
 import ProjectFileTree from './ProjectFileTree';
+import WorkspaceMainSurface from '@/components/WorkspaceMainSurface';
 import SessionChangesSummary from '@/components/ai/SessionChangesSummary';
 import { collectSessionFileChanges } from '@/lib/turnFileChanges';
 import * as sessionChanges from '@/lib/sessionChanges';
@@ -89,15 +90,65 @@ describe('ProjectFileTree on-demand layout', () => {
     await act(async () => requestProjectRightPanelTab('files'));
     expect(container.querySelector('aside')).toBeNull();
   });
-  it('随手聊标签停靠在右侧面板内，针对当前会话且再次请求时收起', async () => {
-    await renderPanel();
-    await act(async () => requestProjectRightPanelTab('chat'));
-    expect(panel().querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain('随手聊');
-    const frame = panel().querySelector('.ugs-project-panel-chat iframe');
-    expect(frame?.getAttribute('title')).toBe('会话随手聊');
-    expect(document.querySelector('.temporary-chat-window')).toBeNull();
-    await act(async () => requestProjectRightPanelTab('chat'));
-    expect(container.querySelector('aside')).toBeNull();
+  it('随手聊独立于文件面板，按会话恢复开关，并保留打开窗口的内容', async () => {
+    await act(async () => useStore.setState({
+      messages: [{ id: 'chat-input', role: 'user', text: '测试问题', createdAt: 1 }],
+    }));
+    const renderWorkspace = async () => {
+      root = createRoot(container);
+      await act(async () => root!.render(<><WorkspaceMainSurface /><ProjectFileTree /></>));
+    };
+    const visibleChat = () => container.querySelector('aside[aria-label="会话随手聊"]:not([hidden])');
+    const click = async (selector: string) => {
+      const button = container.querySelector<HTMLButtonElement>(selector);
+      expect(button).not.toBeNull();
+      await act(async () => button!.click());
+    };
+    const selectSession = async (activeSessionId: string) => {
+      await act(async () => useStore.setState({ activeSessionId }));
+    };
+    await renderWorkspace();
+    expect(visibleChat()).toBeNull();
+    await click('[aria-label="针对当前会话随手聊"]');
+    const firstFrame = visibleChat()?.querySelector('iframe');
+    expect(firstFrame?.title).toBe('会话随手聊');
+    expect(visibleChat()?.querySelector('[aria-pressed]')).toBeNull();
+    expect(container.querySelector('#ugs-project-file-panel')).toBeNull();
+
+    await act(async () => requestProjectRightPanelToggle());
+    expect(container.querySelectorAll('#ugs-project-file-panel [role="tab"]')).toHaveLength(2);
+    await act(async () => requestProjectRightPanelSessionFiles());
+    expect(visibleChat()?.querySelector('iframe')).toBe(firstFrame);
+    await act(async () => document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })));
+    expect(container.querySelector('#ugs-project-file-panel')).toBeNull();
+    expect(visibleChat()?.querySelector('iframe')).toBe(firstFrame);
+
+    await selectSession('another-session');
+    expect(visibleChat()).toBeNull();
+    await click('[aria-label="针对当前会话随手聊"]');
+    const secondFrame = visibleChat()?.querySelector('iframe');
+    expect(secondFrame).toBeInstanceOf(HTMLIFrameElement);
+    expect(secondFrame).not.toBe(firstFrame);
+    await selectSession('file-panel-layout');
+    expect(visibleChat()?.querySelector('iframe')).toBe(firstFrame);
+    await selectSession('another-session');
+    expect(visibleChat()?.querySelector('iframe')).toBe(secondFrame);
+    await act(async () => requestProjectRightPanelSessionFiles());
+    const closeChat = visibleChat()?.querySelector<HTMLButtonElement>('[aria-label="关闭会话随手聊"]')!;
+    await act(async () => {
+      closeChat.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      closeChat.click();
+    });
+    expect(visibleChat()).toBeNull();
+    expect(container.querySelector('#ugs-project-file-panel')).not.toBeNull();
+
+    await act(async () => root!.unmount());
+    await renderWorkspace();
+    expect(visibleChat()).toBeNull();
+    await selectSession('file-panel-layout');
+    expect(visibleChat()?.querySelector('iframe')?.title).toBe('会话随手聊');
+    await selectSession('another-session');
+    expect(visibleChat()).toBeNull();
   });
   it('reads line changes when a local file is opened from the file tree', async () => {
     useStore.setState({ composer: { ...defaultComposer, workspace: 'E:/Game' } });

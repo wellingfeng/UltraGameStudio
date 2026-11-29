@@ -19,6 +19,7 @@ export default function ModelRankings({ locale = 'zh-CN' }: { locale?: Locale })
   const state = useSyncExternalStore(modelRankings.subscribe, modelRankings.getState);
   const current = state.intelligence;
   const refreshing = current.loading;
+  const showLoadError = current.error && current.entries.length === 0;
 
   useEffect(() => {
     modelRankings.start();
@@ -68,7 +69,7 @@ export default function ModelRankings({ locale = 'zh-CN' }: { locale?: Locale })
           <span>{zh ? '独立评测 · 参考价：美元 / 百万 Token' : 'Independent evaluation · reference USD / 1M tokens'}</span>
           <button type="button" onClick={() => void openExternal(INTELLIGENCE_SOURCE)}>Artificial Analysis<ArrowUpRight size={12} /></button>
         </div>
-        {current.error && <div className="ugs-model-rankings-error" role="status">{current.entries.length ? (zh ? '更新失败，显示上次缓存' : 'Update failed; showing cached data') : (zh ? '获取失败，请检查网络后刷新' : 'Could not load; check your connection and refresh')}</div>}
+        {showLoadError && <div className="ugs-model-rankings-error" role="status">{zh ? '获取失败，请检查网络后刷新' : 'Could not load; check your connection and refresh'}</div>}
         <div className="ugs-model-rankings-list">
           {current.entries.length > 0 && <div className="ugs-model-rankings-column-header"><span>{zh ? '模型' : 'Model'}</span><span>{zh ? '智力' : 'Score'}</span><span>{zh ? '价格' : 'Price'}</span></div>}
           {intelligence.map((entry) => {
@@ -88,7 +89,7 @@ export default function ModelRankings({ locale = 'zh-CN' }: { locale?: Locale })
           {!current.entries.length && current.loading && <div className="ugs-model-rankings-empty">{zh ? '正在获取最新数据…' : 'Loading latest data…'}</div>}
           {current.entries.length > 0 && intelligence.length === 0 && <div className="ugs-model-rankings-empty">{zh ? '没有找到匹配的模型' : 'No matching models'}</div>}
         </div>
-        <div className="ugs-model-rankings-footer"><span><i className={current.error ? 'is-error' : ''} />{current.loading ? (zh ? '更新中' : 'Updating') : lastUpdated ? `${zh ? '更新于' : 'Updated'} ${lastUpdated}` : (zh ? '尚无数据' : 'No data yet')}</span><span>{zh ? '每 2 小时更新' : 'Updates every 2 hours'}</span></div>
+        <div className="ugs-model-rankings-footer"><span><i className={showLoadError ? 'is-error' : ''} />{current.loading ? (zh ? '更新中' : 'Updating') : lastUpdated ? `${zh ? '更新于' : 'Updated'} ${lastUpdated}` : (zh ? '尚无数据' : 'No data yet')}</span><span>{zh ? '每 2 小时更新' : 'Updates every 2 hours'}</span></div>
       </section>}
     </div>
   );

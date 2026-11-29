@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { IRGraph } from '@/core/ir';
 import { setActiveGatewaySelection } from '@/lib/gatewayConfig';
-import { PROVIDERS_STORAGE, syncGatewayFromProviders } from '@/lib/apiConfig';
+import { GEMINI_API_BASE_URL, PROVIDERS_STORAGE, syncGatewayFromProviders } from '@/lib/apiConfig';
 import {
   FREE_CHANNEL_AUTO_ID,
   FREE_CHANNEL_AUTO_MODEL,
@@ -283,6 +283,62 @@ describe('model gateway compatibility', () => {
       OPENAI_BASE_URL: 'https://relay.example/v1',
       OPENAI_MODEL: 'gpt-5.5',
     });
+  });
+
+  it('routes Gemini by channel credentials regardless of the model name', () => {
+    const empty = {
+      id: 'gemini-account',
+      kind: 'gemini',
+      name: 'Gemini',
+      transport: 'direct',
+      baseUrl: ' ',
+      apiKey: ' ',
+      model: 'gemini-4-hydrogen-medium',
+    };
+    const company = {
+      ...empty,
+      id: 'company-gemini',
+      apiKey: 'company-key',
+      baseUrl: 'https://company.example/v1',
+    };
+    const keyOnly = { ...empty, id: 'key-only', apiKey: 'google-api-key' };
+    const companyCli = { ...company, id: 'company-cli', transport: 'cli' };
+    setTestStorage(PROVIDERS_STORAGE, JSON.stringify([empty, company, keyOnly, companyCli]));
+
+    const routeFor = (providerId: string) => {
+      const workflow = buildWorkflow([]);
+      workflow.meta.gateway = {
+        defaults: {
+          adapter: 'gemini',
+          modelClass: 'default',
+          providerId,
+          channelId: 'default',
+        },
+      };
+      return resolveGatewayRoute(workflow);
+    };
+
+    expect(routeFor(empty.id)).toMatchObject({
+      transport: 'cli',
+      model: 'gemini-4-hydrogen-medium',
+      env: { UGS_GEMINI_GOOGLE_ACCOUNT: '1' },
+    });
+    expect(routeFor(company.id)).toMatchObject({
+      transport: 'openai-compatible',
+      baseUrl: company.baseUrl,
+      env: { GEMINI_API_KEY: company.apiKey, GOOGLE_GEMINI_BASE_URL: company.baseUrl },
+    });
+    expect(routeFor(company.id).env).not.toHaveProperty('UGS_GEMINI_GOOGLE_ACCOUNT');
+    expect(routeFor(keyOnly.id)).toMatchObject({
+      transport: 'openai-compatible',
+      baseUrl: GEMINI_API_BASE_URL,
+    });
+    expect(routeFor(companyCli.id)).toMatchObject({
+      transport: 'cli',
+      baseUrl: company.baseUrl,
+      env: { GEMINI_API_KEY: company.apiKey },
+    });
+    expect(routeFor(companyCli.id).env).not.toHaveProperty('UGS_GEMINI_GOOGLE_ACCOUNT');
   });
 
   it('uses the selected Codex session model instead of the provider default', () => {

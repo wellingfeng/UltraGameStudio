@@ -267,17 +267,24 @@ export default function Select({
     };
   }, [open, submenu]);
 
-  // Filter options by label / hint / group (case-insensitive).
+  // Match case-insensitive substrings first, then in-order non-contiguous characters.
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return options;
-    return options.filter((opt) => {
-      return (
-        opt.label.toLowerCase().includes(q) ||
-        (opt.hint?.toLowerCase().includes(q) ?? false) ||
-        (opt.group?.toLowerCase().includes(q) ?? false)
-      );
-    });
+    const matches = (value?: string) => {
+      if (!value) return false;
+      const candidate = value.toLowerCase();
+      if (candidate.includes(q)) return true;
+      let queryIndex = 0;
+      for (const character of candidate) {
+        if (character === q[queryIndex]) queryIndex += 1;
+        if (queryIndex === q.length) return true;
+      }
+      return false;
+    };
+    return options.filter(
+      (opt) => matches(opt.label) || matches(opt.hint) || matches(opt.group),
+    );
   }, [options, query]);
 
   return (

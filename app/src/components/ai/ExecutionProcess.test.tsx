@@ -61,6 +61,27 @@ describe('execution process aggregation', () => {
     expect(isHidden(container.querySelector('.ai-tool-card[data-status="done"]'))).toBe(true);
   });
 
+  it('mounts folded history steps only when first opened and retains already visible tools', async () => {
+    const finished = encodeToolPatch({ id: 'settled', name: 'Read', status: 'done' });
+    const active = encodeToolPatch({ id: 'active', name: 'Bash', status: 'running' });
+    await renderMessage({ text: '<think>Completed reasoning</think>' + finished + active, streaming: true });
+    const toggle = container.querySelector<HTMLButtonElement>('.ai-execution-process__toggle')!;
+    const activeCard = container.querySelector('.ai-tool-card[data-status="running"]');
+    expect(activeCard).not.toBeNull();
+    expect(toggle.textContent).toContain('3 步');
+    expect(container.querySelector('.ai-reasoning')).toBeNull();
+    expect(container.querySelector('.ai-tool-card[data-status="done"]')).toBeNull();
+
+    await act(async () => toggle.click());
+    const finishedCard = container.querySelector('.ai-tool-card[data-status="done"]');
+    expect(finishedCard).not.toBeNull();
+    expect(container.querySelector('.ai-reasoning')?.textContent).toContain('Completed reasoning');
+    expect(container.querySelector('.ai-tool-card[data-status="running"]')).toBe(activeCard);
+    await act(async () => toggle.click());
+    expect(isHidden(finishedCard)).toBe(true);
+    expect(container.querySelector('.ai-tool-card[data-status="done"]')).toBe(finishedCard);
+  });
+
   it('reveals completed reasoning on expansion and hides it again on collapse', async () => {
     await renderMessage({ text: '<think>Completed reasoning</think>Answer.' });
     const toggle = container.querySelector<HTMLButtonElement>('.ai-execution-process__toggle');

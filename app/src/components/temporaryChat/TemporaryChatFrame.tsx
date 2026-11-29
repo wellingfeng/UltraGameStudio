@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { TemporaryChat, handleChatAction } from './chat';
 import { observeCurrentSource, type ContextSource } from './context';
 import { temporaryChatDocument, TEMPORARY_CHAT_PERMISSIONS, TEMPORARY_CHAT_SANDBOX } from './document';
+import { useTemporaryChatSendShortcut } from './useTemporaryChatSendShortcut';
 
 // The frame and controller live together so hidden file tabs keep their own conversation.
 export default function TemporaryChatFrame({ source, title, hidden = false, fileTab = false, followSource = false, updateSource = false }: {
   source?: ContextSource; title: string; hidden?: boolean; fileTab?: boolean; followSource?: boolean; updateSource?: boolean;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
+  const syncSendShortcut = useTemporaryChatSendShortcut(frame);
   const initialSource = useRef(source);
   const controllerRef = useRef<TemporaryChat | null>(null);
   const [document] = useState(() => temporaryChatDocument({ fileTab }));
@@ -29,7 +31,7 @@ export default function TemporaryChatFrame({ source, title, hidden = false, file
     if (updateSource) controllerRef.current?.setSource(source);
   }, [updateSource, source?.key]);
 
-  return <iframe ref={frame} title={title} srcDoc={document}
+  return <iframe ref={frame} title={title} srcDoc={document} onLoad={syncSendShortcut}
     sandbox={TEMPORARY_CHAT_SANDBOX} allow={TEMPORARY_CHAT_PERMISSIONS} referrerPolicy="no-referrer"
     hidden={hidden} />;
 }

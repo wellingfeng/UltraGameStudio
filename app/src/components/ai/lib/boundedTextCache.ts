@@ -12,6 +12,7 @@ export function createBoundedTextCache<T>(maxEntries = 128, maxChars = 1_000_000
         return found.value;
       }
       const value = derive();
+      if (key.length > maxChars) return value;
       const cost = key.length + valueChars(value);
       if (cost <= maxChars) {
         entries.set(key, { value, cost });

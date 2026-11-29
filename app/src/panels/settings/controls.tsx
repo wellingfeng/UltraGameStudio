@@ -20,11 +20,13 @@ export function SelectControl<T extends string>({
   options,
   onChange,
   icon,
+  ariaLabel,
 }: {
   value: T;
   options: { id: T; label: string; hint?: string; group?: string }[];
   onChange: (id: T) => void;
   icon?: ReactNode;
+  ariaLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -74,6 +76,7 @@ export function SelectControl<T extends string>({
     <div ref={rootRef} className="relative w-full">
       <button
         type="button"
+        aria-label={ariaLabel}
         onClick={() => setOpen((v) => !v)}
         className={cn(
           'flex min-h-9 w-full items-center gap-2 rounded-md border px-3 py-2 text-left text-sm transition-colors',

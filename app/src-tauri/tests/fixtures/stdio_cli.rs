@@ -21,6 +21,11 @@ fn main() {
     }
     let mode = std::env::var("UGS_TEST_STDOUT_MODE").unwrap();
     std::fs::write("transport-started", "native fixture").unwrap();
+    if mode == "gemini-usage" {
+        println!("{}", r#"{"type":"message","role":"assistant","content":"fixture complete","delta":true}"#);
+        println!("{}", r#"{"type":"result","status":"success","stats":{"input_tokens":24955,"output_tokens":145,"total_tokens":25400,"cached":512}}"#);
+        return;
+    }
     if mode == "claude-closed-input" {
         unsafe { CloseHandle(GetStdHandle((-10_i32) as u32)); }
         std::thread::sleep(std::time::Duration::from_millis(200));

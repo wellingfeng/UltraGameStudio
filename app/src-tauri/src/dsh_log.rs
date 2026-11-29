@@ -64,6 +64,7 @@ pub struct DshTracerConfig {
     pub active: Arc<AtomicBool>,
     /// 停止信号（主线程 join 时置位）。
     pub cancel: Arc<AtomicBool>,
+    pub usage: Arc<Mutex<Option<serde_json::Value>>>,
 }
 
 /// dsh 会话日志的 UGS 专属根目录：`<UGS 全局根>/dsh-sessions`。
@@ -615,11 +616,12 @@ struct DshLogTracer {
     target: Option<PathBuf>,
     /// 已处理到的文件字节偏移（只推进到最后一个完整行的行尾）。
     committed: u64,
-    /// 跨轮次残留的半行。
-    line_buf: String,
     /// 已提示过“思考中”的 (turn, step)，避免思考增量刷屏。
     thinking_announced: HashSet<(i64, i64)>,
     progress: ProgressBatcher,
+    usage: Arc<Mutex<Option<serde_json::Value>>>,
+    usage_total: serde_json::Value,
+    usage_steps: HashSet<(u64, u64)>,
 }
 
 impl DshLogTracer {
@@ -635,9 +637,11 @@ impl DshLogTracer {
             cancel: cfg.cancel,
             target: None,
             committed: 0,
-            line_buf: String::new(),
             thinking_announced: HashSet::new(),
             progress,
+            usage: cfg.usage,
+            usage_total: serde_json::json!({}),
+            usage_steps: HashSet::new(),
         }
     }
 
@@ -705,7 +709,6 @@ impl DshLogTracer {
         if len < self.committed {
             // 文件被重建/截断：从头重读。
             self.committed = 0;
-            self.line_buf.clear();
         }
         let mut file = match std::fs::File::open(&path) {
             Ok(file) => file,
@@ -718,16 +721,11 @@ impl DshLogTracer {
         if file.read_to_end(&mut new_bytes).is_err() || new_bytes.is_empty() {
             return;
         }
-        self.line_buf.push_str(&String::from_utf8_lossy(&new_bytes));
-        let Some(nl) = self.line_buf.rfind('\n') else {
+        let Some(nl) = new_bytes.iter().rposition(|byte| *byte == b'\n') else {
             return; // 尚无完整行（半帧/半行跨轮次）
         };
-        let complete = self.line_buf[..nl].to_string();
-        let tail = self.line_buf[nl + 1..].to_string();
-        let consumed = new_bytes.len() - tail.len();
-        self.line_buf = tail;
-        self.committed += consumed as u64;
-        for line in complete.split('\n') {
+        self.committed += (nl + 1) as u64;
+        for line in String::from_utf8_lossy(&new_bytes[..nl]).split('\n') {
             self.handle_line(line);
         }
     }
@@ -740,6 +738,14 @@ impl DshLogTracer {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
             return;
         };
+        if let Some(counts) = assistant_usage(&event) {
+            let step = event["data"]["turn"].as_u64().zip(event["data"]["step"].as_u64());
+            if step.map_or(true, |step| self.usage_steps.insert(step))
+                && crate::add_cli_usage(&mut self.usage_total, &counts)
+            {
+                crate::publish_cli_usage(&self.progress.app, &self.progress.run_id, &self.usage, &self.usage_total);
+            }
+        }
         if event_sets_received(&event) {
             self.received.store(true, Ordering::Relaxed);
             crate::touch_activity(&self.activity);
@@ -755,6 +761,22 @@ impl DshLogTracer {
             crate::touch_activity(&self.activity);
         }
     }
+}
+
+fn assistant_usage(event: &serde_json::Value) -> Option<[(&'static str, Option<u64>); 4]> {
+    if event["type"] != "assistant/message" {
+        return None;
+    }
+    let usage = &event["data"]["usage"];
+    let cached = usage["cacheReadTokens"].as_u64();
+    let written = usage["cacheWriteTokens"].as_u64();
+    let input = usage["inputTokens"].as_u64().map(|n| n.saturating_add(cached.unwrap_or(0)).saturating_add(written.unwrap_or(0)));
+    Some([
+        ("input_tokens", input),
+        ("output_tokens", usage["outputTokens"].as_u64()),
+        ("total_tokens", usage["totalTokens"].as_u64()),
+        ("cached_input_tokens", cached),
+    ])
 }
 
 /// 启动尾随器线程的主体循环：每 500ms 轮询一次，直到收到取消信号。
@@ -1083,6 +1105,18 @@ mod tests {
 
     fn event(line: &str) -> serde_json::Value {
         serde_json::from_str(line).expect("valid event JSON")
+    }
+
+    #[test]
+    fn records_full_input_and_cache_from_dsh_steps() {
+        let mut total = serde_json::json!({});
+        for line in [
+            r#"{"type":"assistant/message","data":{"usage":{"inputTokens":6271,"outputTokens":222,"totalTokens":12125,"cacheReadTokens":5632}}}"#,
+            r#"{"type":"assistant/message","data":{"usage":{"inputTokens":268,"outputTokens":395,"totalTokens":12695,"cacheReadTokens":12032}}}"#,
+        ] {
+            assert!(crate::add_cli_usage(&mut total, &assistant_usage(&event(line)).unwrap()));
+        }
+        assert_eq!(total, serde_json::json!({"input_tokens":24203,"output_tokens":617,"total_tokens":24820,"cached_input_tokens":17664}));
     }
 
     fn text_delta(turn: i64, step: i64, text: &str) -> serde_json::Value {

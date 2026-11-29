@@ -16,6 +16,7 @@ mod autosave;
 mod cache_cleanup;
 mod cc_switch_import;
 mod cli_runtime;
+mod gemini_account;
 mod claude_usage;
 mod dsh_log;
 mod free_proxy;
@@ -1307,32 +1308,43 @@ struct BackgroundJobProbe {
     probed_at_ms: u64,
 }
 
-/// Whether `pid` names a live process. Best-effort and cross-platform: any
-/// uncertainty resolves to `true` (assume alive) so a probe failure never
-/// spuriously flips a running job to "failed" — the TS side only fails a job on
-/// a *known-dead* pid.
-fn pid_is_alive(pid: u32) -> bool {
+/// Check whether the job process is still alive. On Windows, a process
+/// created after the job was registered cannot own the recorded PID.
+fn pid_is_alive(pid: u32, _registered_at_ms: Option<u64>) -> bool {
     if pid == 0 {
         return false;
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
         use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                // Access-denied still implies the pid exists; only a clean
-                // "no such process" means dead, which we can't distinguish here
-                // without the error code — assume alive to stay conservative.
                 return false;
             }
             let mut code: u32 = 0;
-            let ok = GetExitCodeProcess(handle, &mut code);
+            let running =
+                GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
+            let reused = running && _registered_at_ms.is_some_and(|registered_at_ms| {
+                let mut created = FILETIME::default();
+                let mut exited = FILETIME::default();
+                let mut kernel = FILETIME::default();
+                let mut user = FILETIME::default();
+                if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) == 0 {
+                    return false;
+                }
+                // FILETIME counts 100 ns ticks since 1601. The wrapper records Unix ms.
+                const UNIX_EPOCH_FILETIME_MS: u64 = 11_644_473_600_000;
+                let ticks =
+                    (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+                let created_at_ms = (ticks / 10_000).saturating_sub(UNIX_EPOCH_FILETIME_MS);
+                created_at_ms > registered_at_ms
+            });
             CloseHandle(handle);
-            ok != 0 && code == STILL_ACTIVE as u32
+            running && !reused
         }
     }
     #[cfg(not(windows))]
@@ -12417,7 +12429,11 @@ async fn preview_local_file(
 /// 生成的 URL 能加载。聊天 / md 预览里内嵌的本地图片先调它，否则 403。
 #[tauri::command]
 async fn ensure_local_asset_scope(app: AppHandle, path: String) -> Result<(), String> {
-    native_background::run_bounded(native_background::file_lane(), std::time::Duration::from_secs(10), move || {
+    // Markdown can mount many images at once. Queue their grants without taking
+    // the shared file lane or rejecting images when every worker is busy.
+    static LANE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    let lane = LANE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))).clone();
+    native_background::run_queued(lane, std::time::Duration::from_secs(10), || {}, move || {
         allow_asset_directory(&app, Path::new(&path), false)
     }).await
 }
@@ -13375,10 +13391,11 @@ fn probe_background_job(
     let done_marker = manifest_str(&done, "doneMarkerPath");
     let fail_marker = manifest_str(&done, "failMarkerPath");
 
+    let registered_at_ms = value.get("startedAt").and_then(|v| v.as_u64());
     let pid_alive = value
         .get("pid")
         .and_then(|v| v.as_u64())
-        .map(|pid| pid_is_alive(pid as u32));
+        .map(|pid| pid_is_alive(pid as u32, registered_at_ms));
 
     let progress_tail =
         manifest_str(&value, "progressFile").and_then(|p| read_file_tail(Path::new(p), 16 * 1024));
@@ -13886,7 +13903,8 @@ fn extract_remote_model_ids(value: &serde_json::Value) -> Vec<String> {
     out
 }
 
-fn list_remote_models_blocking(
+async fn fetch_remote_models(
+    client: &reqwest::Client,
     urls: Vec<String>,
     api_key: Option<String>,
     transport: String,
@@ -13898,31 +13916,36 @@ fn list_remote_models_blocking(
         if url.is_empty() {
             continue;
         }
-        let mut request = ureq::get(url)
+        let mut request = client.get(url)
             .timeout(REMOTE_MODEL_LIST_REQUEST_TIMEOUT)
-            .set("accept", "application/json");
+            .header("accept", "application/json");
         if !key.is_empty() {
-            request = request.set("authorization", &format!("Bearer {key}"));
+            request = request.bearer_auth(&key);
             if transport == "anthropic" {
                 request = request
-                    .set("x-api-key", &key)
-                    .set("anthropic-version", "2023-06-01");
+                    .header("x-api-key", &key)
+                    .header("anthropic-version", "2023-06-01");
             }
         }
 
-        let response = match request.call() {
+        let response = match request.send().await {
             Ok(response) => response,
-            Err(ureq::Error::Status(code, resp)) => {
-                let detail = resp.into_string().unwrap_or_default();
-                errors.push(format!("{url}: HTTP {code} {detail}"));
-                continue;
-            }
             Err(err) => {
-                errors.push(format!("{url}: {err}"));
+                let err = err.without_url();
+                let detail = std::error::Error::source(&err)
+                    .map(|cause| format!(": {cause}"))
+                    .unwrap_or_default();
+                errors.push(format!("{url}: {err}{detail}"));
                 continue;
             }
         };
-        let body = match response.into_string() {
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response.text().await.unwrap_or_default();
+            errors.push(format!("{url}: HTTP {} {detail}", status.as_u16()));
+            continue;
+        }
+        let body = match response.text().await {
             Ok(body) => body,
             Err(err) => {
                 errors.push(format!("{url}: 读取响应失败: {err}"));
@@ -13950,6 +13973,38 @@ fn list_remote_models_blocking(
     } else {
         errors.join("; ")
     })
+}
+
+#[cfg(test)]
+#[test]
+fn remote_model_list_keeps_credentials_and_endpoint_fallback_with_proxy() {
+    let proxy = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.server_addr());
+    let server = std::thread::spawn(move || {
+        for (path, status, body) in [
+            ("/unavailable", 404, "unavailable"),
+            ("/models", 200, r#"{"data":[{"id":"models/gemini-test"}]}"#),
+        ] {
+            let request = proxy.recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap().expect("request should reach the proxy");
+            assert_eq!(request.url(), format!("http://example.invalid{path}"));
+            for (name, value) in [("authorization", "Bearer fixture"), ("x-api-key", "fixture"), ("anthropic-version", "2023-06-01")] {
+                assert!(request.headers().iter().any(|header| header.field.equiv(name) && header.value.as_str() == value));
+            }
+            request.respond(tiny_http::Response::from_string(body).with_status_code(status)).unwrap();
+        }
+    });
+    let result = tauri::async_runtime::block_on(async {
+        let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(proxy_url).unwrap()).build().unwrap();
+        fetch_remote_models(&client, vec![
+            "http://example.invalid/unavailable".into(),
+            "http://example.invalid/models".into(),
+        ], Some(" fixture ".into()), "anthropic".into()).await
+    });
+    server.join().unwrap();
+    let result = result.unwrap();
+    assert_eq!(result.url, "http://example.invalid/models");
+    assert_eq!(result.models, ["models/gemini-test"]);
 }
 
 fn list_codex_models_blocking(cli_command: Option<String>, shell: Option<ShellSpec>) -> Result<Vec<CodexCatalogModel>, String> {
@@ -14081,11 +14136,10 @@ async fn list_remote_models(
     api_key: Option<String>,
     transport: String,
 ) -> Result<RemoteModelListResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        list_remote_models_blocking(urls, api_key, transport)
-    })
-    .await
-    .map_err(|err| format!("模型列表任务失败: {err}"))?
+    // Rebuild per refresh so a proxy enabled after launch is picked up.
+    let client = reqwest::Client::builder().build()
+        .map_err(|err| format!("无法初始化模型列表连接: {err}"))?;
+    fetch_remote_models(&client, urls, api_key, transport).await
 }
 
 fn cloudflare_model_path(model: &str) -> Result<String, String> {
@@ -15620,6 +15674,38 @@ fn env_has_value(env_vars: &HashMap<String, String>, key: &str) -> bool {
     env_value(env_vars, key).is_some()
 }
 
+const GOOGLE_GEMINI_API_ORIGIN: &str = "https://generativelanguage.googleapis.com";
+
+fn is_google_gemini_api(base_url: &str) -> bool {
+    url::Url::parse(base_url).is_ok_and(|url| {
+        url.origin().ascii_serialization() == GOOGLE_GEMINI_API_ORIGIN
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+fn configure_google_gemini_cli(cmd: &mut Command, env: &HashMap<String, String>) {
+    // The Gemini CLI uses the native API by default. An OpenAI-compatible
+    // base would add its path to the CLI's native SDK request.
+    cmd.env("GOOGLE_GEMINI_BASE_URL", "");
+    configure_cli_https_proxy(cmd, env, GOOGLE_GEMINI_API_ORIGIN);
+}
+
+fn configure_cli_https_proxy(cmd: &mut Command, env: &HashMap<String, String>, origin: &str) {
+    let has_proxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+        .iter()
+        .any(|key| {
+            env_has_value(env, key) || std::env::var(key).is_ok_and(|v| !v.trim().is_empty())
+        });
+    if !has_proxy {
+        let endpoint = origin.parse().expect("HTTPS proxy origin");
+        let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
+        if let Some(proxy) = matcher.intercept(&endpoint) {
+            cmd.env("HTTPS_PROXY", proxy.uri().to_string());
+        }
+    }
+}
+
 fn anthropic_auth_value(env_vars: &HashMap<String, String>) -> Option<&str> {
     env_value(env_vars, "ANTHROPIC_AUTH_TOKEN").or_else(|| env_value(env_vars, "ANTHROPIC_API_KEY"))
 }
@@ -16605,6 +16691,41 @@ fn emit_usage(app: &tauri::AppHandle, run_id: &str, usage: &serde_json::Value) {
         "ai-cli-usage",
         serde_json::json!({ "runId": run_id, "usage": usage }),
     );
+}
+
+fn add_cli_usage(total: &mut serde_json::Value, counts: &[(&str, Option<u64>)]) -> bool {
+    if !counts.iter().any(|(_, count)| count.is_some_and(|n| n > 0)) {
+        return false;
+    }
+    for &(key, count) in counts {
+        if let Some(count) = count {
+            total[key] = total[key].as_u64().unwrap_or(0).saturating_add(count).into();
+        }
+    }
+    true
+}
+
+fn publish_cli_usage(app: &tauri::AppHandle, run_id: &str, slot: &Mutex<Option<serde_json::Value>>, usage: &serde_json::Value) {
+    if let Ok(mut current) = slot.lock() {
+        *current = Some(usage.clone());
+    }
+    emit_usage(app, run_id, usage);
+}
+
+fn zcode_model_usage(event: &serde_json::Value) -> Option<[(&'static str, Option<u64>); 5]> {
+    let params = &event["params"];
+    // App-server maps model completion to a session.updated notification.
+    if !matches!(params["type"].as_str(), Some("session.updated" | "model_complete")) {
+        return None;
+    }
+    let usage = &params["payload"]["usage"];
+    usage.is_object().then(|| [
+        ("input_tokens", usage["inputTokens"].as_u64()),
+        ("output_tokens", usage["outputTokens"].as_u64()),
+        ("total_tokens", usage["totalTokens"].as_u64()),
+        ("cached_input_tokens", usage["cacheReadTokens"].as_u64()),
+        ("cacheCreationInputTokens", usage["cacheWriteTokens"].as_u64()),
+    ])
 }
 
 fn spawn_ai_cli_stdout_reader<F>(
@@ -18567,7 +18688,16 @@ async fn ai_cli_runtime(
         // `%APPDATA%\npm\dsh.cmd` shim while leaving the package body intact.
         // If the stored cli_command is a stale shim path that no longer exists,
         // fall back to the package's `lib/bin.js` (spawned via node below).
-        let binary = if cli_command
+        let protocol = cli_runtime::adapter_protocol(&adapter);
+        let gemini_google_account = protocol == "gemini" && env_vars.as_ref().is_some_and(|env| {
+            env_value(env, "UGS_GEMINI_GOOGLE_ACCOUNT") == Some("1")
+                && !env_has_value(env, "GEMINI_API_KEY")
+                && !env_has_value(env, "GOOGLE_API_KEY")
+                && !env_has_value(env, "GOOGLE_GEMINI_BASE_URL")
+        });
+        let binary = if gemini_google_account {
+            gemini_account::binary()?.to_string_lossy().into_owned()
+        } else if cli_command
             .as_deref()
             .map(|s| {
                 let lower = s.to_ascii_lowercase();
@@ -18604,17 +18734,22 @@ async fn ai_cli_runtime(
         // resolved absolute path also makes the dsh/zcode node-entry lookups
         // below deterministic.
         let binary = cli_runtime::resolve_launch_binary(&binary).unwrap_or(binary);
-        let protocol = cli_runtime::adapter_protocol(&adapter);
         let is_claude = protocol == "claude";
         let is_codex = protocol == "codex";
         let is_gemini = protocol == "gemini";
+        let google_gemini_channel = env_vars.as_ref().is_some_and(|env| {
+            is_gemini
+                && env_has_value(env, "GEMINI_API_KEY")
+                && env_value(env, "GOOGLE_GEMINI_BASE_URL").is_some_and(is_google_gemini_api)
+        });
         let is_kimi = protocol == "kimi";
         let is_dsh = protocol == "deepseek-harness";
         let is_zcode = protocol == "zcode";
         let is_grok = protocol == "grok";
-        // Kuro exposes OpenAI-compatible chat but not Gemini's native endpoint.
-        // Keep the selected Gemini CLI and model; translate only this gateway.
-        let _gemini_kuro_proxy = if is_gemini {
+        let cli_usage = Arc::new(Mutex::new(None::<serde_json::Value>));
+        // Kuro's Gemini models expect native generation. The per-run proxy keeps
+        // CLI utility calls on the selected model and reports gateway usage.
+        let _gemini_kuro_proxy = if is_gemini && !gemini_google_account {
             let base = env_vars.as_ref().and_then(|env| env_value(env, "GOOGLE_GEMINI_BASE_URL")).map(str::to_owned)
                 .or_else(|| std::env::var("GOOGLE_GEMINI_BASE_URL").ok());
             if base.as_deref().is_some_and(gemini_kuro_proxy::is_kuro_gateway) {
@@ -18622,7 +18757,19 @@ async fn ai_cli_runtime(
                     .or_else(|| std::env::var("GOOGLE_API_KEY").ok())
                     .filter(|key| !key.trim().is_empty())
                     .ok_or("Kuro Gemini 渠道未配置 API Key")?;
-                let proxy = gemini_kuro_proxy::KuroGeminiProxy::start(key)?;
+                let usage = Arc::clone(&cli_usage);
+                let usage_app = app.clone();
+                let usage_run_id = run_id.clone();
+                let selected_model = model
+                    .as_deref()
+                    .filter(|model| cli_runtime::should_pass_model(&adapter, model))
+                    .map(str::to_owned);
+                let proxy = gemini_kuro_proxy::KuroGeminiProxy::start(key, selected_model, move |report| {
+                    if let Ok(mut current) = usage.lock() {
+                        *current = Some(report.clone());
+                        emit_usage(&usage_app, &usage_run_id, report);
+                    }
+                })?;
                 let env = env_vars.get_or_insert_with(HashMap::new);
                 env.insert("GOOGLE_GEMINI_BASE_URL".into(), proxy.base_url.clone());
                 env.insert("GEMINI_API_KEY".into(), proxy.token.clone());
@@ -18790,6 +18937,9 @@ async fn ai_cli_runtime(
                 }
                 args.push("-".into());
             }
+        } else if gemini_google_account {
+            args.extend(gemini_account::launch_args(model.as_deref(), permission.as_deref(), &extra_workspace_paths));
+            workdir = cwd.as_deref().map(str::trim).map(PathBuf::from).filter(|path| path.is_dir());
         } else if is_gemini {
             // Gemini CLI has its own headless/MCP flags. The prompt still goes
             // through stdin; an empty --prompt enables non-interactive mode
@@ -18826,6 +18976,11 @@ async fn ai_cli_runtime(
                 .as_deref()
                 .filter(|m| cli_runtime::should_pass_model(&adapter, m))
             {
+                let m = if google_gemini_channel {
+                    m.strip_prefix("models/").unwrap_or(m)
+                } else {
+                    m
+                };
                 args.push("--model".into());
                 args.push(m.to_string());
             }
@@ -19013,7 +19168,7 @@ async fn ai_cli_runtime(
             // baseURL is read from DEEPSEEK_BASE_URL, which the resolver
             // already injects for dsh. Both are optional — when absent, the
             // patch row is omitted and dsh's own defaults/settings.yaml win.
-            let dsh_root = dsh_log::ugs_dsh_sessions_root();
+            let dsh_root = dsh_log::ugs_dsh_sessions_root().join(format!("run-{}-{}", std::process::id(), temp_stamp()));
             let _ = std::fs::create_dir_all(&dsh_root);
             let dsh_patch_path =
                 temp_output_path_for_cwd(cwd.as_deref(), "ultragamestudio-dsh", "yml");
@@ -19454,7 +19609,9 @@ async fn ai_cli_runtime(
             }
         }
 
-        let mut cmd = if let Some(entry) = dsh_node_entry.as_deref() {
+        let mut cmd = if gemini_google_account {
+            build_launch_command(&binary, &args, &None)
+        } else if let Some(entry) = dsh_node_entry.as_deref() {
             // dsh direct-node launch: `node <bin.js> --profile headless <task>`.
             // Skip the launch-shell wrapper entirely so the long task argv goes
             // straight to CreateProcess (no cmd.exe 8191-char truncation).
@@ -19492,6 +19649,13 @@ async fn ai_cli_runtime(
                     }
                     cmd.env(key, value);
                 }
+            }
+        }
+        if let Some(env) = env_vars.as_ref() {
+            if gemini_google_account {
+                gemini_account::configure(&mut cmd, env);
+            } else if google_gemini_channel {
+                configure_google_gemini_cli(&mut cmd, env);
             }
         }
         if let Some(key) = codex_channel_key.as_deref() {
@@ -19944,6 +20108,11 @@ async fn ai_cli_runtime(
             std::thread::spawn(move || {
                 let _slot = stdin_slot;
                 if let Some(mut stdin) = stdin_pipe {
+                    let prompt = if gemini_google_account {
+                        gemini_account::prompt_message(&prompt)
+                    } else {
+                        prompt
+                    };
                     let _ = stdin.write_all(prompt.as_bytes());
                 }
             })
@@ -19985,8 +20154,7 @@ async fn ai_cli_runtime(
         let codex_usage_reader = Arc::clone(&codex_usage);
         // Claude reports per-message usage during streaming and cumulative
         // usage on the result event. Keep the latest aggregate for the caller.
-        let claude_usage = Arc::new(Mutex::new(None::<serde_json::Value>));
-        let claude_usage_reader = Arc::clone(&claude_usage);
+        let cli_usage_reader = Arc::clone(&cli_usage);
         // Claude/gemini stream-json can end on a terminal `result` event that
         // reports a FAILED turn (is_error / subtype "error_*") with no usable
         // text. Capture that error so an otherwise-empty turn surfaces the real
@@ -20040,6 +20208,7 @@ async fn ai_cli_runtime(
             let active_tracer = Arc::clone(&dsh_tracer_active);
             let cancel_tracer = Arc::clone(&dsh_tracer_cancel);
             let tracer_slot = stream_slot.clone();
+            let usage_tracer = Arc::clone(&cli_usage);
             Some(std::thread::spawn(move || {
                 let _slot = tracer_slot;
                 dsh_log::run_tracer(dsh_log::DshTracerConfig {
@@ -20052,6 +20221,7 @@ async fn ai_cli_runtime(
                     received: received_tracer,
                     active: active_tracer,
                     cancel: cancel_tracer,
+                    usage: usage_tracer,
                 });
             }))
         } else {
@@ -20117,6 +20287,9 @@ async fn ai_cli_runtime(
             // so we can wrap the model's chain-of-thought in `<think>` markers
             // and close it when text resumes (mirrors the claude convention).
             let mut zcode_in_think = false;
+            let mut zcode_usage = serde_json::json!({});
+            let mut zcode_usage_events = std::collections::HashSet::new();
+            let mut kimi_session_id = None;
             // codex: last error message seen on stdout (`error` / `turn.failed`
             // events). Both events carry the same message, so dedupe here —
             // only the first copy is pushed into the streamed output.
@@ -20137,6 +20310,7 @@ async fn ai_cli_runtime(
                 let _ = app2.emit(event, payload);
             };
             let mut init_done = false;
+            let mut account_stream = gemini_account::Stream::default();
             // Surface the `requesting` status once so the gap between session
             // init and the first token isn't filled only by "still running"
             // heartbeats (a slow first token on a cold/large request can take
@@ -20306,6 +20480,13 @@ async fn ai_cli_runtime(
                         match method {
                             "session/event" => {
                                 let payload = v.get("params").and_then(|p| p.get("payload"));
+                                if let Some(counts) = zcode_model_usage(&v) {
+                                    let is_new = v.pointer("/params/eventId").and_then(|v| v.as_str())
+                                        .map_or(true, |id| zcode_usage_events.insert(id.to_string()));
+                                    if is_new && add_cli_usage(&mut zcode_usage, &counts) {
+                                        publish_cli_usage(&app2, &run2, &cli_usage_reader, &zcode_usage);
+                                    }
+                                }
                                 let kind = payload
                                     .and_then(|p| p.get("kind"))
                                     .and_then(|k| k.as_str());
@@ -20420,6 +20601,9 @@ async fn ai_cli_runtime(
                             Ok(v) => v,
                             Err(_) => continue,
                         };
+                        if v["role"] == "meta" && v["type"] == "session.resume_hint" {
+                            kimi_session_id = v["session_id"].as_str().map(str::to_owned);
+                        }
                         if v.get("role").and_then(|r| r.as_str()) == Some("assistant") {
                             let text = extract_kimi_assistant_text(v.get("content"));
                             if let Some(tx) = text {
@@ -20749,57 +20933,83 @@ async fn ai_cli_runtime(
                         Err(_) => continue,
                     };
                     if parse_gemini {
-                        match v.get("type").and_then(|t| t.as_str()) {
-                            Some("init") => {
-                                if !init_done {
-                                    init_done = true;
-                                    let model = progress_model_hint2
-                                        .as_deref()
-                                        .or_else(|| v.get("model").and_then(|m| m.as_str()))
-                                        .unwrap_or("");
-                                    let line = if model.is_empty() {
-                                        "⚙ 会话已启动，开始处理…".to_string()
-                                    } else {
-                                        format!("⚙ 会话已启动（{model}），开始处理…")
-                                    };
-                                    progress.emit_now(&format!("{line}\n"));
-                                }
-                            }
-                            Some("message") => {
-                                if v.get("role").and_then(|role| role.as_str())
-                                    == Some("assistant")
-                                {
-                                    if let Some(tx) =
-                                        v.get("content").and_then(|content| content.as_str())
-                                    {
-                                        acc.push_str(tx);
-                                        progress.push(tx);
-                                        received_content_reader.store(true, Ordering::Relaxed);
+                        let events = if gemini_google_account {
+                            account_stream.events(v)
+                        } else {
+                            [Some(v), None]
+                        };
+                        for v in events.into_iter().flatten() {
+                            match v.get("type").and_then(|t| t.as_str()) {
+                                Some("init") => {
+                                    if !init_done {
+                                        init_done = true;
+                                        let model = progress_model_hint2
+                                            .as_deref()
+                                            .or_else(|| v.get("model").and_then(|m| m.as_str()))
+                                            .unwrap_or("");
+                                        let line = if model.is_empty() {
+                                            "⚙ 会话已启动，开始处理…".to_string()
+                                        } else {
+                                            format!("⚙ 会话已启动（{model}），开始处理…")
+                                        };
+                                        progress.emit_now(&format!("{line}\n"));
                                     }
                                 }
-                            }
-                            Some("tool_use") | Some("tool_result") => {
-                                if let Some(patch) = gemini_tool_patch(
-                                    &run2, &v, &mut tool_starts, &mut native_tool_sink,
-                                ) {
-                                    received_content_reader.store(true, Ordering::Relaxed);
-                                    emitted_tool_use_reader.store(true, Ordering::Relaxed);
-                                    progress.emit_now(&encode_tool_patch(&patch));
+                                Some("message") => {
+                                    if v.get("role").and_then(|role| role.as_str())
+                                        == Some("assistant")
+                                    {
+                                        if let Some(tx) =
+                                            v.get("content").and_then(|content| content.as_str())
+                                        {
+                                            acc.push_str(tx);
+                                            progress.push(tx);
+                                            received_content_reader.store(true, Ordering::Relaxed);
+                                        }
+                                    }
                                 }
-                            }
-                            Some("error") => {
-                                if let Some(message) =
-                                    v.get("message").and_then(|value| value.as_str())
-                                {
-                                    progress.emit_now(&format!("\n⚠ {message}\n"));
+                                Some("tool_use") | Some("tool_result") => {
+                                    if let Some(patch) = gemini_tool_patch(
+                                        &run2, &v, &mut tool_starts, &mut native_tool_sink,
+                                    ) {
+                                        received_content_reader.store(true, Ordering::Relaxed);
+                                        emitted_tool_use_reader.store(true, Ordering::Relaxed);
+                                        progress.emit_now(&encode_tool_patch(&patch));
+                                    }
                                 }
+                                Some("error") => {
+                                    if let Some(message) =
+                                        v.get("message").and_then(|value| value.as_str())
+                                    {
+                                        progress.emit_now(&format!("\n⚠ {message}\n"));
+                                    }
+                                }
+                                Some("result") => {
+                                    if gemini_google_account {
+                                        if let Some(error) = claude_result_failure(&v) {
+                                            if let Ok(mut slot) = claude_stream_error_reader.lock() {
+                                                *slot = Some(error);
+                                            }
+                                        }
+                                        stream_result_seen_reader.store(true, Ordering::Relaxed);
+                                    }
+                                    if v.get("stats").is_some_and(serde_json::Value::is_object) {
+                                        if let Ok(mut current) = cli_usage_reader.lock() {
+                                            // The proxy has the original, richer gateway counters.
+                                            if current.is_none() {
+                                                *current = Some(v.clone());
+                                                emit_usage(&app2, &run2, &v);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                         continue;
                     }
                     if let Some(usage) = claude_usage_tracker.observe(&v) {
-                        if let Ok(mut current) = claude_usage_reader.lock() {
+                        if let Ok(mut current) = cli_usage_reader.lock() {
                             *current = Some(usage.clone());
                         }
                         emit_usage(&app2, &run2, &usage);
@@ -20994,6 +21204,9 @@ async fn ai_cli_runtime(
                 }
             }
             progress.flush();
+            if let Some(usage) = kimi_session_id.as_deref().and_then(kimi_log::session_usage) {
+                publish_cli_usage(&app2, &run2, &cli_usage_reader, &usage);
+            }
             if parse_zcode {
                 // zcode `--json` prints one structured envelope whose `response`
                 // field is the final answer. Parse it once at EOF (the envelope
@@ -21010,7 +21223,7 @@ async fn ai_cli_runtime(
                     }
                     if let Some(usage) = envelope.get("usage") {
                         if !usage.is_null() {
-                            if let Ok(mut current) = claude_usage_reader.lock() {
+                            if let Ok(mut current) = cli_usage_reader.lock() {
                                 *current = Some(usage.clone());
                             }
                             emit_usage(&app2, &run2, usage);
@@ -21371,6 +21584,15 @@ async fn ai_cli_runtime(
             }
         }
 
+        if gemini_google_account && matches!(&wait_result, Ok(WaitOutcome::Exited(status)) if status.success())
+            && !stream_result_seen.load(Ordering::Relaxed)
+        {
+            return Err(append_cli_error_context(
+                "Google 账号调用未返回完成事件。请检查登录状态后重试。".into(),
+                &output,
+                &stderr,
+            ));
+        }
         match wait_result {
             Err(err) => Err(append_cli_error_context(err, &output, &stderr)),
             Ok(WaitOutcome::Exited(status))
@@ -21411,11 +21633,8 @@ async fn ai_cli_runtime(
                         ));
                     }
                 }
-                // Codex completions come through the dedicated outcomes above; a
-                // plain process exit is the claude/gemini path, so prefer the
-                // claude usage snapshot (falls back to codex for safety).
-                let usage = if claude_usage.lock().ok().is_some_and(|u| u.is_some()) {
-                    &claude_usage
+                let usage = if cli_usage.lock().ok().is_some_and(|u| u.is_some()) {
+                    &cli_usage
                 } else {
                     &codex_usage
                 };
@@ -21499,9 +21718,8 @@ async fn ai_cli_runtime(
                         ));
                     }
                 }
-                // Prefer the claude usage snapshot.
-                let usage = if claude_usage.lock().ok().is_some_and(|u| u.is_some()) {
-                    &claude_usage
+                let usage = if cli_usage.lock().ok().is_some_and(|u| u.is_some()) {
+                    &cli_usage
                 } else {
                     &codex_usage
                 };
@@ -21515,6 +21733,36 @@ async fn ai_cli_runtime(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn background_job_probe_rejects_reused_pid() {
+        let path = std::env::temp_dir().join(format!(
+            "ugs-job-pid-{}-{}.json",
+            std::process::id(),
+            super::temp_stamp()
+        ));
+        let now = super::system_time_to_ms(std::time::SystemTime::now()).unwrap();
+        let pid = std::process::id();
+        let probe = |started_at| {
+            let manifest = serde_json::json!({
+                "schema": 1,
+                "pid": pid,
+                "startedAt": started_at,
+                "done": {},
+            });
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            super::probe_background_job(&path, None, now)
+                .unwrap()
+                .pid_alive
+        };
+        let registered_after_process_start = probe(now);
+        let registered_before_process_start = probe(now - 86_400_000);
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(registered_after_process_start, Some(true));
+        assert_eq!(registered_before_process_start, Some(false));
+    }
+
     #[test]
     fn context_compression_only_marks_native_completion() {
         for event in [
@@ -23594,6 +23842,25 @@ requires_openai_auth = true\n";
     }
 
     #[cfg(windows)]
+    #[test]
+    fn gemini_terminal_usage_reaches_cli_result() {
+        let (result, _, _) = run_stdio_fixture("gemini-usage", "gemini", 30, 10);
+        let result = result.expect("Gemini fixture should complete");
+        assert_eq!(result.text, "fixture complete");
+        let usage = result.usage.expect("Gemini terminal usage should be preserved");
+        assert_eq!(usage["stats"]["input_tokens"], 24955);
+        assert_eq!(usage["stats"]["cached"], 512);
+    }
+
+    #[test]
+    fn records_zcode_usage_from_model_completion_notifications() {
+        let event = serde_json::json!({"method":"session/event","params":{"type":"session.updated","eventId":"req-1","payload":{"querySource":"main_turn","usage":{"inputTokens":180,"outputTokens":10,"totalTokens":190,"cacheReadTokens":40,"cacheWriteTokens":8}}}});
+        let mut total = serde_json::json!({});
+        assert!(add_cli_usage(&mut total, &zcode_model_usage(&event).unwrap()));
+        assert_eq!(total, serde_json::json!({"input_tokens":180,"output_tokens":10,"total_tokens":190,"cached_input_tokens":40,"cacheCreationInputTokens":8}));
+    }
+
+    #[cfg(windows)]
     fn run_stdio_fixture(mode: &str, adapter: &str, timeout: u64, idle: u64)
         -> (Result<AiCliResult, String>, std::time::Duration, std::path::PathBuf)
     {
@@ -25261,6 +25528,30 @@ requires_openai_auth = true\n";
     }
 
     #[test]
+    fn google_gemini_cli_uses_native_endpoint_and_preserves_explicit_proxy() {
+        assert!(is_google_gemini_api(
+            "https://generativelanguage.googleapis.com/v1beta/openai/"
+        ));
+        assert!(!is_google_gemini_api(
+            "https://generativelanguage.googleapis.com.example/v1beta/openai/"
+        ));
+        assert!(!is_google_gemini_api("http://generativelanguage.googleapis.com"));
+
+        let env = HashMap::from([
+            ("GOOGLE_GEMINI_BASE_URL".into(), "https://generativelanguage.googleapis.com/v1beta/openai/".into()),
+            ("GEMINI_API_KEY".into(), "channel-key".into()),
+            ("HTTPS_PROXY".into(), "http://127.0.0.1:8000".into()),
+        ]);
+        let mut cmd = Command::new("gemini");
+        cmd.envs(&env);
+        configure_google_gemini_cli(&mut cmd, &env);
+        let effective: HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(effective[std::ffi::OsStr::new("GOOGLE_GEMINI_BASE_URL")], Some(std::ffi::OsStr::new("")));
+        assert_eq!(effective[std::ffi::OsStr::new("GEMINI_API_KEY")], Some(std::ffi::OsStr::new("channel-key")));
+        assert_eq!(effective[std::ffi::OsStr::new("HTTPS_PROXY")], Some(std::ffi::OsStr::new("http://127.0.0.1:8000")));
+    }
+
+    #[test]
     fn normalizes_spawn_env_free_proxy_channel_models() {
         let mut env = HashMap::new();
         env.insert(
@@ -25563,6 +25854,8 @@ pub fn run() {
             local_model_status,
             local_model_list,
             list_remote_models,
+            gemini_account::list_gemini_account_models,
+            gemini_account::open_gemini_account_login,
             list_codex_models,
             list_zcode_models,
             generate_cloudflare_image,

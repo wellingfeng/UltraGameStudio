@@ -18,6 +18,7 @@ vi.mock('@/lib/composerStorage', () => ({ flushPersonalInstructionsDiskWrites: a
 vi.mock('@/lib/downloadRegistry', () => ({ flushAssetIndex: async () => {} }));
 vi.mock('@/store/composerDraftPersistence', () => ({ flushComposerDraftPersist: async () => {} }));
 vi.mock('@/store/channelRegistry', () => ({ activeRunChannels: () => [], activeAiEditChannels: () => [] }));
+vi.mock('@/store/history/store', () => ({ historyStore: { flush: async () => {} } }));
 
 import { installQuitFlushHandler, resetQuitFlushForTests } from './quitFlush';
 

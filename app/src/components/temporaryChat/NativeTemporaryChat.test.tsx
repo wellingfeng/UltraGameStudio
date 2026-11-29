@@ -1,6 +1,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { SHORTCUT_SETTINGS_STORAGE_KEY } from '@/lib/keyboardShortcuts';
 import NativeTemporaryChat from './NativeTemporaryChat';
 
 const native = vi.hoisted(() => ({
@@ -29,6 +30,28 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 async function render() { await act(async () => root.render(<NativeTemporaryChat id="test-id" number="1" />)); }
+
+it('独立窗口加载快捷键，并接收主窗口保存的更新', async () => {
+  const setKey = (key: string) => {
+    const settings = JSON.stringify({ 'temporary-chat-send': { key } });
+    window.localStorage.setItem(SHORTCUT_SETTINGS_STORAGE_KEY, settings);
+    return settings;
+  };
+  setKey('Enter');
+  try {
+    await render();
+    const frame = host.querySelector('iframe')!;
+    const post = vi.spyOn(frame.contentWindow!, 'postMessage');
+    frame.dispatchEvent(new Event('load'));
+    expect(post).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'send-shortcut', label: 'Enter' }), '*');
+
+    const newValue = setKey('F8');
+    window.dispatchEvent(new StorageEvent('storage', { key: SHORTCUT_SETTINGS_STORAGE_KEY, newValue }));
+    expect(post).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'send-shortcut', label: 'F8' }), '*');
+  } finally {
+    window.localStorage.removeItem(SHORTCUT_SETTINGS_STORAGE_KEY);
+  }
+});
 
 it('四边和四角使用对应的系统窗口缩放方向', async () => {
   await render();

@@ -4350,6 +4350,47 @@ describe('simple-workflow chat mode', () => {
     ]);
   });
 
+  it('keeps the latest user request in an oversized Google-account Gemini CLI prompt', async () => {
+    const workflow = simpleBlueprint('Simple chat');
+    const selection = { adapter: 'gemini', modelClass: 'default' } as const;
+    workflow.meta.gateway = { defaults: selection };
+    resetStore(workflow);
+    useStore.setState({
+      personalInstructionsByModel: { [personalInstructionsKey(selection)]: '背景说明'.repeat(12_000) },
+      messages: [
+        { id: 'old-user', role: 'user', text: '上一轮任务：生成 V2。', createdAt: 1 },
+        { id: 'old-answer', role: 'assistant', text: `<think>${'推'.repeat(70_000)}</think>V2 已完成。`, createdAt: 2 },
+      ],
+    });
+    tauriMocks.isTauri.mockReturnValue(true);
+    gatewayMocks.resolveCliGatewayRoute.mockResolvedValue({
+      selection,
+      ...selection,
+      model: 'gemini-4-neon-medium',
+      transport: 'cli',
+      mode: 'cli',
+      label: 'MyGemini（Google 账号）',
+      source: 'global',
+      cliCommand: 'agy',
+      env: { UGS_GEMINI_GOOGLE_ACCOUNT: '1' },
+    });
+    tauriMocks.aiEditViaCli.mockResolvedValue('已收到 V3 任务。');
+
+    const request = `按新要求重写 V3。${'改'.repeat(4_000)}保留结尾要求。`;
+    useStore.getState().sendPrompt(request);
+    await waitFor(() => !useStore.getState().aiStreaming && tauriMocks.aiEditViaCli.mock.calls.length > 0, 'agy CLI chat call');
+
+    const [prompt, adapter, options] = tauriMocks.aiEditViaCli.mock.calls[0];
+    expect(adapter).toBe('gemini');
+    expect(options.cliCommand).toBe('agy');
+    expect(new TextEncoder().encode(prompt).byteLength).toBeLessThanOrEqual(90_000);
+    expect(prompt).toContain(`本轮用户请求：${request}`);
+    expect(prompt).toContain('助手：V2 已完成。');
+    expect(prompt.indexOf(request)).toBeLessThan(prompt.indexOf('上一轮任务：生成 V2。'));
+    expect(prompt).not.toContain('<think>');
+    expect(prompt).not.toContain('\uFFFD');
+  });
+
   it('keeps a localOnly translation note out of the next turn transcript', async () => {
     resetStore(simpleBlueprint('Simple chat'));
     mockDirectRoute();
@@ -5393,11 +5434,14 @@ describe('simple-workflow chat mode', () => {
     );
     expect(useStore.getState().chattingSessions.length).toBe(0);
     expect(useStore.getState().aiStreaming).toBe(false);
-    expect(
-      useStore
-        .getState()
-        .messages.some((m) => m.role === 'assistant' && m.text.includes('会话已中断')),
-    ).toBe(true);
+    const assistantMessages = useStore
+      .getState()
+      .messages.filter((m) => m.role === 'assistant');
+    expect(assistantMessages).toHaveLength(1);
+    expect(assistantMessages[0].text).toContain('会话已中断');
+    expect(assistantMessages[0].text).not.toContain('生成中');
+    expect(assistantMessages[0].localOnly).toBe(true);
+    expect(typeof assistantMessages[0].completedAt).toBe('number');
   });
 
   it('stops an active CLI simple chat by cancelling its run id', async () => {
@@ -5436,6 +5480,15 @@ describe('simple-workflow chat mode', () => {
     expect(runId).toEqual(expect.any(String));
     expect(tauriMocks.cancelAiCli).toHaveBeenCalledWith(runId);
     expect(useStore.getState().chattingSessions.length).toBe(0);
+    const assistantMessages = useStore
+      .getState()
+      .messages.filter((m) => m.role === 'assistant');
+    expect(assistantMessages).toHaveLength(1);
+    expect(assistantMessages[0].text).toContain('会话已中断');
+    expect(assistantMessages[0].text).not.toContain('生成中');
+    expect(assistantMessages[0].routeLabel).toContain('Claude Code');
+    expect(assistantMessages[0].localOnly).toBe(true);
+    expect(typeof assistantMessages[0].completedAt).toBe('number');
   });
 
   it('keeps the latest completed status when an interrupted session is reopened after a history write failure', async () => {

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const native = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@/lib/tauri', () => ({ tauriAvailable: () => true }));
+vi.mock('@/store/useStore', () => ({ useStore: { getState: () => ({ composer: { workspace: '' }, workspaces: [] }) } }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: native.invoke, Channel: class {} }));
 
 import { TemporaryChat, type ChatEvent, type ChatPort } from './chat';
@@ -71,6 +72,23 @@ describe('随手聊桌面历史', () => {
     expect(group.storageError).toBe('');
     expect(localStorage.getItem(storageKey)).toBeNull();
     expect([...files.values()][0]).toContain('旧回答');
+  });
+
+  it('恢复历史时把误存为回答的工具协议还原为可重试的失败', async () => {
+    const raw = '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="search_project">\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>';
+    const example = `这是一段协议示例：\n\n\`\`\`text\n${raw}\n\`\`\``;
+    native.invoke.mockResolvedValueOnce(JSON.stringify({ selectedId: 'old', sessions: [{
+      id: 'old', title: '旧记录', updatedAt: 1, turns: [
+        { user: '解释协议', assistant: example, status: 'done' },
+        { user: '查项目', assistant: raw, status: 'done' },
+      ],
+    }] }));
+    const group = new ChatSessions(`dsml-${crypto.randomUUID()}`);
+    await group.ready;
+    expect(group.sessions[0].turns).toEqual([
+      { user: '解释协议', assistant: example, status: 'done' },
+      { user: '查项目', assistant: '', status: 'error', error: '项目工具调用未执行。' },
+    ]);
   });
 
   it('历史加载期间禁止改写；加载或解析失败时保护原数据', async () => {

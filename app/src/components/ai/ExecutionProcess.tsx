@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { ChevronRight } from 'lucide-react';
 import ReasoningBlock from './ReasoningBlock';
 import ToolCard from './ToolCard';
@@ -23,6 +23,16 @@ function nestTools(events: ToolEvent[]): Array<{ event: ToolEvent; children: Too
   return events
     .filter((event) => !event.parentId || !ids.has(event.parentId))
     .map((event) => ({ event, children: childrenByParent.get(event.id) ?? [] }));
+}
+
+/** Mount on first reveal, then retain the contents and their disclosure state. */
+function ExecutionStep({ visible, children }: { visible: boolean; children: ReactNode }) {
+  const [revealed, setRevealed] = useState(visible);
+  if (!revealed) {
+    if (!visible) return null;
+    setRevealed(true);
+  }
+  return <div className="ai-execution-process__step" hidden={!visible}>{children}</div>;
 }
 
 /** A quiet disclosure for one consecutive run of reasoning and tool events. */
@@ -88,7 +98,7 @@ export default function ExecutionProcess({
       ))}
       <div id={bodyId} className="ai-execution-process__body">
         {segments.map((segment, index) => segment.type === 'reasoning' ? (
-          <div key={`reasoning-${index}`} className="ai-execution-process__step" hidden={!expanded && segment.done}>
+          <ExecutionStep key={`reasoning-${index}`} visible={expanded || !segment.done}>
             <ReasoningBlock
               text={segment.text}
               done={segment.done}
@@ -98,19 +108,18 @@ export default function ExecutionProcess({
               onOpenFile={onOpenFile}
               cwd={cwd}
             />
-          </div>
+          </ExecutionStep>
         ) : (
           <div key={`tools-${index}`} className="ai-tools-group flex flex-col">
             {segment.events.filter((event) => childrenById.has(event.id)).map((event, toolIndex) => {
               const children = childrenById.get(event.id) ?? [];
               return (
-              <div
-                key={`tool-${toolIndex}`}
-                className="ai-execution-process__step"
-                hidden={!expanded && event.status === 'done' && children.every((child) => child.status === 'done')}
-              >
-                <ToolCard event={event} childrenEvents={children} onOpenFile={onOpenFile} cwd={cwd} keepActiveChildrenVisible />
-              </div>
+                <ExecutionStep
+                  key={`tool-${toolIndex}`}
+                  visible={expanded || event.status !== 'done' || children.some((child) => child.status !== 'done')}
+                >
+                  <ToolCard event={event} childrenEvents={children} onOpenFile={onOpenFile} cwd={cwd} keepActiveChildrenVisible />
+                </ExecutionStep>
               );
             })}
           </div>

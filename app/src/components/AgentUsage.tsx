@@ -5,7 +5,7 @@ import { localDayKey, migrateAgentUsageHistory, readActiveAgentUsage, readAgentU
 import './AgentUsage.css';
 
 function applicationName(value: string): string {
-  return ({ codex: 'Codex', 'claude-code': 'Claude Code', gemini: 'Gemini' } as Record<string, string>)[value] ?? (value || '—');
+  return ({ codex: 'Codex', 'claude-code': 'Claude Code', gemini: 'Gemini', kimi: 'Kimi', 'deepseek-harness': 'DeepSeek Harness', zcode: 'ZCode', grok: 'Grok' } as Record<string, string>)[value] ?? (value || '—');
 }
 
 function tokenCount(value: number): string {
@@ -77,9 +77,11 @@ export default function AgentUsage({ locale = 'zh-CN' }: { locale?: Locale }) {
         {visible.length ? <table><thead><tr><th>{zh ? '时间' : 'Time'}</th><th>{zh ? '应用' : 'Agent'}</th><th>{zh ? '供应商' : 'Provider'}</th><th>{zh ? '模型' : 'Model'}</th><th>{zh ? '成本' : 'Cost'}</th><th>{zh ? '新增输入' : 'New input'}</th><th>{zh ? '输出' : 'Output'}</th><th>{zh ? '缓存命中' : 'Cached'}</th><th title={zh ? '输出 Token 除以调用总时长，包含工具执行和等待' : 'Output tokens divided by total call time, including tools and waiting'}>{zh ? '速度' : 'Speed'}</th><th title={zh ? '首次文本或 Agent 进度的等待时间' : 'Time to first text or agent progress'}>{zh ? '首响' : 'First'}</th></tr></thead>
           <tbody>{visible.map((row) => {
             const prefix = row.estimated ? '≈' : '';
+            const cacheReported = row.cacheReported ?? !row.estimated;
+            const inputPrefix = row.estimated || !cacheReported ? '≈' : '';
             const elapsed = row.running ? now - row.recordedAt : row.elapsedMs;
             const speed = elapsed && row.outputTokens ? row.outputTokens * 1000 / elapsed : null;
-            return <tr key={row.id} data-status={row.running ? 'running' : 'completed'}><td>{formatTime(row.recordedAt)}{row.running && <span className="ugs-agent-usage-running">{zh ? '进行中' : 'Running'}</span>}</td><td>{applicationName(row.application)}</td><td title={row.provider}>{row.provider || '—'}</td><td title={row.model}>{row.model || '—'}</td><td>{row.costUsd === undefined ? '—' : `$${row.costUsd.toFixed(4)}`}</td><td>{row.hasUsage ? `${prefix}${tokenCount(Math.max(0, row.inputTokens - row.cachedInputTokens))}` : '—'}</td><td>{row.hasUsage ? `${prefix}${tokenCount(row.outputTokens)}` : '—'}</td><td>{!row.hasUsage || row.estimated ? '—' : tokenCount(row.cachedInputTokens)}</td><td>{speed === null ? '—' : `≈${speed.toFixed(1)} tok/s`}</td><td>{row.firstResponseMs === undefined ? '—' : `≈${(row.firstResponseMs / 1000).toFixed(1)}s`}</td></tr>;
+            return <tr key={row.id} data-status={row.running ? 'running' : 'completed'}><td>{formatTime(row.recordedAt)}{row.running && <span className="ugs-agent-usage-running">{zh ? '进行中' : 'Running'}</span>}</td><td>{applicationName(row.application)}</td><td title={row.provider}>{row.provider || '—'}</td><td title={row.model}>{row.model || '—'}</td><td>{row.costUsd === undefined ? '—' : `$${row.costUsd.toFixed(4)}`}</td><td>{row.hasUsage ? `${inputPrefix}${tokenCount(Math.max(0, row.inputTokens - row.cachedInputTokens))}` : '—'}</td><td>{row.hasUsage ? `${prefix}${tokenCount(row.outputTokens)}` : '—'}</td><td>{row.hasUsage && cacheReported ? tokenCount(row.cachedInputTokens) : '—'}</td><td>{speed === null ? '—' : `≈${speed.toFixed(1)} tok/s`}</td><td>{row.firstResponseMs === undefined ? '—' : `≈${(row.firstResponseMs / 1000).toFixed(1)}s`}</td></tr>;
           })}</tbody></table> : <div className="ugs-agent-usage-empty">{zh ? '这一天暂无调用记录' : 'No calls recorded on this day'}</div>}
       </div>
       <div className="ugs-agent-usage-footer">{zh ? '历史记录按本地日期清理；旧记录仅可恢复各会话最后一次调用' : 'Records expire by local date; only the last call of each older session can be recovered'}</div>

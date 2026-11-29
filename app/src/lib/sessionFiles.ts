@@ -311,6 +311,10 @@ function pathsFromEvent(event: ToolEvent): string[] {
   return uniquePaths(out);
 }
 
+export function editedPathsFromToolEvent(event: ToolEvent): string[] {
+  return fileActionForTool(event.name) === 'edited' ? pathsFromEvent(event) : [];
+}
+
 /** Dedup key: separator- and case-insensitive so `A/b.ts` == `a\B.ts`. */
 function dedupeKey(path: string): string {
   return path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();

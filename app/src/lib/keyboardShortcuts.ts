@@ -1,6 +1,7 @@
 export type ShortcutActionId =
   | 'composer-send'
   | 'composer-newline'
+  | 'temporary-chat-send'
   | 'modal-close'
   | 'return-search';
 
@@ -26,6 +27,7 @@ export const SHORTCUT_SETTINGS_EVENT = 'ugs:keyboard-shortcuts-changed';
 export const SHORTCUT_ACTION_IDS: ShortcutActionId[] = [
   'composer-send',
   'composer-newline',
+  'temporary-chat-send',
   'return-search',
   'modal-close',
 ];
@@ -41,6 +43,13 @@ export const DEFAULT_SHORTCUT_SETTINGS: ShortcutSettings = {
   'composer-newline': {
     key: 'Enter',
     ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    metaKey: false,
+  },
+  'temporary-chat-send': {
+    key: 'Enter',
+    ctrlKey: true,
     altKey: false,
     shiftKey: false,
     metaKey: false,
@@ -213,12 +222,15 @@ export function shortcutConflict(
   currentId: ShortcutActionId,
   binding: ShortcutBinding,
 ): ShortcutActionId | null {
+  // The temporary chat composer receives its own key events inside an iframe.
+  if (currentId === 'temporary-chat-send') return null;
   const normalized = normalizeShortcutBinding(binding);
   if (!normalized) return null;
   return (
     SHORTCUT_ACTION_IDS.find(
       (id) =>
         id !== currentId &&
+        id !== 'temporary-chat-send' &&
         sameShortcutBinding(settings[id], normalized),
     ) ?? null
   );

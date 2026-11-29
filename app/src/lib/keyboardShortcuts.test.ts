@@ -104,6 +104,22 @@ describe('keyboard shortcuts', () => {
     ).toBe('composer-newline');
   });
 
+  it('adds an independent send shortcut to existing settings', () => {
+    window.localStorage.setItem(
+      SHORTCUT_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ 'composer-send': { key: 'K', ctrlKey: true } }),
+    );
+    const settings = loadShortcutSettings();
+    const defaultSend = DEFAULT_SHORTCUT_SETTINGS['composer-send'];
+    expect(settings['temporary-chat-send']).toEqual(defaultSend);
+    expect(shortcutConflict(settings, 'composer-send', defaultSend)).toBeNull();
+
+    const enter = settings['composer-newline'];
+    expect(shortcutConflict(settings, 'temporary-chat-send', enter)).toBeNull();
+    saveShortcutSettings(setShortcutBinding(settings, 'temporary-chat-send', enter));
+    expect(loadShortcutSettings()).toEqual({ ...settings, 'temporary-chat-send': enter });
+  });
+
   it('ignores pure modifier key presses while recording', () => {
     expect(
       shortcutFromKeyboardEvent({

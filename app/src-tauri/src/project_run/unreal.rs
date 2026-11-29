@@ -28,7 +28,7 @@ fn read_json(path: &Path) -> Option<Value> {
 }
 
 #[cfg(windows)]
-fn registered_engine(association: &str) -> Option<PathBuf> {
+fn registered_engine(association: &str, accepts: fn(&Path) -> bool) -> Option<PathBuf> {
     if association.is_empty() {
         return None;
     }
@@ -55,7 +55,7 @@ fn registered_engine(association: &str) -> Option<PathBuf> {
             .find_map(|line| line.split_once("REG_SZ").map(|(_, path)| path.trim()))
         {
             let engine = PathBuf::from(path).join("Engine");
-            if is_engine(&engine) {
+            if accepts(&engine) {
                 return Some(engine);
             }
         }
@@ -64,23 +64,33 @@ fn registered_engine(association: &str) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn registered_engine(_: &str) -> Option<PathBuf> {
+fn registered_engine(_: &str, _: fn(&Path) -> bool) -> Option<PathBuf> {
     None
+}
+
+fn find_engine(root: &Path, project: &Path, accepts: fn(&Path) -> bool) -> Option<PathBuf> {
+    let data = read_json(project);
+    let association = data
+        .as_ref()
+        .and_then(|data| data["EngineAssociation"].as_str())
+        .unwrap_or_default();
+    registered_engine(association, accepts).or_else(|| {
+        root.ancestors()
+            .take(4)
+            .map(|parent| parent.join("Engine"))
+            .find(|engine| accepts(engine))
+    })
+}
+
+pub(crate) fn source_engine(root: &Path, project: &Path) -> Option<PathBuf> {
+    find_engine(root, project, |engine| {
+        engine.join("Build/Build.version").is_file() && engine.join("Source").is_dir()
+    })
 }
 
 impl Unreal {
     pub fn detect(root: &Path, project: PathBuf) -> Self {
-        let data = read_json(&project);
-        let association = data
-            .as_ref()
-            .and_then(|data| data["EngineAssociation"].as_str())
-            .unwrap_or_default();
-        let engine = registered_engine(association).or_else(|| {
-            root.ancestors()
-                .take(4)
-                .map(|parent| parent.join("Engine"))
-                .find(|engine| is_engine(engine))
-        });
+        let engine = find_engine(root, &project, is_engine);
         let mut targets: Vec<_> = fs::read_dir(root.join("Source"))
             .into_iter()
             .flatten()

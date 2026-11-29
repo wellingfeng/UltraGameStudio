@@ -2,6 +2,7 @@ mod config;
 mod dap;
 mod unity;
 mod unreal;
+pub(crate) use unreal::source_engine;
 
 use config::Project;
 use dap::{DebugView, Debugger};

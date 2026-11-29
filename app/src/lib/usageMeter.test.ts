@@ -10,9 +10,11 @@ import {
   usageReportFromCliUsage,
   usageReportFromCodex,
   usageReportFromOpenAI,
+  startActiveModelUsage,
   usageTurnFromReport,
   usageTurnFromSnapshots,
 } from './usageMeter';
+import { readActiveAgentUsage } from './agentUsageHistory';
 
 const selection = {
   adapter: 'claude-code',
@@ -23,6 +25,30 @@ describe('usage meter', () => {
   beforeEach(() => {
     window.localStorage.clear();
   });
+
+  it('normalizes Gemini terminal stats without adding cached input twice', () => {
+    expect(usageReportFromCliUsage({ type: 'result', status: 'success', stats: {
+      input_tokens: 24955, output_tokens: 145, total_tokens: 25400, cached: 512,
+    } })).toMatchObject({ inputTokens: 24955, outputTokens: 145, totalTokens: 25400, cacheReadInputTokens: 512 });
+  });
+
+  it.each(['gemini', 'codex', 'claude-code', 'kimi', 'deepseek-harness', 'zcode', 'grok', 'future-cli'])(
+    'displays live estimates for %s until usage arrives', (adapter) => {
+      const activity = startActiveModelUsage({ selection: { ...selection, adapter } }, Date.now(), 'hello');
+      try {
+        activity.onProgress('⚙ 会话已启动，开始处理…\n');
+        activity.onProgress('\n📋 进入步骤 1\n');
+        expect(readActiveAgentUsage()).toEqual([expect.objectContaining({ estimated: true, inputTokens: 2, outputTokens: 0 })]);
+        activity.onProgress('world');
+        expect(readActiveAgentUsage()).toEqual([expect.objectContaining({ estimated: true, outputTokens: 2, cacheReported: false })]);
+        activity.onUsage({ inputTokens: 100, outputTokens: 8, cacheReadInputTokens: 32, costUsd: 0.01 });
+        activity.onProgress('more');
+        expect(readActiveAgentUsage()).toEqual([expect.objectContaining({ estimated: false, inputTokens: 100, outputTokens: 8, cachedInputTokens: 32, costUsd: 0.01 })]);
+      } finally {
+        activity.finish();
+      }
+    },
+  );
 
   it('persists token totals per session context', () => {
     recordEstimatedModelUsageForSelection(

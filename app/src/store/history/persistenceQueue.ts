@@ -138,6 +138,12 @@ export class PersistenceQueue {
     });
   }
 
+  /** Pre-admission preparation failures must remain visible to the barrier. */
+  rejectAdmission<T>(error: unknown): Promise<T> {
+    this.failure ??= { error };
+    return Promise.reject(error);
+  }
+
   private drain(): void {
     if (this.activeKeys.has(undefined)) return;
     while (this.activeKeys.size < 4) {

@@ -1,13 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { DEFAULT_SHORTCUT_SETTINGS } from '@/lib/keyboardShortcuts';
 import { temporaryChatDocument } from './document';
 
 let frame: HTMLIFrameElement | undefined;
 afterEach(() => { frame?.remove(); frame = undefined; vi.restoreAllMocks(); });
 
-it('会话列表支持新建、切换和二次确认删除，并在切换时恢复空状态及草稿', () => {
+function mount() {
   const html = temporaryChatDocument({ fileTab: true });
   frame = document.createElement('iframe'); document.body.append(frame);
-  const win = frame.contentWindow!;
+  const win = frame.contentWindow! as Window & typeof globalThis;
   const doc = win.document;
   doc.open(); doc.write(html.slice(0, html.indexOf('<script nonce')) + '</body></html>'); doc.close();
   const script = html.slice(html.indexOf('>', html.indexOf('<script nonce')) + 1, html.lastIndexOf('</script>'));
@@ -16,10 +17,56 @@ it('会话列表支持新建、切换和二次确认删除，并在切换时恢�
   let receive: (event: { source: unknown; data: unknown }) => void = () => {};
   const fakeWindow = { addEventListener: (type: string, listener: typeof receive) => { if (type === 'message') receive = listener; } };
   new Function('window', 'document', 'parent', 'setInterval', script)(fakeWindow, doc, parent, () => 0);
+  const publish = (next: unknown) => receive({ source: parent, data: { scope: 'ugs-temporary-chat', type: 'state', state: next } });
+  return { doc, win, post, publish, receive, parent };
+}
+
+it('默认用 Ctrl+Enter 发送，更新快捷键时保留草稿并避开输入法确认键', () => {
+  const { doc, win, post, publish, receive, parent } = mount();
+  const state = { models: [{ providerId: 'p', model: 'm', label: '测试' }], selected: 0,
+    busy: false, status: '', error: '', storageError: '', sessionId: 'a', sessions: [], turns: [] };
+  publish(state);
+  const input = doc.querySelector('textarea')!;
+  const send = doc.querySelector<HTMLButtonElement>('#send')!;
+  const press = (options: KeyboardEventInit) => input.dispatchEvent(new win.KeyboardEvent('keydown', {
+    key: 'Enter', bubbles: true, cancelable: true, ...options,
+  }));
+  const sends = () => post.mock.calls.filter(([message]) => message.type === 'send');
+
+  input.value = '草稿';
+  expect(send.title).toBe('发送（Ctrl+Enter）');
+  expect(press({})).toBe(true);
+  expect(press({ ctrlKey: true, shiftKey: true })).toBe(true);
+  expect(press({ ctrlKey: true, isComposing: true })).toBe(true);
+  expect(sends()).toHaveLength(0);
+  expect(press({ ctrlKey: true })).toBe(false);
+  expect(sends()).toHaveLength(1);
+
+  input.value = '保留新草稿';
+  const setting = { scope: 'ugs-temporary-chat', type: 'send-shortcut',
+    binding: DEFAULT_SHORTCUT_SETTINGS['composer-newline'], label: 'Enter' };
+  receive({ source: {}, data: setting });
+  expect(send.title).toBe('发送（Ctrl+Enter）');
+  receive({ source: parent, data: setting });
+  expect(send.title).toBe('发送（Enter）');
+  expect(input.value).toBe('保留新草稿');
+  expect(press({ ctrlKey: true })).toBe(true);
+  expect(press({})).toBe(false);
+  expect(sends()).toHaveLength(2);
+  expect(sends()[1][0].text).toBe('保留新草稿');
+
+  publish({ ...state, busy: true });
+  expect(send.title).toBe('停止生成');
+  expect(press({})).toBe(false);
+  expect(sends()).toHaveLength(2);
+  expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'stop' }), '*');
+});
+
+it('会话列表支持新建、切换和二次确认删除，并在切换时恢复空状态及草稿', () => {
+  const { doc, post, publish } = mount();
   const state = { models: [], selected: 0, busy: false, status: '', error: '', storageError: '',
     sessionId: 'a', sessions: [{ id: 'a', title: '第一条', updatedAt: 1 }, { id: 'b', title: '第二条', updatedAt: 2 }],
     turns: [{ user: '第一条', assistant: ['回答 $x^2$', '', String.raw`$$\frac{a}{b}$$`].join('\n'), status: 'done' }] };
-  const publish = (next: unknown) => receive({ source: parent, data: { scope: 'ugs-temporary-chat', type: 'state', state: next } });
   publish(state);
   expect(doc.querySelectorAll('.assistant math')).toHaveLength(2);
   expect(doc.querySelector('.assistant mfrac')).not.toBeNull();
@@ -42,6 +89,51 @@ it('会话列表支持新建、切换和二次确认删除，并在切换时恢�
   expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'delete-session', id: 'b' }), '*');
   (doc.querySelector('.session-new') as HTMLButtonElement).click();
   expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'new-session' }), '*');
+});
+
+it('模型下拉按渠道搜索，思考深度从对应模型的子菜单提交', () => {
+  const { doc, win, post, publish } = mount();
+  const models = [
+    { providerId: 'kuro', providerName: 'KuroGemini', model: 'gemini-4-argon' },
+    { providerId: 'kuro', providerName: 'KuroGemini', model: 'gemini-4-neon' },
+    { providerId: 'other', providerName: '其他渠道', model: 'neon-other' },
+  ];
+  const state = { models, selected: 0, thinkingOptions: [[], [{ id: 'high', label: '高' }], []], showThinking: true,
+    busy: false, status: '', error: '', storageError: '', sessionId: 'a', sessions: [], turns: [] };
+  publish(state);
+  doc.querySelector<HTMLButtonElement>('#channel-picker')!.click();
+  expect(doc.querySelector('.picker-results')?.textContent).toBe('KuroGemini其他渠道');
+  doc.querySelectorAll<HTMLButtonElement>('.picker-choice')[1].click();
+  expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'select-provider', providerId: 'other' }), '*');
+
+  doc.querySelector<HTMLButtonElement>('#model-picker')!.click();
+  const search = doc.querySelector<HTMLInputElement>('.picker-search')!;
+  search.value = 'neon';
+  search.dispatchEvent(new win.Event('input', { bubbles: true }));
+  expect(Array.from(doc.querySelectorAll('.picker-choice'), node => node.textContent)).toEqual(['gemini-4-neon']);
+  doc.querySelector<HTMLButtonElement>('[aria-label="gemini-4-neon 的思考深度"]')!.click();
+  doc.querySelectorAll<HTMLButtonElement>('.picker-choice')[1].click();
+  expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'select', providerId: 'kuro', model: 'gemini-4-neon', level: 'high' }), '*');
+  publish({ ...state, selected: 1, thinkingLevel: 'high' });
+  expect(doc.querySelector('#model-picker small')?.textContent).toBe('高');
+});
+
+it('在每个失败回合展示明确的失败状态，并允许重试最后一轮', () => {
+  const { doc, post, publish } = mount();
+  publish({
+    models: [], selected: -1, busy: false, status: '', error: '', storageError: '', sessionId: 'a', sessions: [],
+    turns: [
+      { user: '查项目', assistant: '', status: 'error', error: '项目工具调用未执行。' },
+      { user: '读文件', assistant: '', status: 'error', error: '渠道返回的工具调用不完整。' },
+    ],
+  });
+  expect(Array.from(doc.querySelectorAll('.turn .error'), node => node.textContent)).toEqual([
+    '回答失败：项目工具调用未执行。',
+    '回答失败：渠道返回的工具调用不完整。',
+  ]);
+  expect(doc.querySelectorAll('.turn [aria-label="重试"]')).toHaveLength(1);
+  doc.querySelector<HTMLButtonElement>('[aria-label="重试"]')!.click();
+  expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'retry' }), '*');
 });
 
 it('拖拽输入区顶部调整高度，并在输入、窗口变化和取消拖拽时保持正确行为', () => {

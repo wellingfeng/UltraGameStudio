@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { GatewayTextRequest } from '../types';
 import { completeOpenAICompatible } from './openaiCompatible';
 
 function mockOpenAIStream(text: string): Response {
@@ -50,6 +51,77 @@ function mockOpenAIJson(text: string): Response {
 describe('completeOpenAICompatible', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  describe('Gemini service overload', () => {
+    const request: GatewayTextRequest = {
+      route: {
+        selection: { adapter: 'gemini', modelClass: 'models/gemini-4-hydrogen' },
+        adapter: 'gemini',
+        modelClass: 'models/gemini-4-hydrogen',
+        model: 'models/gemini-4-hydrogen',
+        transport: 'openai-compatible',
+        mode: 'direct',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        apiKey: 'test-key',
+        label: 'MyGemini',
+        source: 'global',
+      },
+      system: 's',
+      userContent: 'hello',
+    };
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    it('retries with the same request before streaming any text', async () => {
+      vi.useFakeTimers();
+      const fetchMock = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response('busy', { status: 503 }))
+        .mockResolvedValueOnce(new Response('busy', { status: 503 }))
+        .mockResolvedValueOnce(mockOpenAIStream('ok'));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const onDelta = vi.fn();
+      const result = expect(completeOpenAICompatible({ ...request, onDelta })).resolves.toBe('ok');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(onDelta).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2000);
+      await result;
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(fetchMock.mock.calls[1]).toEqual(fetchMock.mock.calls[0]);
+      expect(fetchMock.mock.calls[2]).toEqual(fetchMock.mock.calls[0]);
+      expect(onDelta).toHaveBeenCalledOnce();
+    });
+
+    it('reports a persistent 503 after two retries', async () => {
+      vi.useFakeTimers();
+      const fetchMock = vi.fn<typeof fetch>(async () => new Response('busy', { status: 503 }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const result = expect(completeOpenAICompatible(request)).rejects.toThrow('HTTP 503: busy');
+      await vi.advanceTimersByTimeAsync(3000);
+      await result;
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it('skips the retry when the caller aborts during the wait', async () => {
+      vi.useFakeTimers();
+      const controller = new AbortController();
+      const fetchMock = vi.fn<typeof fetch>(async () => new Response('busy', { status: 503 }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const result = expect(completeOpenAICompatible({ ...request, signal: controller.signal }))
+        .rejects.toMatchObject({ name: 'AbortError' });
+      await vi.advanceTimersByTimeAsync(100);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(1000);
+      await result;
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
   });
 
   it('allows keyless localhost proxies without sending authorization', async () => {

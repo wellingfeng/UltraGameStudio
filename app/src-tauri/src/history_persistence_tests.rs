@@ -20,16 +20,17 @@ fn record() -> Value { json!({"id":"a","workspaceId":"fixture","title":"old","me
 fn batched_chunk_reads_preserve_order_and_enforce_the_same_boundaries() {
     use sha2::{Digest, Sha256};
     let root = fixture();
-    let chunks: Vec<_> = ["one", "two"].iter().map(|text| {
+    let chunks: Vec<_> = [SESSION, "scheduled-tasks/sessions/b.json"].into_iter().zip(["one", "two"]).map(|(session, text)| {
         let hash = hex::encode(Sha256::digest(text.as_bytes()));
-        let path = format!("{SESSION}.chunks/{hash}.json");
+        let path = format!("{session}.chunks/{hash}.json");
         let payload = json!({"text":text}).to_string();
         history_write_at(&root, &path, &payload, false).unwrap();
         (path, payload)
     }).collect();
     let missing = format!("{SESSION}.chunks/{}.json", "0".repeat(64));
-    let paths = vec![chunks[1].0.clone(), missing, chunks[0].0.clone()];
-    assert_eq!(history_read_chunks_at(&root, &paths).unwrap(), vec![Some(chunks[1].1.clone()), None, Some(chunks[0].1.clone())]);
+    let missing_parent = format!("{SESSION}.missing.json.chunks/{}.json", "0".repeat(64));
+    let paths = vec![chunks[1].0.clone(), missing, chunks[0].0.clone(), missing_parent, chunks[1].0.clone()];
+    assert_eq!(history_read_chunks_at(&root, &paths).unwrap(), vec![Some(chunks[1].1.clone()), None, Some(chunks[0].1.clone()), None, Some(chunks[1].1.clone())]);
     assert!(history_read_chunks_at(&root, &vec![chunks[0].0.clone(); 17]).is_err());
     assert!(history_read_chunks_at(&root, &[SESSION.into()]).is_err());
     fs::write(root.join(&chunks[0].0), "{\"text\":\"corrupt\"}").unwrap();
@@ -53,6 +54,7 @@ fn chunk_storage_checks_hash_and_rejects_hardlink_aliases() {
     let outside = root.with_extension("chunk-hardlink");
     fs::hard_link(root.join(&rel), &outside).unwrap();
     assert!(history_read_at(&root, &rel).is_err());
+    assert!(history_read_chunks_at(&root, std::slice::from_ref(&rel)).is_err());
     assert!(history_write_at(&root, &rel, &chunk, false).is_err());
     assert_eq!(fs::read_to_string(&outside).unwrap(), chunk);
     fs::remove_file(outside).unwrap();
@@ -77,6 +79,7 @@ fn chunk_storage_rejects_a_redirected_parent_directory() {
     let output = std::process::Command::new("cmd.exe").args(["/d", "/c"]).raw_arg(command).output().unwrap();
     assert!(output.status.success());
     assert!(history_read_at(&root, &rel).is_err());
+    assert!(history_read_chunks_at(&root, std::slice::from_ref(&rel)).is_err());
     assert!(history_write_at(&root, &rel, &chunk, false).is_err());
     assert_eq!(fs::read_to_string(external.join(format!("{hash}.json"))).unwrap(), chunk);
     fs::remove_dir(&parent).unwrap();

@@ -69,6 +69,108 @@ beforeEach(() => {
 });
 afterEach(async () => { await historyStore.flush().catch(() => {}); __resetHistorySessionCacheForTests(); vi.unstubAllGlobals(); });
 
+it.each([false, true])('waits for real serialization capacity when a tiny patch carries large saved outputs (terminal: %s)', async (terminal) => {
+  const text = '\u0000'.repeat(240_000);
+  for (const id of ['capacity-a', 'capacity-b', 'capacity-c']) {
+    await historyStore.createSession({ workspaceId: ws, id, isWorkflow: false,
+      meta: { runStatus: 'running', runOutputs: { node: text } } });
+  }
+  const first = deferred(), second = deferred(), enteredFirst = deferred(), enteredSecond = deferred();
+  const invoke = nativeInvoke;
+  (window as any).__TAURI_INTERNALS__.invoke = async (name: string, args: Record<string, any> = {}) => {
+    if (name === 'history_write_json' && args.relPath === path('capacity-a')) { enteredFirst.resolve(); await first.promise; }
+    if (name === 'history_write_json' && args.relPath === path('capacity-b')) { enteredSecond.resolve(); await second.promise; }
+    return invoke(name, args);
+  };
+  let refusals = 0;
+  const reserve = payloadBudget.HistoryByteBudget.prototype.reserve;
+  const admission = vi.spyOn(payloadBudget.HistoryByteBudget.prototype, 'reserve').mockImplementation(function (this: payloadBudget.HistoryByteBudget, bytes, error) {
+    try { return reserve.call(this, bytes, error); }
+    catch (cause) { if (cause instanceof Error && cause.message === 'HISTORY_SERIALIZATION_BYTES_FULL') refusals++; throw cause; }
+  });
+  const patch = { meta: { runStatus: 'success' as const, unreadCompletion: false }, terminalStatusOnly: true };
+  const jobs: Promise<unknown>[] = [];
+  let thirdSettled = false;
+  try {
+    jobs.push(historyStore.updateSession(ws, 'capacity-a', patch, { terminal }));
+    await enteredFirst.promise;
+    jobs.push(historyStore.updateSession(ws, 'capacity-b', patch, { terminal }));
+    await enteredSecond.promise;
+    jobs.push(historyStore.updateSession(ws, 'capacity-c', patch, { terminal })
+      .then(() => { thirdSettled = true; }, error => { thirdSettled = true; throw error; }));
+    // Observe every rejection immediately, including the intentionally RED run.
+    for (const job of jobs) void job.catch(() => {});
+    await vi.waitFor(() => expect(refusals).toBeGreaterThan(0));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(thirdSettled).toBe(false);
+    expect(JSON.parse(backend.bytes.get(path('capacity-c'))!).meta.runStatus).toBe('running');
+  } finally {
+    first.resolve(); second.resolve();
+    await Promise.allSettled(jobs);
+    admission.mockRestore();
+  }
+  expect((await Promise.allSettled(jobs)).every(result => result.status === 'fulfilled')).toBe(true);
+  await historyStore.flush();
+  __resetHistorySessionCacheForTests();
+  for (const id of ['capacity-a', 'capacity-b', 'capacity-c']) {
+    const saved = await historyStore.getSession(ws, id);
+    expect(saved?.meta?.runStatus).toBe('success');
+    expect(saved?.meta?.runOutputs?.node).toBe(text);
+    expect(JSON.parse(backend.bytes.get(path(id))!).meta.runStatus).toBe('success');
+  }
+});
+
+it('does not retry a native write failure named like serialization pressure', async () => {
+  await historyStore.createSession({ workspaceId: ws, id: 'io-pressure-held', isWorkflow: false });
+  await historyStore.createSession({ workspaceId: ws, id: 'io-pressure-failed', isWorkflow: false });
+  const entered = deferred(), release = deferred();
+  let writes = 0;
+  (window as any).__TAURI_INTERNALS__.invoke = async (name: string, args: Record<string, any> = {}) => {
+    if (name === 'history_write_json' && args.relPath === path('io-pressure-held')) { entered.resolve(); await release.promise; }
+    if (name === 'history_write_json' && args.relPath === path('io-pressure-failed')) { writes++; throw new Error('HISTORY_SERIALIZATION_BYTES_FULL'); }
+    return nativeInvoke(name, args);
+  };
+  const held = historyStore.updateSession(ws, 'io-pressure-held', { streamCheckpoint: true });
+  try {
+    await entered.promise;
+    await expect(historyStore.updateSession(ws, 'io-pressure-failed', { streamCheckpoint: true }))
+      .rejects.toThrow('HISTORY_SERIALIZATION_BYTES_FULL');
+    expect(writes).toBe(1);
+  } finally { release.resolve(); await held; }
+  await expect(historyStore.flush()).rejects.toThrow('HISTORY_SERIALIZATION_BYTES_FULL');
+});
+
+it('repairs duplicate legacy message IDs on read and on the next checkpoint', async () => {
+  const prompt = { id: 'prompt', role: 'user' as const, text: '调研原文', createdAt: 1 };
+  const reply = msg('reply', '初始回复');
+  const newerPrompt = { ...prompt, text: '调研补充', editedAt: 2 };
+  const record = await historyStore.createSession({
+    workspaceId: ws, id: 'legacy-duplicates', isWorkflow: false, messages: [prompt, reply],
+  });
+  const relPath = path(record.id);
+  backend.bytes.set(relPath, JSON.stringify({ ...record, messages: [prompt, reply, newerPrompt] }));
+  __resetHistorySessionCacheForTests();
+
+  expect((await historyStore.getSession(ws, record.id))?.messages).toEqual([newerPrompt, reply]);
+  await historyStore.updateSession(ws, record.id, { streamCheckpoint: true, meta: { runStatus: 'running' } });
+  const checkpoint = JSON.parse(backend.writes.filter((write) => write.relPath === relPath).at(-1)!.json);
+  expect(checkpoint.messages.order).toEqual([prompt.id, reply.id]);
+  expect(checkpoint.messages.upserts).toEqual([newerPrompt]);
+  expect(JSON.parse(backend.bytes.get(relPath)!).messages).toEqual([newerPrompt, reply]);
+});
+
+it('does not append the same message ID twice when a send is retried', async () => {
+  const source = { id: 'prompt', role: 'user' as const, text: '调研原文', createdAt: 1 };
+  const record = await historyStore.createSession({ workspaceId: ws, id: 'retried-send', isWorkflow: false });
+  await Promise.all([
+    historyStore.appendMessage(ws, record.id, source),
+    historyStore.appendMessage(ws, record.id, { ...source }),
+  ]);
+  __resetHistorySessionCacheForTests();
+  expect((await historyStore.getSession(ws, record.id))?.messages).toEqual([source]);
+  expect(JSON.parse(backend.bytes.get(path(record.id))!).messages).toEqual([source]);
+});
+
 it('persists a new source message when a legacy session already contains a very large message', async () => {
   vi.stubGlobal('crypto', webcrypto);
   await historyStore.createSession({ workspaceId: ws, id: 'large-legacy', isWorkflow: false, messages: [msg('old')] });
@@ -378,6 +480,32 @@ it('opens a different session while a checkpoint is still saving', async () => {
   const read = historyStore.getSession(ws, 'b').then((record) => { opened = record?.id === 'b'; });
   try { await vi.waitFor(() => expect(opened).toBe(true), { timeout: 300, interval: 10 }); }
   finally { release.resolve(); await Promise.all([running, read]); }
+});
+
+it('opens a failed session while the previous session is capturing its draft origin', async () => {
+  await historyStore.createSession({ workspaceId: ws, id: 'draft-source', isWorkflow: false });
+  await historyStore.createSession({
+    workspaceId: ws, id: 'failed-target', isWorkflow: false, messages: [msg('failed-reply')],
+    meta: { runStatus: 'error' },
+  });
+  const started = deferred(), release = deferred();
+  backend.pause = async () => { started.resolve(); await release.promise; };
+  const checkpoint = historyStore.updateSession(ws, 'draft-source', {
+    streamCheckpoint: true, messages: [msg('streaming-reply')],
+  });
+  await started.promise;
+  __resetHistorySessionCacheForTests();
+  const draftOrigin = historyStore.getSessionForGeneration(ws, 'draft-source', { captureKnownOrigin: true });
+  let opened: Awaited<ReturnType<typeof historyStore.getSession>> | undefined;
+  const read = historyStore.getSession(ws, 'failed-target').then((record) => { opened = record; });
+  try {
+    await vi.waitFor(() => expect(opened).toMatchObject({
+      id: 'failed-target', meta: { runStatus: 'error' }, messages: [{ id: 'failed-reply' }],
+    }), { timeout: 300, interval: 10 });
+  } finally {
+    release.resolve();
+    await Promise.all([checkpoint, draftOrigin, read]);
+  }
 });
 
 it('opens another session even when a navigation config write follows a blocked checkpoint', async () => {

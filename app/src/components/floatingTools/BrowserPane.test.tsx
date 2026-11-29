@@ -13,6 +13,7 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: async (name: string, callback:
   return () => callbacks.delete(callback);
 } }));
 vi.mock('@/lib/tauri', () => ({ tauriAvailable: () => true, openExternal: mocks.openExternal }));
+vi.mock('@/store/useStore', () => ({ useStore: { getState: () => ({ composer: { workspace: '' }, workspaces: [] }) } }));
 
 describe('浏览器地址', () => {
   it('保留网址和本地路径，识别本地服务与搜索词', () => {

@@ -279,6 +279,27 @@ describe('completeGatewayText', () => {
     );
   });
 
+  it('runs Gemini account channels without resolving the API Gemini CLI', async () => {
+    await completeGatewayText({
+      route: {
+        selection: { adapter: 'gemini', modelClass: 'default' },
+        adapter: 'gemini',
+        modelClass: 'default',
+        transport: 'cli',
+        mode: 'cli',
+        label: 'Gemini',
+        source: 'global',
+        env: { UGS_GEMINI_GOOGLE_ACCOUNT: '1' },
+      },
+      system: 'system prompt',
+      userContent: 'user prompt',
+    });
+    expect(mocks.resolveCliInvocation).not.toHaveBeenCalled();
+    expect(mocks.aiEditViaCli).toHaveBeenCalledWith(
+      'system prompt\n\nuser prompt', 'gemini', expect.objectContaining({ cliCommand: 'agy' }),
+    );
+  });
+
   it('records Anthropic-style CLI cache usage through the generic CLI parser', async () => {
     mocks.aiEditViaCli.mockImplementation(async (_prompt, _adapter, opts) => {
       opts.onUsage?.({

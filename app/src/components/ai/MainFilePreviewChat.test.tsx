@@ -82,7 +82,7 @@ it('大预览的聊天贴在右侧，随文件切换并保留各自对话', asyn
     expect(first).toBeTruthy();
     await send(first, '第一份文件的问题');
     expect(native.invoke).toHaveBeenCalledWith('temporary_chat_start', expect.objectContaining({ request: expect.objectContaining({
-      context: { text: '内容：one.md' }, messages: [{ role: 'user', content: '第一份文件的问题' }],
+      projectRoot: 'E:/Game', context: { text: '内容：one.md' }, messages: [{ role: 'user', content: '第一份文件的问题' }],
     }) }));
 
     await click('[role="tab"][title="E:/Game/two.md"]');
@@ -91,7 +91,7 @@ it('大预览的聊天贴在右侧，随文件切换并保留各自对话', asyn
     expect(second).not.toBe(first);
     await send(second, '第二份文件的问题');
     expect(native.invoke).toHaveBeenCalledWith('temporary_chat_start', expect.objectContaining({ request: expect.objectContaining({
-      context: { text: '内容：two.md' }, messages: [{ role: 'user', content: '第二份文件的问题' }],
+      projectRoot: 'E:/Game', context: { text: '内容：two.md' }, messages: [{ role: 'user', content: '第二份文件的问题' }],
     }) }));
 
     await click('[role="tab"][title="E:/Game/one.md"]');

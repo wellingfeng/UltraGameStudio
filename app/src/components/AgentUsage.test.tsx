@@ -49,7 +49,7 @@ it('shows active calls from all sessions without inventing token counts', async 
   await act(async () => host.querySelector('.ugs-agent-usage')!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })));
   let id = '';
   await act(async () => { id = startActiveAgentUsage({ recordedAt: now, application: 'codex', provider: 'Kuro', model: 'astra' }); });
-  const active = host.querySelector('tr[data-status="running"]')!;
+  const active = host.querySelector<HTMLTableRowElement>('tr[data-status="running"]')!;
   expect(active.textContent).toContain('astra');
   expect(active.textContent).toContain('进行中');
   expect(active.textContent).toContain('—');
@@ -58,6 +58,12 @@ it('shows active calls from all sessions without inventing token counts', async 
   await act(async () => updateActiveAgentUsage(id, { inputTokens: 100, outputTokens: 20, cachedInputTokens: 30, hasUsage: true }));
   expect(active.textContent).toContain('70');
   expect(active.textContent).toContain('20');
+  await act(async () => updateActiveAgentUsage(id, { cachedInputTokens: 0, cacheReported: false }));
+  expect(active.cells[5].textContent).toBe('≈100');
+  expect(active.cells[7].textContent).toBe('—');
+  await act(async () => updateActiveAgentUsage(id, { cacheReported: true }));
+  expect(active.cells[5].textContent).toBe('100');
+  expect(active.cells[7].textContent).toBe('0');
   await act(async () => finishActiveAgentUsage(id));
   expect(host.querySelector('tr[data-status="running"]')).toBeNull();
 });

@@ -18,11 +18,13 @@ import {
 } from './modelLists';
 
 const tauriMocks = vi.hoisted(() => ({
+  listGeminiAccountModels: vi.fn(),
   listLocalModels: vi.fn(),
   listRemoteModels: vi.fn(),
 }));
 
 vi.mock('@/lib/tauri', () => ({
+  listGeminiAccountModels: tauriMocks.listGeminiAccountModels,
   listLocalModels: tauriMocks.listLocalModels,
   listRemoteModels: tauriMocks.listRemoteModels,
   tauriAvailable: () => false,
@@ -30,6 +32,7 @@ vi.mock('@/lib/tauri', () => ({
 
 afterEach(() => {
   window.localStorage.clear();
+  tauriMocks.listGeminiAccountModels.mockReset();
   tauriMocks.listLocalModels.mockReset();
   tauriMocks.listRemoteModels.mockReset();
 });
@@ -94,6 +97,18 @@ describe('manual model cache', () => {
     removeCachedModel(key, ' GLM-5.3 ');
 
     expect(getCachedModels(key)?.models).toEqual(['glm-5.2']);
+  });
+
+  it('fetches Gemini account models from the CLI and keeps the API cache separate', async () => {
+    const account = { kind: 'gemini' as const, apiKey: '', baseUrl: '' };
+    const api = { ...account, apiKey: 'api-key' };
+    tauriMocks.listGeminiAccountModels.mockResolvedValue(['gemini-4-hydrogen-medium']);
+    tauriMocks.listRemoteModels.mockResolvedValue({ models: ['models/gemini-3.1-flash-lite'] });
+
+    expect((await refreshProviderModels(account)).models).toEqual(['gemini-4-hydrogen-medium']);
+    expect(tauriMocks.listRemoteModels).not.toHaveBeenCalled();
+    expect((await refreshProviderModels(api)).models).toEqual(['models/gemini-3.1-flash-lite']);
+    expect(providerModelOptions(account)).toEqual(['gemini-4-hydrogen-medium']);
   });
 
   it('keeps manual provider models when remote fetch succeeds', async () => {

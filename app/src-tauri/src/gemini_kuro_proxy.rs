@@ -1,9 +1,8 @@
-//! Preserve the Gemini CLI when Kuro's gateway only exposes OpenAI-compatible APIs.
-//! Each CLI invocation receives an authenticated loopback proxy with its own lifetime.
+//! Forward Gemini CLI generation to Kuro, and collect gateway usage per invocation.
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -37,7 +36,11 @@ pub(crate) fn is_kuro_gateway(base: &str) -> bool {
 }
 
 impl KuroGeminiProxy {
-    pub(crate) fn start(api_key: String) -> Result<Self, String> {
+    pub(crate) fn start(
+        api_key: String,
+        selected_model: Option<String>,
+        on_usage: impl Fn(&Value) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         let server =
             Server::http("127.0.0.1:0").map_err(|e| format!("启动 Gemini 协议适配失败：{e}"))?;
         let addr = server
@@ -50,6 +53,8 @@ impl KuroGeminiProxy {
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
         let thread_token = token.clone();
+        let usage = Arc::new(Mutex::new(GatewayUsage::default()));
+        let on_usage = Arc::new(on_usage);
         std::thread::Builder::new()
             .name("ugs-gemini-kuro-proxy".into())
             .spawn(move || {
@@ -58,8 +63,24 @@ impl KuroGeminiProxy {
                         Ok(Some(request)) => {
                             let token = thread_token.clone();
                             let api_key = api_key.clone();
+                            let selected_model = selected_model.clone();
+                            let usage = Arc::clone(&usage);
+                            let on_usage = Arc::clone(&on_usage);
                             std::thread::spawn(move || {
-                                handle_request(request, &token, &api_key, addr.port())
+                                handle_request(
+                                    request,
+                                    &token,
+                                    &api_key,
+                                    addr.port(),
+                                    selected_model.as_deref(),
+                                    |request, body| request.send_bytes(body),
+                                    |report| {
+                                        if let Ok(mut total) = usage.lock() {
+                                            total.add(report);
+                                            on_usage(&total.as_cli_usage());
+                                        }
+                                    },
+                                )
                             });
                         }
                         Ok(None) => {}
@@ -77,9 +98,15 @@ impl KuroGeminiProxy {
 }
 
 fn respond_error(request: Request, status: u16, message: &str) {
-    let body =
-        json!({"error":{"code":status,"message":message,"status":"UPSTREAM_ERROR"}}).to_string();
-    let mut response = Response::from_string(body).with_status_code(status);
+    respond_json(request, status, &gemini_error(status, message));
+}
+
+fn gemini_error(status: u16, message: &str) -> Value {
+    json!({"error":{"code":status,"message":message,"status":"UPSTREAM_ERROR"}})
+}
+
+fn respond_json(request: Request, status: u16, body: &Value) {
+    let mut response = Response::from_string(body.to_string()).with_status_code(status);
     if let Ok(header) = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]) {
         response.add_header(header);
     }
@@ -94,7 +121,43 @@ fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
         .map(|h| h.value.as_str())
 }
 
-fn handle_request(mut request: Request, token: &str, api_key: &str, port: u16) {
+fn upstream_request(api_key: &str, model: &str, stream: bool, native: bool) -> ureq::Request {
+    let accept = if stream {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    let path = if native {
+        let operation = if stream { "streamGenerateContent?alt=sse" } else { "generateContent" };
+        format!("/v1beta/models/{model}:{operation}")
+    } else {
+        "/v1/chat/completions".into()
+    };
+    let request = ureq::AgentBuilder::new().redirects(0).build()
+        .post(&format!("https://ai-gateway.kurogames.com{path}"))
+        .set("content-type", "application/json")
+        .set("accept", accept);
+    if native {
+        request.set("x-goog-api-key", api_key)
+    } else {
+        request.set("authorization", &format!("Bearer {api_key}"))
+    }
+}
+
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+fn handle_request(
+    mut request: Request,
+    token: &str,
+    api_key: &str,
+    port: u16,
+    selected_model: Option<&str>,
+    post: impl FnOnce(ureq::Request, &[u8]) -> Result<ureq::Response, ureq::Error>,
+    on_usage: impl FnOnce(GatewayUsage),
+) {
     let host = format!("127.0.0.1:{port}");
     let authorized = header(&request, "x-goog-api-key") == Some(token)
         || header(&request, "authorization").and_then(|h| h.strip_prefix("Bearer ")) == Some(token);
@@ -106,22 +169,27 @@ fn handle_request(mut request: Request, token: &str, api_key: &str, port: u16) {
         return;
     }
     let path = request.url().split('?').next().unwrap_or("");
-    let model = path
+    let target = path
         .strip_prefix("/v1beta/models/")
         .or_else(|| path.strip_prefix("/v1/models/"))
-        .and_then(|p| p.strip_suffix(":streamGenerateContent"))
-        .filter(|m| {
-            !m.is_empty()
-                && m.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        })
-        .map(str::to_owned);
-    let Some(model) = model else {
-        respond_error(request, 404, "本地 Gemini 协议适配不支持此接口");
-        return;
+        .and_then(|p| p.split_once(':'))
+        .filter(|(model, _)| valid_model(model));
+    let (model, stream) = match target {
+        Some((model, "streamGenerateContent")) => (model.to_owned(), true),
+        // CLI utilities use Google's built-in model aliases. Keep those
+        // requests on the model selected for this Kuro channel.
+        Some((model, "generateContent")) => (selected_model.unwrap_or(model).to_owned(), false),
+        _ => {
+            respond_error(request, 404, "本地 Gemini 协议适配不支持此接口");
+            return;
+        }
     };
     if request.method() != &Method::Post {
         respond_error(request, 405, "请求方法不受支持");
+        return;
+    }
+    if !valid_model(&model) {
+        respond_error(request, 400, "Gemini 模型标识无效");
         return;
     }
     let mut bytes = Vec::new();
@@ -135,28 +203,29 @@ fn handle_request(mut request: Request, token: &str, api_key: &str, port: u16) {
         respond_error(request, 413, "Gemini 请求过大或无法读取");
         return;
     }
-    let body: Value = match serde_json::from_slice(&bytes) {
+    let mut body = match parse_gemini_request(&mut bytes) {
         Ok(body) => body,
         Err(_) => {
             respond_error(request, 400, "Gemini 请求不是有效 JSON");
             return;
         }
     };
-    let translated = match gemini_to_openai(&body, &model) {
-        Ok(value) => value,
-        Err(error) => {
-            respond_error(request, 400, &error);
-            return;
+    // The shared Kuro catalog can also contain other models configured for this CLI.
+    let native = model.to_ascii_lowercase().starts_with("gemini-");
+    if native {
+        if nest_tool_images(&mut body) {
+            bytes = body.to_string().into_bytes();
         }
-    };
-    let agent = ureq::AgentBuilder::new().redirects(0).build();
-    let response = agent
-        .post("https://ai-gateway.kurogames.com/v1/chat/completions")
-        .set("content-type", "application/json")
-        .set("accept", "text/event-stream")
-        .set("authorization", &format!("Bearer {api_key}"))
-        .send_string(&translated.to_string());
-    let response = match response {
+    } else {
+        bytes = match gemini_to_openai(&body, &model, stream) {
+            Ok(translated) => translated.to_string().into_bytes(),
+            Err(error) => {
+                respond_error(request, 400, &error);
+                return;
+            }
+        };
+    }
+    let response = match post(upstream_request(api_key, &model, stream, native), &bytes) {
         Ok(response) => response,
         Err(ureq::Error::Status(status, response)) => {
             let detail = response
@@ -167,10 +236,37 @@ fn handle_request(mut request: Request, token: &str, api_key: &str, port: u16) {
             return;
         }
         Err(error) => {
-            respond_error(request, 502, &format!("连接 Kuro 网关失败：{error}"));
+            let detail = error.to_string().replace(api_key, "[隐藏]");
+            respond_error(request, 502, &format!("连接 Kuro 网关失败：{detail}"));
             return;
         }
     };
+    if !stream {
+        match response
+            .into_json::<Value>()
+            .map_err(|e| format!("读取 Kuro 网关 JSON 响应失败：{e}"))
+            .and_then(|body| {
+                if native {
+                    if let Some(error) = body.get("error") {
+                        return Err(format!("Kuro 网关：{error}"));
+                    }
+                    let usage = GatewayUsage::from_native_chunk(&body);
+                    Ok((body, usage))
+                } else {
+                    translate_completion(body)
+                }
+            })
+        {
+            Ok((body, usage)) => {
+                if let Some(usage) = usage {
+                    on_usage(usage);
+                }
+                respond_json(request, 200, &body);
+            }
+            Err(error) => respond_error(request, 502, &error.replace(api_key, "[隐藏]")),
+        }
+        return;
+    }
     if !response
         .header("content-type")
         .unwrap_or("")
@@ -180,37 +276,212 @@ fn handle_request(mut request: Request, token: &str, api_key: &str, port: u16) {
         respond_error(request, 502, "Kuro 网关未返回流式响应");
         return;
     }
-    let mut writer = request.into_writer();
-    if writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").is_err() { return; }
-    let reader = BufReader::new(response.into_reader());
-    let mut translator = StreamTranslator::default();
-    let result = translate_stream(reader, &mut translator, |event| {
-        let data = format!("data: {event}\n\n");
-        writer.write_all(format!("{:x}\r\n", data.len()).as_bytes())?;
-        writer.write_all(data.as_bytes())?;
-        writer.write_all(b"\r\n")?;
-        writer.flush()
-    });
-    if result.is_ok() {
-        let _ = writer.write_all(b"0\r\n\r\n");
-        let _ = writer.flush();
+    respond_stream(request, response, api_key, native, on_usage);
+}
+
+fn parse_gemini_request(bytes: &mut [u8]) -> serde_json::Result<Value> {
+    let error = match serde_json::from_slice(bytes) {
+        Ok(body) => return Ok(body),
+        Err(error) => error,
+    };
+
+    // The JS CLI can split a surrogate pair while shortening tool output. JSON.stringify
+    // escapes the lone half, but serde_json needs complete Unicode characters.
+    let mut changed = false;
+    let mut offset = 0;
+    while offset < bytes.len() {
+        if bytes[offset] != b'\\' {
+            offset += 1;
+            continue;
+        }
+        let Some(unit) = unicode_escape(&bytes[offset..]) else {
+            // Skip ordinary escapes, including literal backslashes before a visible "u".
+            offset += 2;
+            continue;
+        };
+        let end = offset + 6;
+        match unit {
+            0xd800..=0xdbff if matches!(unicode_escape(&bytes[end..]), Some(0xdc00..=0xdfff)) => {
+                offset = end + 6;
+                continue;
+            }
+            0xd800..=0xdfff => {
+                bytes[offset..end].copy_from_slice(br"\ufffd");
+                changed = true;
+            }
+            _ => {}
+        }
+        offset = end;
+    }
+    if changed {
+        serde_json::from_slice(bytes)
+    } else {
+        Err(error)
     }
 }
 
-fn gemini_to_openai(body: &Value, model: &str) -> Result<Value, String> {
-    let mut messages = Vec::new();
-    if let Some(parts) = body
+fn unicode_escape(bytes: &[u8]) -> Option<u16> {
+    let digits = bytes.strip_prefix(br"\u")?.get(..4)?;
+    u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+}
+
+fn nest_tool_images(body: &mut Value) -> bool {
+    let mut changed = false;
+    for turn in body.get_mut("contents").and_then(Value::as_array_mut).into_iter().flatten() {
+        if turn["role"] != "user" {
+            continue;
+        }
+        let Some(parts) = turn["parts"].as_array_mut() else {
+            continue;
+        };
+        let mut index = 0;
+        while index + 1 < parts.len() {
+            let response = &parts[index]["functionResponse"];
+            let is_image = parts[index + 1].pointer("/inlineData/mimeType")
+                .and_then(Value::as_str).is_some_and(|mime| mime.starts_with("image/"));
+            // The CLI emits images beside the tool response for unfamiliar model aliases.
+            // Vertex accepts them inside the response in a turn that contains tool results.
+            if is_image && response.is_object() && response.get("parts").is_none_or(Value::is_array) {
+                let image = parts.remove(index + 1);
+                let response = &mut parts[index]["functionResponse"];
+                if let Some(images) = response["parts"].as_array_mut() {
+                    images.push(image);
+                } else {
+                    response["parts"] = json!([image]);
+                }
+                changed = true;
+            } else {
+                index += 1;
+            }
+        }
+    }
+    changed
+}
+
+fn respond_stream(
+    request: Request,
+    response: ureq::Response,
+    api_key: &str,
+    native: bool,
+    on_usage: impl FnOnce(GatewayUsage),
+) {
+    let mut request = Some(request);
+    let mut writer = None;
+    let reader = BufReader::new(response.into_reader());
+    let mut write_frame = |frame: &str| {
+        let starting = request.is_some();
+        let writer = writer.get_or_insert_with(|| request.take().unwrap().into_writer());
+        if starting {
+            writer.write_all(concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n",
+                "Transfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            ).as_bytes())?;
+        }
+        write_stream_chunk(writer, frame)
+    };
+    let mut translator = StreamTranslator::default();
+    let result = if native {
+        relay_native_stream(reader, &mut translator.usage, &mut write_frame)
+    } else {
+        translate_stream(reader, &mut translator, |event| write_frame(&format!("data: {event}\n\n")))
+    };
+    if let Some(usage) = translator.usage {
+        on_usage(usage);
+    }
+    if let Some(mut writer) = writer {
+        if let Err(error) = result {
+            let error = gemini_error(502, &error.replace(api_key, "[隐藏]"));
+            // Gemini's SDK checks for an inline JSON error before parsing SSE.
+            let _ = write_stream_chunk(&mut writer, &error.to_string());
+        }
+        let _ = writer.write_all(b"0\r\n\r\n");
+        let _ = writer.flush();
+    } else if let (Some(request), Err(error)) = (request, result) {
+        respond_error(request, 502, &error.replace(api_key, "[隐藏]"));
+    }
+}
+
+fn write_stream_chunk(writer: &mut impl Write, data: &str) -> std::io::Result<()> {
+    write!(writer, "{:x}\r\n{data}\r\n", data.len())?;
+    writer.flush()
+}
+
+fn relay_native_stream(
+    mut reader: impl BufRead,
+    usage: &mut Option<GatewayUsage>,
+    mut emit: impl FnMut(&str) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let mut line = String::new();
+    let mut data = Vec::new();
+    let mut finished = false;
+    while reader.read_line(&mut line).map_err(|error| error.to_string())? > 0 {
+        let content = line.trim_end_matches(['\r', '\n']);
+        if let Some(value) = content.strip_prefix("data:") {
+            data.push(value.strip_prefix(' ').unwrap_or(value).to_owned());
+        } else if content.is_empty() && !data.is_empty() {
+            let payload = data.join("\n");
+            if payload == "[DONE]" {
+                data.clear();
+                break;
+            }
+            let event: Value = serde_json::from_str(&payload)
+                .map_err(|error| format!("Kuro 网关返回无效的 Gemini 流式数据：{error}"))?;
+            if let Some(error) = event.get("error") {
+                return Err(format!("Kuro 网关流式错误：{error}"));
+            }
+            if let Some(incoming) = GatewayUsage::from_native_chunk(&event) {
+                usage.get_or_insert_with(GatewayUsage::default).merge(incoming);
+            }
+            finished |= event["candidates"].as_array().is_some_and(|candidates| {
+                candidates.iter().any(|candidate| candidate["finishReason"].is_string())
+            }) || event.pointer("/promptFeedback/blockReason").is_some_and(Value::is_string);
+            let mut frame = String::new();
+            for value in data.drain(..) {
+                frame.push_str("data: ");
+                frame.push_str(&value);
+                frame.push('\n');
+            }
+            frame.push('\n');
+            emit(&frame).map_err(|error| error.to_string())?;
+        }
+        line.clear();
+    }
+    if !finished || !data.is_empty() {
+        return Err("Kuro 网关 Gemini 流提前中断".into());
+    }
+    Ok(())
+}
+
+fn gemini_to_openai(body: &Value, model: &str, stream: bool) -> Result<Value, String> {
+    let mut system = body
         .pointer("/systemInstruction/parts")
         .and_then(Value::as_array)
-    {
-        let text = parts
-            .iter()
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !text.is_empty() {
-            messages.push(json!({"role":"system","content":text}));
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let config = &body["generationConfig"];
+    let mut result = json!({"model":model,"stream":stream});
+    if stream {
+        result["stream_options"] = json!({"include_usage":true});
+    }
+    if config["responseMimeType"] == "application/json" {
+        system.push_str("\n\nReturn only valid JSON without Markdown.");
+        if let Some(schema) = config.get("responseJsonSchema").or_else(|| config.get("responseSchema")) {
+            // The gateway can accept response_format without enforcing it.
+            system.push_str(&format!(" Follow this JSON schema: {schema}"));
+            result["response_format"] = json!({
+                "type":"json_schema",
+                "json_schema":{"name":"gemini_response","schema":schema}
+            });
+        } else {
+            result["response_format"] = json!({"type":"json_object"});
         }
+    }
+    let mut messages = Vec::new();
+    if !system.is_empty() {
+        messages.push(json!({"role":"system","content":system}));
     }
     let mut pending: HashMap<String, Vec<String>> = HashMap::new();
     let mut next_id = 0usize;
@@ -320,7 +591,7 @@ fn gemini_to_openai(body: &Value, model: &str) -> Result<Value, String> {
             }
         }
     }
-    let mut result = json!({"model":model,"messages":messages,"stream":true,"stream_options":{"include_usage":true}});
+    result["messages"] = Value::Array(messages);
     let mut tools = Vec::new();
     for group in body
         .get("tools")
@@ -393,6 +664,90 @@ struct StreamTranslator {
     tools: BTreeMap<u64, ToolDelta>,
     finish: Option<String>,
     emitted: bool,
+    usage: Option<GatewayUsage>,
+}
+
+#[derive(Default)]
+struct GatewayUsage {
+    input: Option<u64>,
+    output: Option<u64>,
+    total: Option<u64>,
+    cached: Option<u64>,
+    cost_usd: Option<f64>,
+}
+
+impl GatewayUsage {
+    fn from_native_chunk(chunk: &Value) -> Option<Self> {
+        let usage = &chunk["usageMetadata"];
+        let input = usage["promptTokenCount"].as_u64();
+        let thoughts = usage["thoughtsTokenCount"].as_u64();
+        let output = usage["candidatesTokenCount"].as_u64()
+            .map(|count| count.saturating_add(thoughts.unwrap_or(0)))
+            .or(thoughts);
+        let total = usage["totalTokenCount"].as_u64();
+        let cached = usage["cachedContentTokenCount"].as_u64();
+        let cost_usd = [&usage["total_cost_usd"], &usage["cost_usd"], &chunk["total_cost_usd"], &chunk["cost_usd"]]
+            .into_iter().filter_map(Value::as_f64).find(|cost| *cost >= 0.0 && cost.is_finite());
+        if [input, output, total, cached].iter().all(Option::is_none) && cost_usd.is_none() {
+            return None;
+        }
+        Some(Self { input, output, total, cached, cost_usd })
+    }
+
+    fn from_chunk(chunk: &Value) -> Option<Self> {
+        let usage = &chunk["usage"];
+        let input = usage["prompt_tokens"].as_u64().or_else(|| usage["input_tokens"].as_u64());
+        let output = usage["completion_tokens"].as_u64().or_else(|| usage["output_tokens"].as_u64());
+        let total = usage["total_tokens"].as_u64();
+        let cached = usage.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64)
+            .or_else(|| usage.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64))
+            .or_else(|| usage["cached_input_tokens"].as_u64())
+            .or_else(|| usage["cache_read_input_tokens"].as_u64());
+        let cost_usd = [&usage["cost_usd"], &usage["total_cost_usd"], &chunk["cost_usd"], &chunk["total_cost_usd"]]
+            .into_iter().filter_map(Value::as_f64).find(|value| *value >= 0.0 && value.is_finite());
+        if [input, output, total, cached].iter().all(Option::is_none) && cost_usd.is_none() {
+            return None;
+        }
+        Some(Self { input, output, total, cached, cost_usd })
+    }
+
+    fn merge(&mut self, next: Self) {
+        self.input = next.input.or(self.input);
+        self.output = next.output.or(self.output);
+        self.total = next.total.or(self.total);
+        self.cached = next.cached.or(self.cached);
+        self.cost_usd = next.cost_usd.or(self.cost_usd);
+    }
+
+    fn add(&mut self, next: Self) {
+        fn add_count(current: &mut Option<u64>, value: Option<u64>) {
+            if let Some(value) = value {
+                *current = Some(current.unwrap_or(0).saturating_add(value));
+            }
+        }
+        add_count(&mut self.input, next.input);
+        add_count(&mut self.output, next.output);
+        add_count(&mut self.total, next.total.or_else(|| Some(next.input?.saturating_add(next.output?))));
+        add_count(&mut self.cached, next.cached);
+        if let Some(cost) = next.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + cost);
+        }
+    }
+
+    fn as_cli_usage(&self) -> Value {
+        json!({"input_tokens":self.input,"output_tokens":self.output,"total_tokens":self.total,"cached_input_tokens":self.cached,"total_cost_usd":self.cost_usd})
+    }
+
+    fn gemini_metadata(&self) -> Option<Value> {
+        let mut metadata = serde_json::Map::new();
+        let total = self.total.or_else(|| Some(self.input?.saturating_add(self.output?)));
+        for (key, value) in [("promptTokenCount", self.input), ("candidatesTokenCount", self.output), ("totalTokenCount", total), ("cachedContentTokenCount", self.cached)] {
+            if let Some(value) = value {
+                metadata.insert(key.into(), value.into());
+            }
+        }
+        (!metadata.is_empty()).then_some(Value::Object(metadata))
+    }
 }
 
 impl StreamTranslator {
@@ -406,7 +761,7 @@ impl StreamTranslator {
             .and_then(Value::as_array)
             .and_then(|v| v.first())
         {
-            let delta = &choice["delta"];
+            let delta = choice.get("delta").unwrap_or(&choice["message"]);
             for (field, thought) in [("reasoning_content", true), ("content", false)] {
                 if let Some(text) = delta
                     .get(field)
@@ -422,8 +777,8 @@ impl StreamTranslator {
                 }
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-                for call in calls {
-                    let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+                for (position, call) in calls.iter().enumerate() {
+                    let index = call.get("index").and_then(Value::as_u64).unwrap_or(position as u64);
                     let entry = self.tools.entry(index).or_default();
                     if let Some(id) = call.get("id").and_then(Value::as_str) {
                         entry.id.push_str(id);
@@ -441,26 +796,17 @@ impl StreamTranslator {
                 self.finish = Some(reason.into());
             }
         }
-        if let Some(usage) = chunk.get("usage").filter(|v| v.is_object()) {
-            let input = usage
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let output = usage
-                .get("completion_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let total = usage
-                .get("total_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(input + output);
-            events.push(json!({"usageMetadata":{"promptTokenCount":input,"candidatesTokenCount":output,"totalTokenCount":total}}));
+        if let Some(incoming) = GatewayUsage::from_chunk(chunk) {
+            let usage = self.usage.get_or_insert_with(GatewayUsage::default);
+            usage.merge(incoming);
+            if let Some(metadata) = usage.gemini_metadata() {
+                events.push(json!({"usageMetadata":metadata}));
+            }
         }
         Ok(events)
     }
 
-    fn finish(&mut self) -> Result<Value, String> {
-        let mut parts = Vec::new();
+    fn finish(&mut self, mut parts: Vec<Value>) -> Result<Value, String> {
         for (index, call) in &self.tools {
             if call.name.is_empty() {
                 return Err("Kuro 网关返回了没有名称的工具调用".into());
@@ -493,6 +839,24 @@ impl StreamTranslator {
             json!({"candidates":[{"index":0,"content":{"role":"model","parts":parts},"finishReason":finish}]}),
         )
     }
+}
+
+fn translate_completion(body: Value) -> Result<(Value, Option<GatewayUsage>), String> {
+    let mut translator = StreamTranslator::default();
+    let mut parts = Vec::new();
+    for mut event in translator.accept(&body)? {
+        if let Some(content) = event
+            .pointer_mut("/candidates/0/content/parts")
+            .and_then(Value::as_array_mut)
+        {
+            parts.append(content);
+        }
+    }
+    let mut result = translator.finish(parts)?;
+    if let Some(metadata) = translator.usage.as_ref().and_then(GatewayUsage::gemini_metadata) {
+        result["usageMetadata"] = metadata;
+    }
+    Ok((result, translator.usage))
 }
 
 fn translate_stream<R: BufRead>(
@@ -534,7 +898,7 @@ fn translate_stream<R: BufRead>(
     if !done {
         return Err("Kuro 网关流提前中断".into());
     }
-    emit(&translator.finish()?).map_err(|e| e.to_string())?;
+    emit(&translator.finish(Vec::new())?).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -542,6 +906,194 @@ fn translate_stream<R: BufRead>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn request_with_upstream(
+        route: &str,
+        input: &str,
+        post: impl FnOnce(ureq::Request, Value) -> Result<ureq::Response, ureq::Error> + Send,
+    ) -> (u16, String) {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let request = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+                handle_request(
+                    request,
+                    "proxy-token",
+                    "gateway-secret",
+                    port,
+                    Some("gemini-4-hydrogen"),
+                    |request, body| post(request, serde_json::from_slice(body).unwrap()),
+                    |_| {},
+                );
+                // Keep the listener alive while the client consumes the response.
+                server
+            });
+            let result = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .post(&format!("http://127.0.0.1:{port}{route}"))
+                .set("x-goog-api-key", "proxy-token")
+                .send_string(input);
+            let _server = worker.join().unwrap();
+            let response = match result {
+                Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+                Err(error) => panic!("本地适配没有返回 HTTP 响应：{error}"),
+            };
+            (response.status(), response.into_string().unwrap())
+        })
+    }
+
+    #[test]
+    fn handles_non_streaming_json_generation_used_by_loop_detection() {
+        let (status, body) = request_with_upstream(
+            "/v1beta/models/gemini-3-flash-preview:generateContent",
+            &json!({
+                "contents":[{"role":"user","parts":[{"text":"x".repeat(512 * 1024)}]}],
+                "generationConfig":{
+                    "responseMimeType":"application/json",
+                    "responseJsonSchema":{"type":"object","properties":{"confidence":{"type":"number"}}}
+                }
+            }).to_string(),
+            |request, body| {
+                assert_eq!(request.url(), "https://ai-gateway.kurogames.com/v1beta/models/gemini-4-hydrogen:generateContent");
+                assert_eq!(request.header("x-goog-api-key"), Some("gateway-secret"));
+                assert_eq!(body["generationConfig"]["responseJsonSchema"]["type"], "object");
+                Ok(ureq::Response::new(
+                    200,
+                    "OK",
+                    r#"{"candidates":[{"content":{"parts":[{"text":"{\"confidence\":0.1}"}]},"finishReason":"STOP"}],"usageMetadata":{"totalTokenCount":17}}"#,
+                ).unwrap())
+            },
+        );
+        assert_eq!(status, 200, "{body}");
+        let result: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            result["candidates"][0]["content"]["parts"][0]["text"],
+            r#"{"confidence":0.1}"#
+        );
+        assert_eq!(result["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(result["usageMetadata"]["totalTokenCount"], 17);
+    }
+
+    #[test]
+    fn returns_gateway_stream_error_before_any_candidate_as_http_error() {
+        let (status, body) = request_with_upstream(
+            "/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse",
+            r#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
+            |_, _| {
+                Ok(concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    "data: {\"error\":{\"message\":\"upstream failed: gateway-secret\"}}\n\n",
+                ).parse().unwrap())
+            },
+        );
+        assert_eq!(status, 502, "{body}");
+        let result: Value = serde_json::from_str(&body).unwrap();
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(message.contains("upstream failed"));
+        assert!(!message.contains("gateway-secret"));
+    }
+
+    #[test]
+    fn forwards_tool_output_with_unpaired_utf16_surrogates() {
+        let (status, body) = request_with_upstream(
+            "/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse",
+            r#"{"contents":[
+                {"role":"model","parts":[{"functionCall":{"name":"read_file","id":"call_1"}}]},
+                {"role":"user","parts":[{"functionResponse":{"name":"read_file","id":"call_1",
+                    "response":{"output":"前缀\uD800\n\udc8f\uD83D\uDE00\\udc8f后缀\ud800"}}}]}
+            ]}"#,
+            |request, body| {
+                assert_eq!(request.url(), "https://ai-gateway.kurogames.com/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse");
+                assert_eq!(body["contents"][1]["parts"][0]["functionResponse"]["id"], "call_1");
+                assert_eq!(
+                    body["contents"][1]["parts"][0]["functionResponse"]["response"]["output"],
+                    "前缀\u{fffd}\n\u{fffd}😀\\udc8f后缀\u{fffd}"
+                );
+                Ok(concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                ).parse().unwrap())
+            },
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""text":"ok""#), "{body}");
+    }
+
+    #[test]
+    fn rejects_malformed_json_even_with_an_unpaired_surrogate() {
+        let (status, body) = request_with_upstream(
+            "/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse",
+            r#"{"contents":[{"role":"user","parts":[{"text":"\udc8f"}]}],}"#,
+            |_, _| panic!("错误的 JSON 不应转发"),
+        );
+        assert_eq!(status, 400, "{body}");
+    }
+
+    #[test]
+    fn native_stream_preserves_tool_signatures_images_and_usage() {
+        let tool = json!({
+            "functionCall":{"id":"read-1","name":"read_file","args":{"file_path":"figure.png"}},
+            "thoughtSignature":"opaque-signature"
+        });
+        let image = json!({"inlineData":{"mimeType":"image/png","data":"dGVzdA=="}});
+        let input = json!({"contents":[
+            {"role":"user","parts":[{"text":"look"},image.clone()]},
+            {"role":"model","parts":[tool.clone()]},
+            {"role":"user","parts":[{"functionResponse":{
+                "id":"read-1","name":"read_file","response":{"ok":true}
+            }},image.clone(),image.clone()]}
+        ]});
+        let mut expected = input.clone();
+        expected["contents"][2]["parts"] = json!([{"functionResponse":{
+            "id":"read-1","name":"read_file","response":{"ok":true},"parts":[image.clone(),image]
+        }}]);
+        let event = json!({"candidates":[{"content":{"parts":[tool]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3,
+                "thoughtsTokenCount":2,"totalTokenCount":15,"cachedContentTokenCount":4}});
+        let (status, output) = request_with_upstream(
+            "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+            &input.to_string(),
+            |request, body| {
+                assert_eq!(request.url(), "https://ai-gateway.kurogames.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse");
+                assert_eq!(request.header("x-goog-api-key"), Some("gateway-secret"));
+                assert_eq!(request.header("accept"), Some("text/event-stream"));
+                assert_eq!(body, expected);
+                Ok(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+                    data: {{\"usageMetadata\":{{\"promptTokenCount\":10}}}}\r\n\r\n\
+                    data: {event}\r\n\r\n").parse().unwrap())
+            },
+        );
+        assert_eq!(status, 200, "{output}");
+        assert!(output.contains(&format!("data: {event}\n\n")), "{output}");
+        let mut usage = None;
+        relay_native_stream(output.as_bytes(), &mut usage, |_| Ok(())).unwrap();
+        assert_eq!(usage.unwrap().as_cli_usage(), json!({
+            "input_tokens":10,"output_tokens":5,"total_tokens":15,
+            "cached_input_tokens":4,"total_cost_usd":null
+        }));
+    }
+
+    #[test]
+    fn keeps_openai_compatibility_for_other_kuro_models() {
+        let (status, body) = request_with_upstream(
+            "/v1beta/models/qwen-flash:streamGenerateContent?alt=sse",
+            r#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
+            |request, body| {
+                assert_eq!(request.url(), "https://ai-gateway.kurogames.com/v1/chat/completions");
+                assert_eq!(request.header("authorization"), Some("Bearer gateway-secret"));
+                assert_eq!(body["model"], "qwen-flash");
+                Ok(concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ).parse().unwrap())
+            },
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""text":"ok""#), "{body}");
+    }
 
     #[test]
     fn forwards_tool_calls_and_results_with_the_same_ids() {
@@ -554,7 +1106,7 @@ mod tests {
             ],
             "tools":[{"functionDeclarations":[{"name":"read_file","parametersJsonSchema":{"type":"object"}}]}]
         });
-        let output = gemini_to_openai(&input, "gemini-4-hydrogen").unwrap();
+        let output = gemini_to_openai(&input, "gemini-4-hydrogen", true).unwrap();
         assert_eq!(output["model"], "gemini-4-hydrogen");
         assert_eq!(output["messages"][2]["tool_calls"][0]["id"], "call_1");
         assert_eq!(output["messages"][3]["tool_call_id"], "call_1");
@@ -584,11 +1136,12 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_\"}}]},\"finish_reason\":null}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
-            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":4},\"total_cost_usd\":0.01}}\n\n",
             "data: [DONE]\n\n"
         );
         let mut events = Vec::new();
-        translate_stream(data.as_bytes(), &mut StreamTranslator::default(), |v| {
+        let mut translator = StreamTranslator::default();
+        translate_stream(data.as_bytes(), &mut translator, |v| {
             events.push(v.clone());
             Ok(())
         })
@@ -598,6 +1151,11 @@ mod tests {
             "hello"
         );
         assert_eq!(events[1]["usageMetadata"]["totalTokenCount"], 13);
+        assert_eq!(events[1]["usageMetadata"]["cachedContentTokenCount"], 4);
+        let mut total = GatewayUsage::default();
+        total.add(translator.usage.unwrap());
+        total.add(GatewayUsage::from_chunk(&json!({"usage":{"prompt_tokens":20,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":8}},"cost_usd":0.02})).unwrap());
+        assert_eq!(total.as_cli_usage(), json!({"input_tokens":30,"output_tokens":5,"total_tokens":35,"cached_input_tokens":12,"total_cost_usd":0.03}));
         assert_eq!(
             events[2]["candidates"][0]["content"]["parts"][0]["functionCall"],
             json!({"id":"call_1","name":"read_file","args":{"file_path":"a.txt"}})
@@ -614,7 +1172,8 @@ mod tests {
         .is_err());
         assert!(gemini_to_openai(
             &json!({"contents":[{"role":"user","parts":[{"fileData":{"fileUri":"x"}}]}]}),
-            "model"
+            "model",
+            true,
         )
         .is_err());
     }
@@ -624,7 +1183,8 @@ mod tests {
     fn live_gemini_cli_text_and_tool_round_trip() {
         use std::process::Command;
         let key = std::env::var("UGS_GEMINI_KURO_LIVE_KEY").expect("需要渠道密钥");
-        let proxy = KuroGeminiProxy::start(key).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let proxy = KuroGeminiProxy::start(key, Some("gemini-4-hydrogen".into()), move |usage| { let _ = sender.send(usage.clone()); }).unwrap();
         let home = std::env::var("USERPROFILE").unwrap();
         let binary = std::path::Path::new(&home).join(".bun/bin/gemini.exe");
         let output = Command::new(binary)
@@ -666,6 +1226,12 @@ mod tests {
             stdout.to_ascii_lowercase().contains("lf"),
             "未观察到文件内容：{stdout}"
         );
+        let reports: Vec<_> = receiver.try_iter().collect();
+        assert!(reports.len() >= 2, "工具前后应分别上报用量：{reports:?}");
+        let last = reports.last().unwrap();
+        assert!(last["input_tokens"].as_u64().unwrap() > reports[0]["input_tokens"].as_u64().unwrap());
+        assert!(last["output_tokens"].as_u64().unwrap() > 0);
+        eprintln!("Gemini 累计用量：{last}");
     }
 
     #[test]
@@ -673,10 +1239,10 @@ mod tests {
     fn live_gemini_cli_reads_image() {
         use std::process::Command;
         let key = std::env::var("UGS_GEMINI_KURO_LIVE_KEY").expect("需要渠道密钥");
-        let proxy = KuroGeminiProxy::start(key).unwrap();
+        let proxy = KuroGeminiProxy::start(key, Some("gemini-4-neon".into()), |_| {}).unwrap();
         let home = std::env::var("USERPROFILE").unwrap();
         let output = Command::new(std::path::Path::new(&home).join(".bun/bin/gemini.exe"))
-            .args(["--model", "gemini-4-hydrogen", "--prompt", "必须使用 read_file 读取 app/public/vcs/tortoisegit/ReplacedIcon.png 图片，简短描述看到的图案。", "--output-format", "stream-json", "--skip-trust", "--approval-mode", "yolo"])
+            .args(["--model", "gemini-4-neon", "--prompt", "必须使用 read_file 读取 app/public/vcs/tortoisegit/ReplacedIcon.png 图片，简短描述看到的图案。", "--output-format", "stream-json", "--skip-trust", "--approval-mode", "yolo"])
             .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap())
             .env("GOOGLE_GEMINI_BASE_URL", &proxy.base_url)
             .env("GOOGLE_API_KEY", &proxy.token)

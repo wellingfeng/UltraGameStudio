@@ -4,6 +4,7 @@ import { LogicalSize, PhysicalSize } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ChevronUp, Minus, X } from 'lucide-react';
 import { temporaryChatDocument, TEMPORARY_CHAT_PERMISSIONS, TEMPORARY_CHAT_SANDBOX } from './document';
+import { useTemporaryChatSendShortcut } from './useTemporaryChatSendShortcut';
 import './nativeTemporaryChat.css';
 
 const directions = ['North', 'NorthEast', 'East', 'SouthEast', 'South', 'SouthWest', 'West', 'NorthWest'] as const;
@@ -11,6 +12,7 @@ type Direction = typeof directions[number];
 
 export default function NativeTemporaryChat({ id, number }: { id: string; number: string }) {
   const frame = useRef<HTMLIFrameElement>(null);
+  const syncSendShortcut = useTemporaryChatSendShortcut(frame);
   const savedSize = useRef<PhysicalSize>();
   const [document] = useState(temporaryChatDocument);
   const [minimized, setMinimized] = useState(false);
@@ -73,7 +75,7 @@ export default function NativeTemporaryChat({ id, number }: { id: string; number
       <button type="button" aria-label={`关闭临时聊天 ${number}`} onClick={() => perform(() => getCurrentWindow().close())}><X size={15} /></button>
     </div>
     {error && <div className="native-chat-error" role="alert">{error}</div>}
-    <iframe ref={frame} title={`临时聊天 ${number} 内容`} srcDoc={document}
+    <iframe ref={frame} title={`临时聊天 ${number} 内容`} srcDoc={document} onLoad={syncSendShortcut}
       sandbox={TEMPORARY_CHAT_SANDBOX} allow={TEMPORARY_CHAT_PERMISSIONS} referrerPolicy="no-referrer" hidden={minimized} />
   </section>;
 }

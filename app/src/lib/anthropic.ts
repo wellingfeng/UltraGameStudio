@@ -203,13 +203,14 @@ export async function streamAnthropic(args: StreamArgs): Promise<string> {
         if (evt.type === 'error') {
           throw new Error(evt.error?.message ?? 'stream error');
         }
-        if (evt.type === 'message_start') {
-          usage = mergeUsageReports(
-            usage,
-            usageReportFromAnthropic(evt.message?.usage),
-          );
-        } else if (evt.type === 'message_delta') {
-          usage = mergeUsageReports(usage, usageReportFromAnthropic(evt.usage));
+        if (evt.type === 'message_start' || evt.type === 'message_delta') {
+          const report = usageReportFromAnthropic(evt.type === 'message_start' ? evt.message?.usage : evt.usage);
+          if (report) {
+            usage = mergeUsageReports(usage, report);
+            if (usage) onUsage?.(usage);
+          }
+        }
+        if (evt.type === 'message_delta') {
           if (evt.delta?.stop_reason) {
             stopReason = evt.delta.stop_reason;
           }
@@ -231,7 +232,6 @@ export async function streamAnthropic(args: StreamArgs): Promise<string> {
       }
     }
   }
-  if (usage) onUsage?.(usage);
   if (!full.trim() && stopReason === 'content_filter') {
     throw new Error('模型返回空内容：响应被内容安全过滤器拦截。');
   }

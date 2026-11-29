@@ -2,29 +2,35 @@ import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import { loadPaneWidth, savePaneWidth } from '@/lib/composerStorage';
 
 const PREVIEW_CHAT_WIDTH_EVENT = 'ugs:preview-chat-width';
+const PREVIEW_CHAT_WIDTH_KEY = 'ultragamestudio.previewChatWidth.v1';
+type WidthChange = { storageKey: string; width: number };
 
-export function usePreviewChatWidth() {
-  const [width, setWidth] = useState(() => loadPaneWidth(PREVIEW_CHAT_WIDTH_KEY));
+export function usePreviewChatWidth(storageKey = PREVIEW_CHAT_WIDTH_KEY) {
+  const [width, setWidth] = useState(() => loadPaneWidth(storageKey));
   useEffect(() => {
-    const onWidth = (event: Event) => setWidth((event as CustomEvent<number>).detail);
+    const onWidth = (event: Event) => {
+      const detail = (event as CustomEvent<WidthChange>).detail;
+      if (detail.storageKey === storageKey) setWidth(detail.width);
+    };
     window.addEventListener(PREVIEW_CHAT_WIDTH_EVENT, onWidth);
     return () => window.removeEventListener(PREVIEW_CHAT_WIDTH_EVENT, onWidth);
-  }, []);
+  }, [storageKey]);
   const resize = (next: number) => {
     setWidth(next);
-    window.dispatchEvent(new CustomEvent(PREVIEW_CHAT_WIDTH_EVENT, { detail: next }));
+    window.dispatchEvent(new CustomEvent<WidthChange>(PREVIEW_CHAT_WIDTH_EVENT, { detail: { storageKey, width: next } }));
   };
   return { width, resize };
 }
 
-const PREVIEW_CHAT_WIDTH_KEY = 'ultragamestudio.previewChatWidth.v1';
-
-export function PreviewChatResizeHandle({ onResize }: { onResize: (width: number) => void }) {
+export function PreviewChatResizeHandle({ onResize, storageKey = PREVIEW_CHAT_WIDTH_KEY }: {
+  onResize: (width: number) => void;
+  storageKey?: string;
+}) {
   const drag = useRef<{ pointerId: number; startX: number; startWidth: number; width: number; moved: boolean } | null>(null);
 
   const finish = (event: PointerEvent<HTMLDivElement>) => {
     if (drag.current?.pointerId !== event.pointerId) return;
-    if (drag.current.moved) savePaneWidth(PREVIEW_CHAT_WIDTH_KEY, drag.current.width);
+    if (drag.current.moved) savePaneWidth(storageKey, drag.current.width);
     drag.current = null;
   };
 

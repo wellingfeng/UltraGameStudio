@@ -29,6 +29,7 @@ import {
   Info,
   Keyboard,
   Languages,
+  MessageCircle,
   Monitor,
   Moon,
   Music,
@@ -91,6 +92,8 @@ import {
   deleteProvider,
   exportDefaultChannelsConfig,
   getProviderRuntimeInfo,
+  GEMINI_API_BASE_URL,
+  usesGeminiGoogleAccount,
   importDefaultChannelsConfig,
   isProviderBaseUrlValid,
   listProviders,
@@ -108,6 +111,7 @@ import {
   installSkillFromUrl,
   localModelStatus,
   openExternal,
+  openGeminiAccountLogin,
   runAutosaveNow,
   runManualCacheCleanup,
   setupComfyui,
@@ -404,6 +408,7 @@ import MemorySettings from '@/panels/settings/MemorySettings';
 import SkillLearningPanel from '@/panels/settings/SkillLearningPanel';
 import KnowledgeBaseSettings from '@/panels/settings/KnowledgeBaseSettings';
 import VisionModelSettings from '@/panels/settings/VisionModelSettings';
+import TemporaryChatSettings from '@/panels/settings/TemporaryChatSettings';
 import {
   UI_DESIGN_CHANNELS,
   loadUiDesignChannelSettings,
@@ -445,6 +450,7 @@ import {
   | 'memory'
   | 'knowledgeBase'
   | 'models'
+  | 'temporaryChat'
   | 'visionModel'
   | 'imageGeneration'
   | 'musicGeneration'
@@ -480,6 +486,7 @@ const tabs: { id: SettingsTab; labelKey: TranslationKey; Icon: LucideIcon }[] = 
   { id: 'memory', labelKey: 'settings.tabs.memory', Icon: Brain },
   { id: 'knowledgeBase', labelKey: 'settings.tabs.knowledgeBase', Icon: BookOpen },
   { id: 'models', labelKey: 'settings.tabs.models', Icon: Cpu },
+  { id: 'temporaryChat', labelKey: 'settings.tabs.temporaryChat', Icon: MessageCircle },
   { id: 'imageGeneration', labelKey: 'settings.tabs.imageGeneration', Icon: Sparkles },
   { id: 'musicGeneration', labelKey: 'settings.tabs.musicGeneration', Icon: Music },
   { id: 'videoGeneration', labelKey: 'settings.tabs.videoGeneration', Icon: Video },
@@ -864,6 +871,8 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
                   locale={locale}
                   cliRuntime={cliRuntime}
                 />
+              ) : tab === 'temporaryChat' ? (
+                <TemporaryChatSettings locale={locale} />
               ) : tab === 'visionModel' ? (
                 <ErrorBoundary label={t(locale, 'settings.tabs.visionModel')}>
                   <VisionModelSettings
@@ -3543,6 +3552,46 @@ const CHANNEL_CARD_TINT = 'var(--channel-card-tint)';
 /** 免费渠道卡片背景色调（绿色，区分收费渠道的蓝色）。 */
 const CHANNEL_CARD_TINT_FREE = 'var(--channel-card-tint-free)';
 
+function GeminiAccountLogin({ locale }: { locale: Locale }) {
+  const [pending, setPending] = useState(false);
+  const [status, setStatus] = useState<{ text: string; error?: boolean } | null>(null);
+
+  const openLogin = async () => {
+    setPending(true);
+    try {
+      const openedTerminal = await openGeminiAccountLogin();
+      setStatus({
+        text: t(locale, openedTerminal ? 'settings.models.geminiLoginOpened' : 'settings.models.geminiInstallOpened'),
+      });
+    } catch (err) {
+      setStatus({ text: describeError(err), error: true });
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <div className="space-y-1">
+      <button
+        type="button"
+        disabled={pending || !isTauri()}
+        onClick={() => void openLogin()}
+        className="rounded border border-border bg-panel px-2 py-1 text-xs text-fg-dim hover:border-accent hover:text-fg disabled:opacity-50"
+      >
+        {t(locale, 'settings.models.geminiLogin')}
+      </button>
+      <p className="text-[11px] leading-relaxed text-fg-faint">
+        {t(locale, 'settings.models.geminiAccountHelp')}
+      </p>
+      {status && (
+        <p role="status" className={cn('text-[11px]', status.error ? 'text-status-error' : 'text-fg-faint')}>
+          {status.text}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function DefaultChannelRow({
   provider,
   providers,
@@ -3605,9 +3654,9 @@ function DefaultChannelRow({
     apiKey: keyValue,
     model: modelValue.trim() || undefined,
   };
+  const googleAccount = usesGeminiGoogleAccount(draftProvider);
   const effectiveTransport =
-    draftProvider.transport ??
-    (draftProvider.kind === 'anthropic' ? 'direct' : 'cli');
+    draftProvider.transport ?? defaultDraftTransport(draftProvider.kind);
   const draftRuntime = getProviderRuntimeInfo(draftProvider, {
     canUseCliFallback: runtime.canUseCliFallback,
   });
@@ -3804,9 +3853,14 @@ function DefaultChannelRow({
         )}
         <StatusBadge
           state={draftRuntime.status}
-          label={providerStatusLabel(draftRuntime.status, locale)}
+          label={googleAccount
+            ? t(locale, 'settings.models.geminiAccount')
+            : providerStatusLabel(draftRuntime.status, locale)}
         />
-        <div
+        {provider.kind === 'gemini' && !googleAccount && (
+          <span className="text-[11px] text-fg-faint">{t(locale, 'settings.models.geminiApi')}</span>
+        )}
+        {!googleAccount && <div
           role="group"
           aria-label={t(locale, 'settings.models.runtimeMode')}
           title={t(locale, 'settings.models.runtimeModeHelp')}
@@ -3835,7 +3889,7 @@ function DefaultChannelRow({
               </button>
             );
           })}
-        </div>
+        </div>}
         <span className="min-w-0 flex-1" />
         <div className="flex items-center gap-1.5">
           {onClone && (
@@ -3863,6 +3917,7 @@ function DefaultChannelRow({
         </div>
       </div>
 
+      {googleAccount && <GeminiAccountLogin locale={locale} />}
       <div className="grid gap-3 lg:grid-cols-2">
         <label className="block space-y-1">
           <span className="text-[11px] font-medium text-fg-dim">
@@ -4028,7 +4083,7 @@ function DefaultChannelRow({
 function providerBaseUrlPlaceholder(kind: Provider['kind']): string {
   if (kind === 'anthropic') return 'https://api.anthropic.com';
   if (kind === 'gemini') {
-    return 'https://generativelanguage.googleapis.com/v1beta/openai';
+    return GEMINI_API_BASE_URL;
   }
   return 'https://api.example.com/v1';
 }
@@ -4404,6 +4459,7 @@ function ProviderEditor({
   // CLI fallback availability depends on the selected adapter, which the user
   // can change mid-edit — recompute from the draft kind each render.
   const draftAdapter = providerKindToAdapter(editor.draft.kind);
+  const googleAccount = usesGeminiGoogleAccount(editor.draft);
   const canUseCliFallback =
     isTauri() && isCliAdapterAvailable(draftAdapter, cliRuntime);
   const runtime = getProviderRuntimeInfo(editor.draft, { canUseCliFallback });
@@ -4590,7 +4646,7 @@ function ProviderEditor({
                 })}
               </div>
             </div>
-            <div className="block space-y-1">
+            {!googleAccount && <div className="block space-y-1">
               <span className="text-[11px] font-medium text-fg-dim">
                 {t(locale, 'settings.models.runtimeMode')}
               </span>
@@ -4602,8 +4658,7 @@ function ProviderEditor({
                   ] as const
                 ).map(([mode, labelKey]) => {
                   const effective =
-                    editor.draft.transport ??
-                    (editor.draft.kind === 'anthropic' ? 'direct' : 'cli');
+                    editor.draft.transport ?? defaultDraftTransport(editor.draft.kind);
                   const active = effective === mode;
                   return (
                     <button
@@ -4625,15 +4680,18 @@ function ProviderEditor({
               <p className="text-[11px] leading-relaxed text-fg-faint">
                 {t(locale, 'settings.models.runtimeModeHelp')}
               </p>
-            </div>
+            </div>}
             <ReadonlyField
               label={t(locale, 'settings.models.authState')}
               value={
-                runtime.hasApiKey
-                  ? t(locale, 'settings.models.authConfigured')
-                  : t(locale, 'settings.models.authMissing')
+                googleAccount
+                  ? t(locale, 'settings.models.geminiAccount')
+                  : runtime.hasApiKey
+                    ? t(locale, 'settings.models.authConfigured')
+                    : t(locale, 'settings.models.authMissing')
               }
             />
+            {googleAccount && <GeminiAccountLogin locale={locale} />}
             <ReadonlyField
               label={t(locale, 'settings.models.availability')}
               value={
@@ -4770,13 +4828,14 @@ function providerDraft(provider: ProviderDraft): ProviderDraft {
   };
 }
 
+function defaultDraftTransport(kind: Provider['kind']): Provider['transport'] {
+  return kind === 'anthropic' || kind === 'gemini' ? 'direct' : 'cli';
+}
+
 function trimProviderDraft(draft: ProviderDraft): ProviderDraft {
   const model = draft.model?.trim();
   const models = uniqueStringOptions(draft.models ?? []);
-  // Any kind may run direct now: Anthropic hits the Anthropic API; codex/gemini
-  // custom relays hit the OpenAI-compatible API (see providerTransport). Keep the
-  // user's explicit choice; default anthropic to direct and the rest to cli.
-  const transport = draft.transport ?? (draft.kind === 'anthropic' ? 'direct' : 'cli');
+  const transport = draft.transport ?? defaultDraftTransport(draft.kind);
   return {
     kind: draft.kind,
     name: draft.name.trim(),
@@ -11901,6 +11960,10 @@ const SHORTCUT_ACTION_META: Record<
   'composer-send': {
     titleKey: 'settings.shortcutsComposerSendTitle',
     descriptionKey: 'settings.shortcutsComposerSendDescription',
+  },
+  'temporary-chat-send': {
+    titleKey: 'settings.shortcutsTemporaryChatSendTitle',
+    descriptionKey: 'settings.shortcutsTemporaryChatSendDescription',
   },
   'composer-newline': {
     titleKey: 'settings.shortcutsComposerNewlineTitle',

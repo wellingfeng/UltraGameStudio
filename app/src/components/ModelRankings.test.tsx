@@ -17,7 +17,7 @@ import ModelRankings from './ModelRankings';
 
 let host: HTMLDivElement;
 let root: Root;
-beforeEach(() => { vi.useFakeTimers(); vi.clearAllMocks(); mocks.state.intelligence.loading = false; host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
+beforeEach(() => { vi.useFakeTimers(); vi.clearAllMocks(); mocks.state.intelligence.loading = false; mocks.state.intelligence.error = false; host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.useRealTimers(); });
 
 it('opens on hover, keeps the panel interactive and collapses after leaving', async () => {
@@ -57,6 +57,25 @@ it('keeps the refresh button focused during loading and ignores repeated clicks'
   await act(async () => wrapper.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })));
   await act(async () => vi.advanceTimersByTime(180));
   expect(host.querySelector('#ugs-model-rankings-panel')).toBeNull();
+});
+
+it('keeps cached rankings visible without warnings when a refresh fails', async () => {
+  await act(async () => root.render(<ModelRankings />));
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="模型榜单"]')!.click());
+  const panel = host.querySelector('#ugs-model-rankings-panel')!;
+  const cachedRows = panel.querySelector('.ugs-model-rankings-list')!.textContent;
+  const footer = panel.querySelector('.ugs-model-rankings-footer')!;
+  const cachedTimestamp = footer.textContent;
+
+  await act(async () => {
+    mocks.state.intelligence.error = true;
+    root.render(<ModelRankings />);
+  });
+
+  expect(panel.querySelector('[role="status"]')).toBeNull();
+  expect(footer.querySelector('.is-error')).toBeNull();
+  expect(panel.querySelector('.ugs-model-rankings-list')!.textContent).toBe(cachedRows);
+  expect(footer.textContent).toBe(cachedTimestamp);
 });
 
 it('shows one intelligence ranking with input and output prices and keeps rank when searching', async () => {

@@ -1,4 +1,4 @@
-import type { Provider } from '@/lib/apiConfig';
+import { GEMINI_API_BASE_URL, usesGeminiGoogleAccount, type Provider } from '@/lib/apiConfig';
 import {
   FREE_CHANNELS,
   FREE_CHANNEL_AUTO_ID,
@@ -8,7 +8,7 @@ import {
   getFreeChannelModelOverride,
   type FreeChannel,
 } from '@/lib/freeChannels';
-import { listLocalModels, listRemoteModels, tauriAvailable } from '@/lib/tauri';
+import { listGeminiAccountModels, listLocalModels, listRemoteModels, tauriAvailable } from '@/lib/tauri';
 import { readSettingsRaw, writeSettingsRaw } from '@/lib/generationSettingsStore';
 
 const MODEL_LIST_CACHE_STORAGE = 'ugs_model_list_cache_v1';
@@ -330,7 +330,7 @@ function providerDefaultBaseUrl(provider: ProviderModelSource): string {
   if (provider.baseUrl.trim()) return provider.baseUrl.trim();
   if (provider.kind === 'anthropic') return 'https://api.anthropic.com/v1';
   if (provider.kind === 'gemini') {
-    return 'https://generativelanguage.googleapis.com/v1beta/openai';
+    return GEMINI_API_BASE_URL;
   }
   return '';
 }
@@ -366,6 +366,7 @@ function modelListUrls(
 }
 
 export function providerModelCacheKey(provider: ProviderModelSource): string {
+  if (usesGeminiGoogleAccount(provider)) return 'provider:gemini:google-account';
   return [
     'provider',
     provider.kind,
@@ -510,23 +511,26 @@ export async function refreshProviderModels(
     ...(provider.models ?? []),
     ...(cached?.models ?? []),
   ]);
+  const googleAccount = usesGeminiGoogleAccount(provider);
   const baseUrl = providerDefaultBaseUrl(provider);
   const urls = modelListUrls(baseUrl, providerTransport(provider));
-  if (urls.length === 0) {
+  if (!googleAccount && urls.length === 0) {
     return { models: fallback, source: 'catalog' };
   }
 
   try {
-    const response = await listRemoteModels({
-      urls,
-      apiKey: provider.apiKey,
-      transport: providerTransport(provider),
-    });
-    const availableModels = uniqueModels(response.models);
+    const fetched = googleAccount
+      ? await listGeminiAccountModels()
+      : (await listRemoteModels({
+          urls,
+          apiKey: provider.apiKey,
+          transport: providerTransport(provider),
+        })).models;
+    const availableModels = uniqueModels(fetched);
     const models = uniqueModels([
       ...availableModels,
       ...(provider.models ?? []),
-      ...(cached?.models ?? []),
+      ...(googleAccount ? [] : cached?.models ?? []),
     ]);
     if (availableModels.length > 0) {
       const nextCached = saveCachedModels(cacheKey, models);

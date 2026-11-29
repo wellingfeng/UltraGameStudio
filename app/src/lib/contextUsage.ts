@@ -28,12 +28,15 @@ function stripRouteLine(text: string): string {
     .trim();
 }
 
+const contextTextCache = new WeakMap<Message, { text: string; visible: string }>();
+
 function contextMessageText(message: Message): string {
-  const raw =
-    message.role === 'assistant' && message.text.includes('<<UGS_TOOL>>')
-      ? extractToolSentinels(message.text).text
-      : message.text;
-  return stripRouteLine(raw);
+  if (message.role !== 'assistant' || !message.text.includes('<<UGS_TOOL>>')) return stripRouteLine(message.text);
+  const cached = contextTextCache.get(message);
+  if (cached?.text === message.text) return cached.visible;
+  const visible = stripRouteLine(extractToolSentinels(message.text).text);
+  contextTextCache.set(message, { text: message.text, visible });
+  return visible;
 }
 
 function explicitContextLimitFromModel(model: string): number | null {

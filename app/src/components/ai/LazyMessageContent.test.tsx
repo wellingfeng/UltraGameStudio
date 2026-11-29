@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import LazyMessageContent from './LazyMessageContent';
+import * as messageText from './lib/messageText';
 
 vi.mock('./MessageContent', () => ({ default: () => <div data-rich="true">完整正文与执行记录</div> }));
 
@@ -39,6 +40,18 @@ describe('initial message rendering', () => {
       await act(async () => intersect([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver));
       expect(container.querySelector('[data-rich]')).not.toBeNull();
     } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('skips the plain-text projection when rendering rich content eagerly', async () => {
+    const root = createRoot(document.createElement('div'));
+    const clean = vi.spyOn(messageText, 'cleanMessageText');
+    try {
+      await act(async () => root.render(<LazyMessageContent text="正文" rawText eager />));
+      expect(clean).not.toHaveBeenCalled();
+    } finally {
+      clean.mockRestore();
       await act(async () => root.unmount());
     }
   });

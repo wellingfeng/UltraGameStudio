@@ -75,8 +75,9 @@ function LazyMessageContentImpl({
   if (searchState) searchState.hitCounter.current = 0;
 
   const [rich, setRich] = useState(eager);
-  const body = useMemo(() => rawText ? renderMessageText(text) : text, [rawText, text]);
-  const plain = useMemo(() => fallback ?? (rawText ? cleanMessageText(text) : text), [fallback, rawText, text]);
+  const showRich = rich || eager;
+  const body = useMemo(() => showRich && rawText ? renderMessageText(text) : text, [showRich, rawText, text]);
+  const plain = useMemo(() => showRich ? '' : (fallback ?? (rawText ? cleanMessageText(text) : text)), [showRich, fallback, rawText, text]);
   const holderRef = useRef<HTMLDivElement>(null);
 
   // Promote to the rich renderer if this message becomes eager later (e.g. it
@@ -106,7 +107,7 @@ function LazyMessageContentImpl({
     return () => io.disconnect();
   }, [rich, scrollRootRef]);
 
-  if (rich || eager) {
+  if (showRich) {
     return (
       <MessageContent
         text={body}

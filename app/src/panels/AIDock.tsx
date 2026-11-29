@@ -279,7 +279,7 @@ import StudioRunCard from "@/panels/StudioRunCard";
 import GameTeamPanel, {
   OPEN_GAME_TEAM_DETAILS_EVENT,
 } from "@/panels/GameTeamPanel";
-import { requestProjectRightPanelFilePreview, requestProjectRightPanelToggle, requestProjectRightPanelSessionFiles, requestProjectRightPanelTab,
+import { requestProjectRightPanelFilePreview, requestProjectRightPanelToggle, requestProjectRightPanelSessionFiles,
   PROJECT_RIGHT_PANEL_VISIBILITY_EVENT } from "@/panels/projectRightPanelEvents";
 import { activeChatTitle, formatMessageTime } from "@/panels/aidock/chatTitle";
 import {
@@ -1900,8 +1900,10 @@ function InteractionWidget({
  */
 export default function AIDock({
   layout = "dock",
+  onOpenSessionChat,
 }: {
   layout?: "dock" | "chat";
+  onOpenSessionChat?: () => void;
 } = {}) {
   const isChat = layout === "chat";
   const messages = useStore((s) => s.messages);
@@ -4171,12 +4173,10 @@ export default function AIDock({
     [messages, workspaceCwd],
   );
   const [projectFilePanelOpen, setProjectFilePanelOpen] = useState(false);
-  const [sessionChatDocked, setSessionChatDocked] = useState(false);
   useEffect(() => {
     const onVisibility = (event: Event) => {
-      const detail = (event as CustomEvent<{ open: boolean; tab?: string }>).detail;
+      const detail = (event as CustomEvent<{ open: boolean }>).detail;
       setProjectFilePanelOpen(Boolean(detail?.open));
-      setSessionChatDocked(Boolean(detail?.open) && detail?.tab === "chat");
     };
     window.addEventListener(PROJECT_RIGHT_PANEL_VISIBILITY_EVENT, onVisibility);
     return () => window.removeEventListener(PROJECT_RIGHT_PANEL_VISIBILITY_EVENT, onVisibility);
@@ -8704,12 +8704,12 @@ export default function AIDock({
                 </button>}
             </div>
           )}
-          {isChat && activeSessionId && messages.length > 0 && !forceEagerCapture && !sessionChatDocked && (
+          {isChat && activeSessionId && messages.length > 0 && !forceEagerCapture && onOpenSessionChat && (
             <PreviewFloatingTools label="针对当前会话随手聊" className="ugs-session-floating-tools"
               positionKey="ultragamestudio.sessionFloatingTools.position.v1"
               style={{ right: `${Math.max(56, chatVisibleRightInset + 56)}px` }}
               source={() => sessionSource(activeSessionId, composer.workspace)}
-              onOpen={() => requestProjectRightPanelTab("chat")} />
+              onOpen={onOpenSessionChat} />
           )}
           {visibleStatus && (
             <div
@@ -8758,7 +8758,7 @@ export default function AIDock({
                 {t(locale, isChat ? "dock.chatEmpty" : "dock.empty")}
               </div>
             ) : (
-              <ul ref={streamContentRef} className="flex flex-col gap-4">
+              <ul key={activeStreamScrollKey} ref={streamContentRef} className="flex flex-col gap-4">
                 {hiddenMessageCount > 0 && (
                   <li className="flex justify-center py-1">
                     <button

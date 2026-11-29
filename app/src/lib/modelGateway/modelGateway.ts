@@ -1,19 +1,15 @@
 import { primeCliRuntime, resolveCliInvocation } from '@/lib/cliConfig';
 import { aiEditViaCli, isTauri } from '@/lib/tauri';
 import { canUseProviderDirectTransport } from '@/lib/apiConfig';
-import { finishActiveAgentUsage } from '@/lib/agentUsageHistory';
 import {
   startActiveModelUsage,
-  updateActiveModelUsage,
-  estimateGatewayUsage,
-  mergeUsageReports,
   recordModelUsageForRoute,
-  type ModelUsageReport,
   usageReportFromCliUsage,
 } from '@/lib/usageMeter';
 import { completeAnthropic } from './adapters/anthropic';
 import { completeOpenAICompatible } from './adapters/openaiCompatible';
 import {
+  GEMINI_GOOGLE_ACCOUNT_ENV,
   mergeGatewaySelection,
   nodeGatewayOverride,
   resolveGatewayRoute,
@@ -66,34 +62,27 @@ async function completeDirectWithUsage(
   request: GatewayTextRequest,
   complete: (request: GatewayTextRequest) => Promise<string>,
 ): Promise<string> {
-  let usage: ModelUsageReport | null = null;
-  const startedAt = Date.now();
-  let firstResponseMs: number | undefined;
-  const activeUsageId = startActiveModelUsage(request.route, startedAt);
+  const activity = startActiveModelUsage(request.route, Date.now(), `${request.system}\n\n${request.userContent}`);
   try {
     const text = await complete({
       ...request,
       onDelta: (chunk) => {
-        if (chunk && firstResponseMs === undefined) firstResponseMs = Date.now() - startedAt;
+        activity.onProgress(chunk, false);
         request.onDelta?.(chunk);
       },
       onUsage: (report) => {
-        usage = mergeUsageReports(usage, report);
-        if (usage) updateActiveModelUsage(activeUsageId, usage, { elapsedMs: Date.now() - startedAt, firstResponseMs });
+        activity.onUsage(report);
         request.onUsage?.(report);
       },
     });
     if (!text.trim()) {
       throw new Error('模型返回了空内容（可能原因：上游鉴权失败、模型不可用、响应被过滤或请求被拦截）。');
     }
-    recordModelUsageForRoute(
-      request.route,
-      usage ?? estimateGatewayUsage(request.system, request.userContent, text),
-      { estimated: !usage, context: request.usageContext, elapsedMs: Date.now() - startedAt, firstResponseMs },
-    );
+    const { report, ...options } = activity.completed(text);
+    recordModelUsageForRoute(request.route, report, { ...options, context: request.usageContext });
     return text;
   } finally {
-    finishActiveAgentUsage(activeUsageId);
+    activity.finish();
   }
 }
 
@@ -110,9 +99,7 @@ async function completeGatewayTextViaCli(
 
   const cli = await resolveCliForRoute(request.route);
   const prompt = `${request.system}\n\n${request.userContent}`;
-  let usage: ModelUsageReport | null = null;
-  const startedAt = Date.now();
-  const activeUsageId = startActiveModelUsage(request.route, startedAt);
+  const activity = startActiveModelUsage(request.route, Date.now(), prompt);
   try {
     const text = await aiEditViaCli(prompt, request.route.adapter, {
       permission: request.permission ?? 'full',
@@ -128,22 +115,19 @@ async function completeGatewayTextViaCli(
       skillTools: request.skillTools,
       signal: request.signal,
       onTool: request.onToolEvent,
+      onProgress: (chunk) => activity.onProgress(chunk),
       onUsage: (rawUsage) => {
         const report = usageReportFromCliUsage(rawUsage);
         if (!report) return;
-        usage = mergeUsageReports(usage, report);
-        if (usage) updateActiveModelUsage(activeUsageId, usage, { elapsedMs: Date.now() - startedAt });
+        activity.onUsage(report);
         request.onUsage?.(report);
       },
     });
-    recordModelUsageForRoute(
-      request.route,
-      usage ?? estimateGatewayUsage(request.system, request.userContent, text),
-      { estimated: !usage, context: request.usageContext, elapsedMs: Date.now() - startedAt },
-    );
+    const { report, ...options } = activity.completed(text);
+    recordModelUsageForRoute(request.route, report, { ...options, context: request.usageContext });
     return text;
   } finally {
-    finishActiveAgentUsage(activeUsageId);
+    activity.finish();
   }
 }
 
@@ -213,6 +197,10 @@ export async function resolveCliGatewayRoute(
 }
 
 async function resolveCliForRoute(route: ResolvedGatewayRoute) {
+  if (route.env?.[GEMINI_GOOGLE_ACCOUNT_ENV] === '1') {
+    // The desktop launcher resolves agy independently of the API Gemini CLI.
+    return { command: 'agy', status: 'ready' as const };
+  }
   if (route.channelId) {
     const runtime = await primeCliRuntime();
     const candidate = runtime.candidates.find(

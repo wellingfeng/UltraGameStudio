@@ -7,6 +7,7 @@ export interface AgentUsageRecord {
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens: number;
+  cacheReported?: boolean;
   estimated: boolean;
   costUsd?: number;
   elapsedMs?: number;
@@ -34,7 +35,7 @@ export function startActiveAgentUsage(record: Pick<AgentUsageRecord, 'recordedAt
   return id;
 }
 
-export function updateActiveAgentUsage(id: string, update: Partial<Pick<ActiveAgentUsage, 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'hasUsage' | 'costUsd' | 'elapsedMs' | 'firstResponseMs'>>): void {
+export function updateActiveAgentUsage(id: string, update: Partial<Pick<ActiveAgentUsage, 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'cacheReported' | 'hasUsage' | 'estimated' | 'costUsd' | 'elapsedMs' | 'firstResponseMs'>>): void {
   const current = activeCalls.get(id);
   if (!current) return;
   activeCalls.set(id, { ...current, ...update });
@@ -66,7 +67,8 @@ function validRecord(value: unknown): value is AgentUsageRecord {
     && typeof row.application === 'string' && typeof row.provider === 'string' && typeof row.model === 'string'
     && [row.inputTokens, row.outputTokens, row.cachedInputTokens].every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0)
     && [row.costUsd, row.elapsedMs, row.firstResponseMs].every((n) => n === undefined || (typeof n === 'number' && Number.isFinite(n) && n >= 0))
-    && typeof row.estimated === 'boolean';
+    && typeof row.estimated === 'boolean'
+    && (row.cacheReported === undefined || typeof row.cacheReported === 'boolean');
 }
 
 function notify(): void {

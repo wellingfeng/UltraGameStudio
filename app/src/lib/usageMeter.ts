@@ -1,7 +1,10 @@
 import type { GatewaySelection } from '@/core/ir';
 import { estimateTokenCount } from '@/lib/contextUsage';
 import type { ResolvedGatewayRoute } from '@/lib/modelGateway/types';
-import { appendAgentUsage, startActiveAgentUsage, updateActiveAgentUsage } from '@/lib/agentUsageHistory';
+import { appendAgentUsage, finishActiveAgentUsage, startActiveAgentUsage, updateActiveAgentUsage } from '@/lib/agentUsageHistory';
+import { stripCliProgressMarkers } from '@/core/interaction';
+import { extractToolSentinels } from '@/components/ai/lib/toolEvent';
+import { estimateTokenUnits } from '@/runtime/tokenEstimate';
 
 export interface ModelUsageReport {
   inputTokens?: number;
@@ -83,6 +86,7 @@ const USAGE_STORAGE_KEY = 'ugs_usage_meter_by_session_v1';
 const USAGE_GLOBAL_CONTEXT_KEY = '__global__';
 const USAGE_DEFAULT_WORKSPACE_KEY = '__default_workspace__';
 const USAGE_CHANGE_EVENT = 'ugs:usage-meter-changed';
+const CLI_STEP_STATUS = /^[ \t]*(?:📋 进入步骤 \d+|▶ (?:第 \d+ 回合开始|新回合开始)|💭 正在深入思考…)[ \t]*$/gmu;
 
 const ZERO_CALL: UsageMeterCall = {
   inputTokens: 0,
@@ -363,6 +367,7 @@ export function usageReportFromOpenAI(value: unknown): ModelUsageReport | null {
       numberFrom(promptDetails.cached_tokens) ??
       numberFrom(inputDetails.cached_tokens) ??
       numberFrom(promptDetails.cache_read_input_tokens) ??
+      numberFrom(raw.cached_input_tokens) ??
       numberFrom(raw.cache_read_input_tokens),
     cacheCreationInputTokens: numberFrom(raw.cache_creation_input_tokens),
   };
@@ -414,6 +419,12 @@ export function usageReportFromCodex(value: unknown): ModelUsageReport | null {
 export function usageReportFromCliUsage(value: unknown): ModelUsageReport | null {
   if (typeof value !== 'object' || value === null) return null;
   const container = value as Record<string, unknown>;
+  if (container.type === 'result' && container.stats && typeof container.stats === 'object') {
+    const stats = container.stats as Record<string, unknown>;
+    const report = usageReportFromOpenAI(stats);
+    if (!report?.inputTokens && !report?.outputTokens && !report?.totalTokens) return null;
+    return { ...report, cacheReadInputTokens: numberFrom(stats.cached) ?? report.cacheReadInputTokens };
+  }
   const nestedUsage =
     typeof container.usage === 'object' && container.usage !== null
       ? (container.usage as Record<string, unknown>)
@@ -444,6 +455,7 @@ export function usageReportFromCliUsage(value: unknown): ModelUsageReport | null
     numberFrom(raw.cache_read_input_tokens) ??
     numberFrom(raw.cached_input_tokens) ??
     numberFrom(raw.cachedInputTokens) ??
+    numberFrom(raw.cacheReadTokens) ??
     numberFrom(promptDetails.cached_tokens) ??
     numberFrom(inputDetails.cached_tokens) ??
     numberFrom(raw.cache_read_tokens) ??
@@ -451,6 +463,7 @@ export function usageReportFromCliUsage(value: unknown): ModelUsageReport | null
   const cacheCreation =
     numberFrom(raw.cache_creation_input_tokens) ??
     numberFrom(raw.cacheCreationInputTokens) ??
+    numberFrom(raw.cacheWriteTokens) ??
     numberFrom(raw.cache_creation_tokens);
   const rawInput =
     numberFrom(raw.input_tokens) ??
@@ -549,26 +562,60 @@ function modelLabel(route: UsageRoute): string {
   return route.model || route.selection?.modelOverride || route.selection?.modelClass || '';
 }
 
-export function startActiveModelUsage(route: UsageRoute, startedAt: number): string {
-  return startActiveAgentUsage({
+export function startActiveModelUsage(route: UsageRoute, startedAt: number, prompt: string) {
+  const id = startActiveAgentUsage({
     recordedAt: startedAt,
     application: route.selection?.adapter ?? '',
     provider: providerLabel(route),
     model: modelLabel(route),
   });
-}
-
-export function updateActiveModelUsage(id: string, report: ModelUsageReport, options: { elapsedMs?: number; firstResponseMs?: number } = {}): void {
-  const usage = usageTurnFromReport(report, { estimated: false });
-  updateActiveAgentUsage(id, {
-    inputTokens: usage.inputTokens,
-    outputTokens: usage.outputTokens,
-    cachedInputTokens: usage.cachedInputTokens,
-    hasUsage: true,
-    costUsd: numberFrom(report.costUsd),
-    elapsedMs: numberFrom(options.elapsedMs),
-    firstResponseMs: numberFrom(options.firstResponseMs),
-  });
+  const estimatedInput = estimateTokenCount(prompt);
+  let firstResponseMs: number | undefined;
+  let outputUnits = 0;
+  let reported: ModelUsageReport | null = null;
+  const withEstimate = (estimatedOutput: number) => {
+    const inputTokens = reported?.inputTokens ?? estimatedInput;
+    const outputTokens = reported?.outputTokens ?? estimatedOutput;
+    const estimated = reported?.inputTokens === undefined || reported?.outputTokens === undefined;
+    return {
+      report: { ...reported, inputTokens, outputTokens, totalTokens: reported?.totalTokens ?? inputTokens + outputTokens },
+      estimated,
+      elapsedMs: Date.now() - startedAt,
+      firstResponseMs,
+    };
+  };
+  const publish = () => {
+    const { report, estimated, elapsedMs } = withEstimate(Math.ceil(outputUnits));
+    updateActiveAgentUsage(id, {
+      inputTokens: report.inputTokens,
+      outputTokens: report.outputTokens,
+      cachedInputTokens: Math.min(report.inputTokens, report.cacheReadInputTokens ?? 0),
+      cacheReported: report.cacheReadInputTokens !== undefined,
+      hasUsage: true,
+      estimated,
+      costUsd: report.costUsd,
+      elapsedMs,
+      firstResponseMs,
+    });
+  };
+  return {
+    onProgress(chunk: string, cli = true) {
+      if (!chunk) return;
+      const firstProgress = firstResponseMs === undefined;
+      firstResponseMs ??= Date.now() - startedAt;
+      const text = cli ? stripCliProgressMarkers(extractToolSentinels(chunk).text).replace(CLI_STEP_STATUS, '').trim() : chunk;
+      const hasNewOutput = reported?.outputTokens === undefined && !!text;
+      if (hasNewOutput) outputUnits += estimateTokenUnits(text);
+      if (firstProgress || hasNewOutput) publish();
+    },
+    onUsage(report: ModelUsageReport) {
+      reported = mergeUsageReports(reported, report);
+      publish();
+    },
+    completed(text: string) { return withEstimate(estimateTokenCount(text)); },
+    get reported() { return reported; },
+    finish() { finishActiveAgentUsage(id); },
+  };
 }
 
 export function recordModelUsageForRoute(
@@ -621,6 +668,7 @@ export function recordModelUsageForRoute(
     inputTokens: call.inputTokens,
     outputTokens: call.outputTokens,
     cachedInputTokens: call.cachedInputTokens,
+    cacheReported: report.cacheReadInputTokens !== undefined,
     estimated: call.estimated,
     costUsd: numberFrom(report.costUsd),
     elapsedMs: numberFrom(options.elapsedMs),

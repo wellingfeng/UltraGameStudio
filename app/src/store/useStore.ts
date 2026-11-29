@@ -70,13 +70,9 @@ import {
   recordModelCall,
   timeoutPolicyForSelection,
 } from '@/lib/modelSpeed';
-import { finishActiveAgentUsage, updateActiveAgentUsage } from '@/lib/agentUsageHistory';
 import {
   startActiveModelUsage,
-  updateActiveModelUsage,
   estimateGatewayUsage,
-  estimateUsageForText,
-  recordEstimatedModelUsageForSelection,
   recordModelUsageForRoute,
   mergeUsageReports,
   readUsageMeterSnapshot,
@@ -179,6 +175,7 @@ import {
   shouldUseProducer,
 } from '@/lib/gameProducer';
 import {
+  GEMINI_GOOGLE_ACCOUNT_ENV,
   modelClassFromModelId,
   normalizeGatewaySelection,
   normalizeGatewayWorkflow as migrateWorkflowGateway,
@@ -6251,7 +6248,6 @@ ${previousReply.slice(0, 4000)}
       await changesBaselineReady;
       const policy = timeoutPolicyForSelection(cli.selection, prompt);
       const startedAt = Date.now();
-      let firstProgressAt: number | undefined;
       const runId = opts.runId ?? makeCliRunId();
       ch.cliRunIds.add(runId);
       // Carry the STORE session identity into the spawned CLI's env so any
@@ -6289,25 +6285,16 @@ ${previousReply.slice(0, 4000)}
       };
       syncQueuedChatMessageIds();
       autoSteerChatRevisions(ch.sessionKey ?? ch.key);
-      // Capture the backend's real token usage (claude/codex emit cache hits
-      // via the `ai-cli-usage` event). When present we record it as authoritative
-      // so the status bar shows the true cache percentage instead of `--`.
-      let realUsage: ModelUsageReport | null = null;
-      let usageRecorded = false;
       const usageRoute = {
+        selection: cli.selection,
         baseUrl: cli.baseUrl, model: opts.model ?? cli.model, providerName: cli.providerName,
         channelName: cli.channelName, label: cli.label,
       };
-      const activeUsageId = startActiveModelUsage({ ...usageRoute, selection: cli.selection }, startedAt);
-      const recordRealUsage = (report: ModelUsageReport) => {
-        if (usageRecorded) return;
-        usageRecorded = true;
-        recordModelUsageForRoute({ ...usageRoute, selection: cli.selection }, report, {
-          estimated: false, context: { workspaceId: ch.workspaceId, sessionId: ch.sessionId },
-          elapsedMs: Date.now() - startedAt,
-          firstResponseMs: firstProgressAt ? firstProgressAt - startedAt : undefined,
-        });
-        rememberExplicitUsage(report, { estimated: false });
+      const activity = startActiveModelUsage(usageRoute, startedAt, prompt);
+      const recordUsage = (text: string) => {
+        const { report, ...options } = activity.completed(text);
+        recordModelUsageForRoute(usageRoute, report, { ...options, context: usageMeterContext });
+        rememberExplicitUsage(report, options);
       };
       try {
         const text = await aiEditViaCli(prompt, cli.adapter, {
@@ -6323,50 +6310,29 @@ ${previousReply.slice(0, 4000)}
           skillTools: nativeSkillToolsForCwd(nativeSkillTools, opts.cwd),
           signal: ch.abortController.signal,
           onUsage: (raw) => {
-            realUsage = mergeUsageReports(realUsage, usageReportFromCliUsage(raw));
-            if (realUsage) updateActiveModelUsage(activeUsageId, realUsage, {
-              elapsedMs: Date.now() - startedAt,
-              firstResponseMs: firstProgressAt ? firstProgressAt - startedAt : undefined,
-            });
+            const report = usageReportFromCliUsage(raw);
+            if (report) activity.onUsage(report);
           },
-          onProgress: opts.onProgress
-            ? (chunk) => {
-                if (chunk && firstProgressAt === undefined) {
-                  firstProgressAt = Date.now();
-                  updateActiveAgentUsage(activeUsageId, { firstResponseMs: firstProgressAt - startedAt });
-                }
-                opts.onProgress?.(chunk);
-              }
-            : undefined,
+          onProgress: (chunk) => {
+            activity.onProgress(chunk);
+            opts.onProgress?.(chunk);
+          },
         });
+        const { elapsedMs, firstResponseMs } = activity.completed(text);
         recordModelCall(cli.selection, {
-          elapsedMs: Date.now() - startedAt,
-          firstProgressMs: firstProgressAt ? firstProgressAt - startedAt : undefined,
+          elapsedMs,
+          firstProgressMs: firstResponseMs,
           ok: true,
         });
-        if (realUsage) {
-          recordRealUsage(realUsage);
-        } else {
-          recordEstimatedModelUsageForSelection(
-            cli.selection,
-            prompt,
-            text,
-            usageRoute,
-            {
-              context: { workspaceId: ch.workspaceId, sessionId: ch.sessionId },
-              elapsedMs: Date.now() - startedAt,
-              firstResponseMs: firstProgressAt ? firstProgressAt - startedAt : undefined,
-            },
-          );
-        }
-        if (!realUsage) rememberExplicitUsage(estimateUsageForText(prompt, text), { estimated: true });
+        recordUsage(text);
         return text;
       } catch (err) {
-        if (realUsage) recordRealUsage(realUsage);
+        if (activity.reported) recordUsage('');
+        const { elapsedMs, firstResponseMs } = activity.completed('');
         const failure = describeRunFailure(err);
         recordModelCall(cli.selection, {
-          elapsedMs: Date.now() - startedAt,
-          firstProgressMs: firstProgressAt ? firstProgressAt - startedAt : undefined,
+          elapsedMs,
+          firstProgressMs: firstResponseMs,
           ok: false,
           failureCode: failure.code,
           timeoutSeconds: failure.timeoutSeconds,
@@ -6374,7 +6340,7 @@ ${previousReply.slice(0, 4000)}
         });
         throw err;
       } finally {
-        finishActiveAgentUsage(activeUsageId);
+        activity.finish();
         if (ch.liveSteer?.runId === runId) {
           ch.liveSteer.accepting = false;
           syncQueuedChatMessageIds();
@@ -7036,19 +7002,11 @@ ${previousReply.slice(0, 4000)}
           chatSessionReferencesDocument([userMsg]);
         // `max` 默认截断到最近 SIMPLE_CHAT_HISTORY_TURNS 条以控制 token；传
         // Infinity 用于"切回模型时补发离开期间对话"的场景——那段 transcript 是
-        // 对端模型能看到该区间的唯一来源，截断会永久丢内容。
+        // 对端模型能看到该区间的唯一来源，但仍受总字符预算保护以免挤掉末尾用户指令。
         const chatTranscript = (
           messages: Message[],
           max: number = SIMPLE_CHAT_HISTORY_TURNS,
-        ): string =>
-          messages
-            .slice(-max)
-            .map((m) => {
-              const text = transcriptText(m);
-              return text ? `${m.role === 'user' ? '用户' : '助手'}：${text}` : '';
-            })
-            .filter(Boolean)
-            .join('\n\n');
+        ): string => formatChatTranscript(messages, max, SIMPLE_CHAT_HISTORY_MAX_CHARS);
         const prior = chatTranscript(priorMessages);
         const interruptedContinuationDirective = interruptedContinuation
           ? '上一轮任务被用户中断且尚未完成。请保留此前对话中的原始目标、已完成工作和工具结果，把当前用户消息视为对原任务的新约束或补充；除非用户明确取消原任务，否则在新约束下继续完成原任务。不要把当前消息当成孤立的新任务。'
@@ -7184,7 +7142,7 @@ ${previousReply.slice(0, 4000)}
               );
               // 切回模型时只有这段 unseenTranscript 是对端模型能看到"离开期间对话"的
               // 唯一来源（--resume 只重放该模型自己 session 的历史），因此这里不做
-              // SIMPLE_CHAT_HISTORY_TURNS 截断，保证切换期间的对话完整送达。
+              // SIMPLE_CHAT_HISTORY_TURNS 截断，但仍受历史字符预算约束。
               const unseenTranscript =
                 nativeSession && nativeResume
                   ? chatTranscript(
@@ -7222,14 +7180,28 @@ ${previousReply.slice(0, 4000)}
                 const tools = new StreamToolObserver();
                 const cliText = new IncrementalProtocolText();
                 try {
+                  const system = cli.adapter === 'deepseek-harness'
+                    ? dshChatSystem
+                    : cli.adapter === 'zcode' ? zcodeChatSystem : chatSystem;
+                  let prompt = `${system}\n\n${body}`;
+                  if (cli.env?.[GEMINI_GOOGLE_ACCOUNT_ENV] === '1') {
+                    const encoder = new TextEncoder();
+                    if (encoder.encode(prompt).byteLength > GEMINI_ACCOUNT_CHAT_PROMPT_MAX_BYTES) {
+                      const request = [
+                        interruptedContinuationDirective,
+                        `本轮用户请求：${turnText}`,
+                        continuation,
+                      ].filter(Boolean).join('\n\n');
+                      prompt = compactGeminiAccountChatPrompt(
+                        request,
+                        `${system}${requestTurnText.slice(turnText.length)}${previousRoundContext}`,
+                        priorMessages,
+                        encoder,
+                      );
+                    }
+                  }
                   return await aiEditViaCliWithSpeed(
-                    `${
-                      cli.adapter === 'deepseek-harness'
-                        ? dshChatSystem
-                        : cli.adapter === 'zcode'
-                          ? zcodeChatSystem
-                          : chatSystem
-                    }\n\n${body}`,
+                    prompt,
                     cli,
                     {
                       permission: chatPermission,
@@ -8949,6 +8921,38 @@ export function removeAiEditChannel(ch: AiEditChannel | null): void {
   refreshSessionChangesForKey(sessionKey, rootPath);
 }
 
+function isPendingPlaceholderAssistantMessage(message: Message): boolean {
+  if (message.role !== 'assistant') return false;
+  if (message.interaction || message.appAction || message.runProgress || message.skillLearning) {
+    return false;
+  }
+  if (extractToolSentinels(message.text).patches.some(isPersistentToolPatch)) {
+    return false;
+  }
+  const clean = stripCliProgressMarkers(transcriptText(message)).trim();
+  return clean === '' || clean.startsWith('⟳');
+}
+
+function findPendingPlaceholderAssistantIndex(
+  ch: AiEditChannel,
+  activeId: string | undefined,
+): number {
+  if (activeId) {
+    const idx = ch.messages.findIndex((m) => m.id === activeId);
+    if (idx >= 0 && isPendingPlaceholderAssistantMessage(ch.messages[idx])) {
+      return idx;
+    }
+  }
+  for (let i = ch.messages.length - 1; i >= 0; i -= 1) {
+    const m = ch.messages[i];
+    if (m.role !== 'assistant') continue;
+    if (ch.ownedMessageIds && !ch.ownedMessageIds.has(m.id)) continue;
+    if (typeof m.completedAt === 'number' && Number.isFinite(m.completedAt)) break;
+    return isPendingPlaceholderAssistantMessage(m) ? i : -1;
+  }
+  return -1;
+}
+
 function stopActiveChat(): void {
   cancelMemoryReviews();
   const state = useStore.getState();
@@ -8957,6 +8961,8 @@ function stopActiveChat(): void {
   if (channels.length === 0) return;
 
   const stoppedAt = Date.now();
+  const stoppedText = `${CHAT_INTERRUPTED_NOTICE} · ${formatClock(stoppedAt)}。`;
+  let replacedPlaceholder = false;
   for (const ch of channels) {
     streamPublications.flush(ch);
     ch.abortController.abort();
@@ -8976,24 +8982,44 @@ function stopActiveChat(): void {
       if (typeof m.completedAt === 'number' && Number.isFinite(m.completedAt)) return m;
       return { ...m, text: finalizeToolSentinelsForPersistence(m.text) };
     });
+    const activeId = ch.activeAssistantMessageId;
     ch.activeAssistantMessageId = undefined;
+    if (!replacedPlaceholder && ch === channels[0]) {
+      const placeholderIdx = findPendingPlaceholderAssistantIndex(ch, activeId);
+      if (placeholderIdx >= 0) {
+        const prev = ch.messages[placeholderIdx];
+        const next = [...ch.messages];
+        next[placeholderIdx] = {
+          ...prev,
+          text: stoppedText,
+          completedAt: stoppedAt,
+          streamUpdatedAt: Math.max(stoppedAt, (prev.streamUpdatedAt ?? prev.createdAt) + 1),
+          // UI audit marker only. Never replay it as assistant dialogue.
+          localOnly: true,
+        };
+        ch.messages = next;
+        replacedPlaceholder = true;
+      }
+    }
     ch.messages = completeLatestAiEditAssistantMessage(ch, ch.messages, stoppedAt);
   }
   const ch = channels[0];
-  const stoppedMsg: Message = {
-    id: shortId('m'),
-    role: 'assistant',
-    text: `${CHAT_INTERRUPTED_NOTICE} · ${formatClock(stoppedAt)}。`,
-    createdAt: stoppedAt,
-    // UI audit marker only. Never replay it as assistant dialogue: doing so
-    // narrows the next model call to the correction and makes it drop the goal.
-    localOnly: true,
-  };
-  ch.ownedMessageIds?.add(stoppedMsg.id);
-  ch.messages = [
-    ...ch.messages,
-    stoppedMsg,
-  ];
+  if (!replacedPlaceholder) {
+    const stoppedMsg: Message = {
+      id: shortId('m'),
+      role: 'assistant',
+      text: stoppedText,
+      createdAt: stoppedAt,
+      // UI audit marker only. Never replay it as assistant dialogue: doing so
+      // narrows the next model call to the correction and makes it drop the goal.
+      localOnly: true,
+    };
+    ch.ownedMessageIds?.add(stoppedMsg.id);
+    ch.messages = [
+      ...ch.messages,
+      stoppedMsg,
+    ];
+  }
   aiEditCommitMessages(ch, true);
   syncAndPersistSessionRunStatus(
     { workspaceId: ch.workspaceId, sessionId: ch.sessionId },
@@ -10319,6 +10345,11 @@ const SIMPLE_CHAT_INCREMENT_RULE =
  *  multi-turn context (bounded so long chats don't overflow the model). */
 const SIMPLE_CHAT_HISTORY_TURNS = 20;
 
+/** Character budget for the folded prior-chat transcript. */
+const SIMPLE_CHAT_HISTORY_MAX_CHARS = 28_000;
+// Leave room below agy's observed ~100 KB boundary for native CLI guidance.
+const GEMINI_ACCOUNT_CHAT_PROMPT_MAX_BYTES = 90_000;
+
 // Bound how many asset-generation blocks a single model turn may drive, so a
 // runaway reply can't fan out into unbounded paid generations.
 const MAX_GEN_REQUESTS_PER_TURN = 8;
@@ -10696,6 +10727,106 @@ function transcriptText(message: Message): string {
     .replace(/^⚙ (?:路由|模型)：[^\n]*(?:\n|$)/, '')
     .trim();
   return text;
+}
+
+const THINK_TAG_RE = /<\/?think(?:ing)?>/gi;
+const TRANSCRIPT_ELLIPSIS = '\n…（已省略中间过长历史）…\n';
+
+/**
+ * Strip model chain-of-thought blocks (`<think>…</think>`, `<thinking>…</thinking>`,
+ * and any unclosed trailing `<think>`/`<thinking>`) before folding prior assistant
+ * replies into a follow-up prompt.
+ */
+export function stripReasoningTags(text: string): string {
+  if (!/<think(?:ing)?>/i.test(text)) return text.trim();
+  const answer: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (const tag of text.matchAll(THINK_TAG_RE)) {
+    if (depth === 0) answer.push(text.slice(start, tag.index));
+    depth = tag[0].startsWith('</') ? Math.max(0, depth - 1) : depth + 1;
+    start = tag.index + tag[0].length;
+  }
+  if (depth === 0) answer.push(text.slice(start));
+  return answer.join('').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function promptTranscriptText(message: Message): string {
+  const base = transcriptText(message);
+  if (!base) return '';
+  return message.role === 'assistant' ? stripReasoningTags(base) : base;
+}
+
+function clipSingleTranscriptEntry(entry: string, maxChars: number): string {
+  if (entry.length <= maxChars) return entry;
+  if (maxChars <= TRANSCRIPT_ELLIPSIS.length + 2) {
+    return entry.slice(0, Math.max(0, maxChars));
+  }
+  const available = maxChars - TRANSCRIPT_ELLIPSIS.length;
+  const headLen = Math.floor(available * 0.4);
+  const tailLen = available - headLen;
+  const head = entry.slice(0, headLen).replace(/[\uD800-\uDBFF]$/, '');
+  const tail = entry.slice(entry.length - tailLen).replace(/^[\uDC00-\uDFFF]/, '');
+  return `${head}${TRANSCRIPT_ELLIPSIS}${tail}`;
+}
+
+/**
+ * Fold prior chat messages into a prompt transcript, stripping assistant
+ * `<think>` reasoning blocks and keeping the newest turns within `maxChars`.
+ */
+export function formatChatTranscript(
+  messages: Message[],
+  maxTurns: number = SIMPLE_CHAT_HISTORY_TURNS,
+  maxChars: number = SIMPLE_CHAT_HISTORY_MAX_CHARS,
+): string {
+  const windowed = Number.isFinite(maxTurns) ? messages.slice(-maxTurns) : messages;
+  const entries: string[] = [];
+  for (const m of windowed) {
+    const text = promptTranscriptText(m);
+    if (text) entries.push(`${m.role === 'user' ? '用户' : '助手'}：${text}`);
+  }
+  if (entries.length === 0) return '';
+  if (!Number.isFinite(maxChars) || maxChars <= 0) {
+    return entries.join('\n\n');
+  }
+  const kept: string[] = [];
+  let total = 0;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    const separatorLen = kept.length > 0 ? 2 : 0;
+    if (total + separatorLen + entry.length <= maxChars) {
+      kept.push(entry);
+      total += separatorLen + entry.length;
+      continue;
+    }
+    if (kept.length === 0) {
+      kept.push(clipSingleTranscriptEntry(entry, maxChars));
+    }
+    break;
+  }
+  kept.reverse();
+  return kept.join('\n\n');
+}
+
+function compactGeminiAccountChatPrompt(
+  request: string,
+  context: string,
+  priorMessages: Message[],
+  encoder: TextEncoder,
+): string {
+  const historyHeader = '\n\n以下是此前的对话，请以本轮用户请求为准：\n\n';
+  const remainingBytes = GEMINI_ACCOUNT_CHAT_PROMPT_MAX_BYTES - encoder.encode(request).byteLength;
+  // A UTF-16 code unit takes at most three UTF-8 bytes, including CJK text.
+  const historyChars = Math.floor((remainingBytes - encoder.encode(historyHeader).byteLength) / 3);
+  const history = historyChars > 0
+    ? formatChatTranscript(priorMessages, SIMPLE_CHAT_HISTORY_TURNS, Math.min(historyChars, SIMPLE_CHAT_HISTORY_MAX_CHARS))
+    : '';
+  const body = history ? `${request}${historyHeader}${history}` : request;
+  const contextBudget = GEMINI_ACCOUNT_CHAT_PROMPT_MAX_BYTES - encoder.encode(`${body}\n\n`).byteLength;
+  if (contextBudget <= 0) return body;
+  // Streaming decode leaves any incomplete trailing UTF-8 character buffered.
+  const prefix = new TextDecoder().decode(encoder.encode(context).subarray(0, contextBudget), { stream: true });
+  return prefix ? `${prefix}\n\n${body}` : body;
 }
 
 /** How many times to force a blueprint-only retry when the model gives prose. */
@@ -11178,12 +11309,8 @@ async function invokeAgentCli(
 ): Promise<string> {
   const runId = makeCliRunId();
   ch.cliRunIds.add(runId);
-  const startedAt = Date.now();
-  let firstResponseMs: number | undefined;
-  // Capture the backend's real token usage (cache hits included) so node runs
-  // also feed true cache percentages into the meter instead of estimates.
-  let realUsage: ModelUsageReport | null = null;
-  const activeUsageId = opts.selection ? startActiveModelUsage({ selection: opts.selection, model: opts.model }, startedAt) : undefined;
+  const usageRoute = { selection: opts.selection, model: opts.model };
+  const activity = opts.selection ? startActiveModelUsage(usageRoute, Date.now(), prompt) : undefined;
   try {
     const text = await aiEditViaCli(prompt, adapter, {
       ...opts,
@@ -11195,55 +11322,23 @@ async function invokeAgentCli(
       idleTimeoutSeconds: opts.idleTimeoutSeconds,
       runId,
       onTool: opts.onToolEvent,
-      onProgress: opts.onProgress ? (chunk) => {
-        if (chunk && firstResponseMs === undefined) {
-          firstResponseMs = Date.now() - startedAt;
-          if (activeUsageId) updateActiveAgentUsage(activeUsageId, { firstResponseMs });
-        }
+      onProgress: activity || opts.onProgress ? (chunk) => {
+        activity?.onProgress(chunk);
         opts.onProgress?.(chunk);
       } : undefined,
       signal: guiSkillRuns.get(ch)?.signal,
       onUsage: (raw) => {
-        realUsage = mergeUsageReports(realUsage, usageReportFromCliUsage(raw));
-        if (activeUsageId && realUsage) updateActiveModelUsage(activeUsageId, realUsage, { elapsedMs: Date.now() - startedAt, firstResponseMs });
+        const report = usageReportFromCliUsage(raw);
+        if (report) activity?.onUsage(report);
       },
     });
-    if (opts.selection) {
-      const usageRoute = {
-        baseUrl:
-          opts.env?.ANTHROPIC_BASE_URL ||
-          opts.env?.OPENAI_BASE_URL ||
-          opts.env?.GOOGLE_GEMINI_BASE_URL,
-        model: opts.model,
-      };
-      if (realUsage) {
-        recordModelUsageForRoute(
-          { ...usageRoute, selection: opts.selection },
-          realUsage,
-          {
-            estimated: false,
-            context: { workspaceId: ch.workspaceId, sessionId: ch.sessionId },
-            elapsedMs: Date.now() - startedAt,
-            firstResponseMs,
-          },
-        );
-      } else {
-        recordEstimatedModelUsageForSelection(
-          opts.selection,
-          prompt,
-          text,
-          usageRoute,
-          {
-            context: { workspaceId: ch.workspaceId, sessionId: ch.sessionId },
-            elapsedMs: Date.now() - startedAt,
-            firstResponseMs,
-          },
-        );
-      }
+    if (activity) {
+      const { report, ...options } = activity.completed(text);
+      recordModelUsageForRoute(usageRoute, report, { ...options, context: { workspaceId: ch.workspaceId, sessionId: ch.sessionId } });
     }
     return text;
   } finally {
-    if (activeUsageId) finishActiveAgentUsage(activeUsageId);
+    activity?.finish();
     ch.cliRunIds.delete(runId);
   }
 }

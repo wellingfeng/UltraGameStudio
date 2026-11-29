@@ -264,10 +264,21 @@ describe('agent usage model switch', () => {
   });
 
 
-  it('shows Claude progress and cumulative usage before the turn ends', async () => {
+  it.each([
+    {
+      adapter: 'claude-code', model: 'claude-opus-5.5', provider: 'KuroCC',
+      live: { input_tokens: 13, output_tokens: 27, cache_read_input_tokens: 170, cache_creation_input_tokens: 7 },
+      terminal: { input_tokens: 14, output_tokens: 29, cache_read_input_tokens: 175, cache_creation_input_tokens: 8, total_cost_usd: 0.045 },
+    },
+    {
+      adapter: 'gemini', model: 'gemini-4-hydrogen', provider: 'KuroGemini',
+      live: { input_tokens: 190, output_tokens: 27, cached_input_tokens: 170 },
+      terminal: { type: 'result', status: 'success', stats: { input_tokens: 197, output_tokens: 29, cached: 175, total_cost_usd: 0.045 } },
+    },
+  ])('shows live and terminal usage from $adapter', async ({ adapter, model, provider, live, terminal: terminalUsage }) => {
     await historyStore.ready();
-    const workspace = await historyStore.resolveWorkspaceByPath('E:/claude-usage-fixture');
-    const session = await historyStore.createSession({ workspaceId: workspace.id, isWorkflow: false, messages: [], title: 'Claude usage' });
+    const workspace = await historyStore.resolveWorkspaceByPath(`E:/${adapter}-usage-fixture`);
+    const session = await historyStore.createSession({ workspaceId: workspace.id, isWorkflow: false, messages: [], title: 'Usage' });
     resetStore(simpleBlueprint('Simple chat'));
     useStore.setState({ historyReady: true, activeWorkspaceId: workspace.id, activeSessionId: session.id,
       workspaces: [workspace], sessions: [{ ...session, workspaceId: workspace.id } as Session],
@@ -275,9 +286,9 @@ describe('agent usage model switch', () => {
     tauriMocks.isTauri.mockReturnValue(true);
     gatewayMocks.resolveDirectGatewayRoute.mockReturnValue(null);
     gatewayMocks.resolveCliGatewayRoute.mockImplementation(async (selection) => ({
-      selection, adapter: 'claude-code', modelClass: selection.modelClass,
-      model: selection.modelOverride, providerName: 'KuroCC', transport: 'cli', mode: 'cli',
-      label: 'Claude Code', source: 'global', cliCommand: 'claude',
+      selection, adapter, modelClass: selection.modelClass,
+      model: selection.modelOverride, providerName: provider, transport: 'cli', mode: 'cli',
+      label: adapter, source: 'global', cliCommand: adapter,
     }));
     let finish!: (text: string) => void;
     let sendProgress!: (value: string) => void;
@@ -287,24 +298,24 @@ describe('agent usage model switch', () => {
       sendUsage = opts.onUsage;
       return await new Promise<string>((resolve) => { finish = resolve; });
     });
-    useStore.getState().setSessionRunSelection({ adapter: 'claude-code', modelClass: 'opus', modelOverride: 'claude-opus-5.5' });
+    useStore.getState().setSessionRunSelection({ adapter, modelClass: model, modelOverride: model });
     let terminal!: (status: 'completed' | 'cancelled' | 'failed') => void;
     const done = new Promise((resolve) => { terminal = resolve; });
     useStore.getState().sendPrompt('测试', { onChatTerminal: terminal });
-    await waitFor(() => tauriMocks.aiEditViaCli.mock.calls.length === 1, 'Claude call');
+    await waitFor(() => tauriMocks.aiEditViaCli.mock.calls.length === 1, `${adapter} call`);
     sendProgress('模型开始响应');
     expect(readActiveAgentUsage()).toEqual([expect.objectContaining({
-      application: 'claude-code', hasUsage: false, firstResponseMs: expect.any(Number),
+      application: adapter, hasUsage: true, estimated: true, firstResponseMs: expect.any(Number),
     })]);
-    sendUsage({ input_tokens: 13, output_tokens: 27, cache_read_input_tokens: 170, cache_creation_input_tokens: 7 });
+    sendUsage(live);
     expect(readActiveAgentUsage()).toEqual([expect.objectContaining({
       hasUsage: true, inputTokens: 190, outputTokens: 27, cachedInputTokens: 170,
     })]);
-    sendUsage({ input_tokens: 14, output_tokens: 29, cache_read_input_tokens: 175, cache_creation_input_tokens: 8, total_cost_usd: 0.045 });
+    sendUsage(terminalUsage);
     finish('完成');
     expect(await done).toBe('completed');
     expect(readAgentUsageHistory()).toEqual([expect.objectContaining({
-      application: 'claude-code', inputTokens: 197, outputTokens: 29, cachedInputTokens: 175, costUsd: 0.045,
+      application: adapter, inputTokens: 197, outputTokens: 29, cachedInputTokens: 175, costUsd: 0.045,
     })]);
   });
 

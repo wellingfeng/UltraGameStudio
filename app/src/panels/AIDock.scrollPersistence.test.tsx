@@ -204,6 +204,30 @@ describe('AIDock per-session scroll persistence', () => {
     resetSecureStorageForTests();
   });
 
+  it('clears old message rows when switching away from a session with duplicate IDs', async () => {
+    resetStore();
+    const [prompt, reply] = sessionAMessages;
+    const duplicatedHistory = [prompt, reply, { ...prompt }];
+    const nextHistory = sessionBMessages.slice(0, 3);
+    useStore.setState({ messages: duplicatedHistory });
+    const { container, cleanup } = await renderDock();
+    try {
+      const stream = getStream(container);
+      for (let i = 0; i < 5; i++) {
+        await act(async () => {
+          useStore.setState({ activeSessionId: 'session-b', messages: nextHistory });
+        });
+        expect(stream.textContent).toContain(nextHistory[0].text.trim());
+        expect(stream.textContent).not.toContain(prompt.text.trim());
+        await act(async () => {
+          useStore.setState({ activeSessionId: 'session-a', messages: duplicatedHistory });
+        });
+      }
+    } finally {
+      await cleanup();
+    }
+  });
+
   it('restores each session own scroll position after switching away and back', async () => {
     resetStore();
     const { container, cleanup } = await renderDock();

@@ -19,7 +19,12 @@ export function sessionDelta(previous: SessionRecord, next: SessionRecord): Sess
     if (after === before) continue;
     if (after === undefined) deleted.push(key); else fields[key] = after;
   }
-  const byId = new Map(previous.messages.map((message) => [message.id, message]));
+  // Journal replay upserts the first matching ID. Compare against that copy
+  // so a newer duplicate chosen during repair is sent before order removes it.
+  const byId = new Map<string, Message>();
+  for (const message of previous.messages) {
+    if (!byId.has(message.id)) byId.set(message.id, message);
+  }
   const upserts = next.messages.filter((message) => byId.get(message.id) !== message);
   const changedOrder = previous.messages.length !== next.messages.length ||
     next.messages.some((message, index) => previous.messages[index]?.id !== message.id);

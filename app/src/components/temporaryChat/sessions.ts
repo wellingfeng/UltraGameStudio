@@ -8,6 +8,13 @@ type Running = { stop: () => void };
 const PREFIX = 'ultragamestudio.temporaryChat.sessions.v1:';
 const shared = new Map<string, ChatSessions>();
 
+function restoreTurn(turn: ChatTurn): ChatTurn {
+  if (turn.assistant.trimStart().startsWith('<｜｜DSML｜｜')) {
+    return { ...turn, assistant: '', status: 'error', error: '项目工具调用未执行。' };
+  }
+  return turn.status === 'running' ? { ...turn, status: 'stopped' } : turn;
+}
+
 function newSession(): ChatSession {
   return { id: crypto.randomUUID(), title: '新会话', updatedAt: Date.now(), turns: [] };
 }
@@ -64,7 +71,7 @@ export class ChatSessions {
     const sessions = data.sessions.filter(s => s && typeof s.id === 'string' && typeof s.title === 'string' && Array.isArray(s.turns))
       .map(s => ({ ...s, scrollTop: typeof s.scrollTop === 'number' && Number.isFinite(s.scrollTop) && s.scrollTop >= 0 ? s.scrollTop : undefined,
         turns: s.turns.filter(t => t && typeof t.user === 'string' && typeof t.assistant === 'string')
-        .map(t => ({ ...t, status: t.status === 'running' ? 'stopped' as const : t.status })) }));
+        .map(restoreTurn) }));
     this.sessions = sessions.length ? sessions : [newSession()];
     this.selectedId = typeof data.selectedId === 'string' && this.sessions.some(s => s.id === data.selectedId)
       ? data.selectedId : this.sessions[0].id;

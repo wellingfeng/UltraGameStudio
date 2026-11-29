@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  flushGenerationSettings,
   initializeGenerationSettingsStore,
   readSettingsRaw,
   resetGenerationSettingsStoreForTests,
@@ -9,6 +10,32 @@ import {
 
 const REL_PATH = 'settings/imageGeneration.v1.json';
 const LEGACY_KEY = 'ultragamestudio.imageGeneration.v1';
+
+it('writes consecutive Quick Chat defaults to disk in edit order', async () => {
+  const relPath = 'settings/temporaryChat.v1.json';
+  const key = 'ultragamestudio.temporaryChat.v1';
+  let releaseFirst!: () => void;
+  const first = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const invoke = vi.fn(async (_command, { json }) => {
+    if (json === '{"thinkingLevel":"high"}') await first;
+  });
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  try {
+    writeSettingsRaw(relPath, key, '{"thinkingLevel":"high"}');
+    writeSettingsRaw(relPath, key, '{"thinkingLevel":"max"}');
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalled());
+    expect(invoke).toHaveBeenCalledTimes(1);
+    releaseFirst();
+    await flushGenerationSettings();
+    expect(invoke).toHaveBeenLastCalledWith('history_write_json', { relPath, json: '{"thinkingLevel":"max"}' }, undefined);
+  } finally {
+    releaseFirst();
+    await flushGenerationSettings();
+    resetGenerationSettingsStoreForTests();
+    window.localStorage.removeItem(key);
+    vi.unstubAllGlobals();
+  }
+});
 
 // In the vitest/jsdom environment tauriAvailable() is false, so the store
 // behaves as the browser fallback: everything goes through localStorage.

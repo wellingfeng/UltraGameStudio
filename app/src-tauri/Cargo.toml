@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.5.26"
+version = "0.5.27"
 description = "UltraGameStudio - AI coding studio for game development"
 authors = ["UltraGameStudio"]
 license = ""
@@ -37,7 +37,8 @@ tauri-plugin-fs = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 ureq = { version = "2", features = ["json", "tls"] }
-reqwest = { version = "0.13", default-features = false, features = ["native-tls-no-alpn"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls-no-alpn", "system-proxy"] }
+hyper-util = { version = "0.1", features = ["client-proxy-system"] }
 url = "2"
 tiny_http = "0.12"
 sha2 = "0.10"

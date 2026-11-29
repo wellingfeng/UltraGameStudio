@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { saveTemporaryChatSettings } from '@/lib/temporaryChatSettings';
 import { TemporaryChat, handleChatAction, type ChatEvent, type ChatPort, type ChatRequest } from './chat';
 import { ChatSessions } from './sessions';
 
@@ -14,6 +15,98 @@ function fixture() {
   return { chat: new TemporaryChat(changed, port), port, requests, callbacks, changed };
 }
 describe('isolated temporary chat', () => {
+  it('switches channels and sends the chosen model with its thinking level', async () => {
+    const f = fixture();
+    f.port.models = async () => [
+      { providerId: 'deepseek', model: 'deepseek-v4.1-flash', label: 'DeepSeek' },
+      { providerId: 'kuro', model: 'gemini-4-hydrogen', label: 'KuroGemini' },
+      { providerId: 'kuro', model: 'gemini-4-neon', label: 'KuroGemini' },
+    ];
+    try {
+      await f.chat.refresh();
+      handleChatAction(f.chat, { scope: 'ugs-temporary-chat', type: 'select-provider', providerId: 'kuro' });
+      expect(f.chat.state.selected).toBe(1);
+      const selectNeon = { scope: 'ugs-temporary-chat', type: 'select', providerId: 'kuro', model: 'gemini-4-neon' };
+      handleChatAction(f.chat, { ...selectNeon, level: 'high' });
+      f.chat.send('使用指定思考深度');
+      expect(f.requests[0]).toMatchObject({ providerId: 'kuro', model: 'gemini-4-neon', thinking: { type: 'openaiEffort', effort: 'high' } });
+      f.callbacks[0]({ type: 'done' });
+
+      handleChatAction(f.chat, { ...selectNeon, level: 'invalid' });
+      expect(f.chat.state.thinkingLevel).toBe('high');
+      f.chat.select(1);
+      f.chat.send('切换模型后使用默认档位');
+      expect(f.requests[1].thinking).toBeUndefined();
+    } finally {
+      f.chat.dispose();
+    }
+  });
+  it('uses the Quick Chat default and resets a manual choice for new chats', async () => {
+    const f = fixture();
+    const gemini = { providerId: 'gemini', model: 'gemini-4-hydrogen', label: 'Gemini' };
+    const deepSeek = { providerId: 'deepseek', model: 'deepseek-v4.1-flash', label: 'DeepSeek' };
+    const otherDeepSeek = { ...deepSeek, providerId: 'other', label: '另一个 DeepSeek 渠道' };
+    const key = 'ultragamestudio.temporaryChat.v1';
+    const previous = localStorage.getItem(key);
+    try {
+      const cachedDeepSeek = { ...deepSeek, providerId: 'gemini', configured: false };
+      f.port.models = async () => [gemini, cachedDeepSeek, deepSeek, otherDeepSeek];
+      await f.chat.refresh();
+      expect(f.chat.state.models[f.chat.state.selected]).toEqual(deepSeek);
+
+      saveTemporaryChatSettings({ defaultModel: otherDeepSeek });
+      expect(f.chat.state.models[f.chat.state.selected]).toEqual(otherDeepSeek);
+      f.chat.select(0);
+      f.port.models = async () => [deepSeek, otherDeepSeek, gemini];
+      await f.chat.refresh();
+      expect(f.chat.state.models[f.chat.state.selected]).toEqual(gemini);
+
+      f.chat.newSession();
+      f.chat.send('你好');
+      expect(f.requests[0]).toMatchObject({ providerId: otherDeepSeek.providerId, model: otherDeepSeek.model });
+      f.callbacks[0]({ type: 'done' });
+      f.port.models = async () => [deepSeek, gemini];
+      await f.chat.refresh();
+      expect(f.chat.state.selected).toBe(-1);
+      f.chat.send('请勿发往其他渠道');
+      expect(f.requests).toHaveLength(1);
+    } finally {
+      f.chat.dispose();
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+  it('applies the saved thinking depth to the default model only', async () => {
+    const f = fixture();
+    const deepSeek = { providerId: 'deepseek', model: 'deepseek-v4.1-flash', label: 'DeepSeek' };
+    const claude = { providerId: 'claude', model: 'claude-sonnet-4-5', label: 'Claude', transport: 'anthropic' as const };
+    const key = 'ultragamestudio.temporaryChat.v1';
+    const previous = localStorage.getItem(key);
+    try {
+      localStorage.setItem(key, JSON.stringify({ defaultModel: deepSeek, thinkingLevel: 'max' }));
+      window.dispatchEvent(new Event('ugs:temporary-chat-settings-changed'));
+      f.port.models = async () => [deepSeek, claude];
+      await f.chat.refresh();
+      f.chat.send('使用默认档位');
+      expect(f.requests[0].thinking).toEqual({ type: 'openaiEffort', effort: 'max' });
+      f.callbacks[0]({ type: 'done' });
+
+      f.chat.select(1);
+      f.chat.send('临时更换模型');
+      expect(f.requests[1].thinking).toBeUndefined();
+      f.callbacks[1]({ type: 'done' });
+
+      localStorage.setItem(key, JSON.stringify({ defaultModel: claude, thinkingLevel: 'high' }));
+      window.dispatchEvent(new Event('ugs:temporary-chat-settings-changed'));
+      f.chat.newSession();
+      f.chat.send('使用另一渠道的默认档位');
+      expect(f.requests[2].thinking).toEqual({ type: 'anthropicBudget', tokens: 16384 });
+    } finally {
+      f.chat.dispose();
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
   it('streams and carries only this panel’s successful text history', async () => {
     const a = fixture(); const b = fixture(); await a.chat.refresh(); await b.chat.refresh();
     a.chat.send('记住：海鸥'); a.callbacks[0]({ type: 'delta', text: '已记' }); a.callbacks[0]({ type: 'delta', text: '住' }); a.callbacks[0]({ type: 'done' });
@@ -83,6 +176,35 @@ describe('isolated temporary chat', () => {
     chat.send('问题'); chat.stop(); release();
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(f.requests).toHaveLength(0); expect(chat.state.turns[0].status).toBe('stopped');
+  });
+  it('pins the project and reference at send time and keeps project access after removing a reference', async () => {
+    const f = fixture();
+    let workspace = 'E:/First';
+    let release!: () => void;
+    let loads = 0;
+    f.port.projectRoot = () => workspace;
+    const chat = new TemporaryChat(f.changed, f.port, { key: `old-${crypto.randomUUID()}`, label: '旧引用', live: true, load: async () => {
+      if (++loads > 1) await new Promise<void>(resolve => { release = resolve; });
+      return { label: '旧引用', text: '旧项目内容' };
+    } });
+    try {
+      await chat.refresh();
+      chat.send('读取旧项目');
+      workspace = 'E:/Second';
+      chat.setSource({ key: `new-${crypto.randomUUID()}`, label: '新引用', load: async () => ({ label: '新引用', text: '新项目内容' }) });
+      await Promise.resolve();
+      release();
+      await vi.waitFor(() => expect(f.requests).toHaveLength(1));
+      expect(f.requests[0]).toMatchObject({ projectRoot: 'E:/First', context: { text: '旧项目内容' } });
+      f.callbacks[0]({ type: 'done' });
+      chat.removeContext();
+      handleChatAction(chat, { scope: 'ugs-temporary-chat', type: 'send', text: '读取新项目', projectRoot: 'C:/其他目录' });
+      expect(f.requests[1].projectRoot).toBe('E:/Second');
+      expect(f.requests[1].context).toBeUndefined();
+    } finally {
+      chat.dispose();
+      f.chat.dispose();
+    }
   });
   it('does not send while a reference fails or after it was removed during loading', async () => {
     const f = fixture(); let resolve!: (value: { label: string; text: string }) => void;

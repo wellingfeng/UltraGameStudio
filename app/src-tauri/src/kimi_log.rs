@@ -24,7 +24,7 @@
 //! - the final result still comes from stdout (the `assistant` line)
 
 use std::collections::HashSet;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,6 +57,58 @@ pub struct KimiTracerConfig {
     pub active: Arc<AtomicBool>,
     /// Stop signal (set when the main thread joins).
     pub cancel: Arc<AtomicBool>,
+}
+
+/// Use the session ID returned by stdout so parallel runs cannot share usage.
+pub(crate) fn session_usage(id: &str) -> Option<serde_json::Value> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    for root in kimi_sessions_roots() {
+        let Ok(projects) = std::fs::read_dir(root) else { continue };
+        for project in projects.flatten() {
+            let session = project.path().join(id);
+            for path in [session.join("agents/main/wire.jsonl"), session.join("wire.jsonl")] {
+                if let Ok(file) = std::fs::File::open(path) {
+                    if let Some(usage) = wire_usage(BufReader::new(file)) {
+                        return Some(usage);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn wire_usage(reader: impl BufRead) -> Option<serde_json::Value> {
+    let mut total = serde_json::json!({});
+    for line in reader.lines().map_while(Result::ok) {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        let (usage, input_key, read_key, write_key) = if event["type"] == "usage.record" && event["usageScope"] == "turn" {
+            (&event["usage"], "inputOther", "inputCacheRead", "inputCacheCreation")
+        } else if event["message"]["type"] == "StatusUpdate" {
+            (&event["message"]["payload"]["token_usage"], "input_other", "input_cache_read", "input_cache_creation")
+        } else {
+            continue;
+        };
+        let cached = usage[read_key].as_u64();
+        let input = usage[input_key].as_u64().map(|n| n.saturating_add(cached.unwrap_or(0)).saturating_add(usage[write_key].as_u64().unwrap_or(0)));
+        crate::add_cli_usage(&mut total, &[
+            ("input_tokens", input),
+            ("output_tokens", usage["output"].as_u64()),
+            ("cached_input_tokens", cached),
+        ]);
+    }
+    total.as_object().is_some_and(|counts| !counts.is_empty()).then_some(total)
+}
+
+#[test]
+fn reads_kimi_usage_from_both_wire_formats() {
+    let modern = br#"{"type":"usage.record","usageScope":"turn","usage":{"inputOther":27047,"output":381,"inputCacheRead":512,"inputCacheCreation":8}}"#;
+    let legacy = br#"{"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":27047,"output":381,"input_cache_read":512,"input_cache_creation":8}}}}"#;
+    let expected = serde_json::json!({"input_tokens":27567,"output_tokens":381,"cached_input_tokens":512});
+    assert_eq!(wire_usage(modern.as_slice()), Some(expected.clone()));
+    assert_eq!(wire_usage(legacy.as_slice()), Some(expected));
 }
 
 /// kimi-code runtime config file: `$KIMI_CODE_HOME/config.toml` when set,

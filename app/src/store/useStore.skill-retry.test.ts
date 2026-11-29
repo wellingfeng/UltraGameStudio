@@ -218,13 +218,19 @@ it('compares the supplied state even when native and cache agree on a replacemen
   expect(complete).toHaveBeenCalledOnce();
 });
 
-it.each(['cache', 'native'] as const)('rejects duplicate review message IDs in %s', async (storage) => {
+it.each(['cache', 'native'] as const)('handles duplicate review message IDs in %s', async (storage) => {
   const { state, cached, message, bytes, relPath, complete } = await generatedSource();
   const record = storage === 'cache' ? cached : JSON.parse(bytes.get(relPath)!) as SessionRecord;
   record.messages.push({ ...structuredClone(message), skillLearning: undefined });
   if (storage === 'native') bytes.set(relPath, JSON.stringify(record));
-  await expect(retryPersistedSkillLearning(state)).rejects.toThrow();
-  expect(complete).toHaveBeenCalledOnce();
+  if (storage === 'cache') {
+    // Cache reads dedupe repeated IDs (freshest copy wins), healing the record so the retry runs.
+    await expect(retryPersistedSkillLearning(state)).resolves.toBeUndefined();
+    expect(complete).toHaveBeenCalledTimes(2);
+  } else {
+    await expect(retryPersistedSkillLearning(state)).rejects.toThrow();
+    expect(complete).toHaveBeenCalledOnce();
+  }
 });
 
 function reverseObjectKeys(value: unknown): unknown {

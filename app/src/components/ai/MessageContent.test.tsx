@@ -7,6 +7,28 @@ import { encodeToolPatch } from './lib/toolEvent';
 import { MESSAGE_FILE_CHIP_LIMIT } from './lib/fileChipBudget';
 import { useStore } from '@/store/useStore';
 
+async function expandExecutionProcesses(container: HTMLElement) {
+  await act(async () => {
+    for (const toggle of container.querySelectorAll<HTMLButtonElement>('.ai-execution-process__toggle[aria-expanded="false"]')) {
+      toggle.click();
+    }
+  });
+}
+
+async function withExpandedExecution(text: string, verify: (container: HTMLElement) => void) {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(createElement(MessageContent, { text })));
+    await expandExecutionProcesses(container);
+    verify(container);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+}
+
 /**
  * Integration smoke test: render a representative AI message through the real
  * react-markdown + remark-gfm + rehype-highlight pipeline and assert the rich
@@ -239,16 +261,11 @@ describe('MessageContent integration', () => {
     expect(html).toMatch(/language-css/);
   });
 
-  it('renders a reasoning block separately from the answer', () => {
-    const html = renderToStaticMarkup(
-      createElement(MessageContent, {
-        text: '<think>let me plan</think>The final answer.',
-        streaming: false,
-      }),
-    );
-    expect(html).toMatch(/ai-reasoning/);
-    expect(html).toMatch(/let me plan/);
-    expect(html).toMatch(/The final answer/);
+  it('renders a reasoning block separately from the answer', async () => {
+    await withExpandedExecution('<think>let me plan</think>The final answer.', (container) => {
+      expect(container.querySelector('.ai-reasoning')?.textContent).toContain('let me plan');
+      expect(container.querySelector('.ai-answer-sep')?.textContent).toContain('The final answer');
+    });
   });
 
   it('does not emit raw html (no rehype-raw)', () => {
@@ -667,46 +684,36 @@ describe('MessageContent integration', () => {
     }
   });
 
-  it('renders legacy command progress lines as isolated tool cards', () => {
+  it('renders legacy command progress lines as isolated tool cards', async () => {
     const command = [
       `"C:\\Program Files\\PowerShell\\7\\pwsh.exe"`,
       `-Command`,
       `'p="""C:\\Users\\fengwei\\AppData\\Local\\npm-cache\\abc\\node_modules\\@larksuiteoapi\\lark-mcp\\dist\\mcp-tool\\tools\\zh"""; node "$p"'`,
     ].join(' ');
-    const html = renderToStaticMarkup(
-      createElement(MessageContent, {
-        text: `图片还在。\n🔧 command_execution: ${command}\n继续检查。`,
-        streaming: false,
-      }),
-    );
-    expect(html).toMatch(/ai-tool-card/);
-    expect(html).toMatch(/command_execution/);
-    expect(html).toMatch(/p=&quot;&quot;&quot;C:\\Users/);
-    expect(html).not.toMatch(/ai-file-chip/);
-    expect(html).not.toMatch(/Program Files/);
+    await withExpandedExecution(`图片还在。\n🔧 command_execution: ${command}\n继续检查。`, (container) => {
+      const tool = container.querySelector('.ai-tool-card');
+      expect(tool?.textContent).toContain('command_execution');
+      expect(tool?.textContent).toContain('p="""C:\\Users');
+      expect(container.querySelector('.ai-file-chip')).toBeNull();
+      expect(container.textContent).not.toContain('Program Files');
+    });
   });
 
-  it('extracts inline legacy command progress from prose paragraphs', () => {
+  it('extracts inline legacy command progress from prose paragraphs', async () => {
     const command = [
       `"C:\\Program Files\\PowerShell\\7\\pwsh.exe"`,
       `-Command`,
       `'p="""C:\\Users\\fengwei\\AppData\\Local\\npm-cache\\abc\\node_modules\\@larksuiteoapi\\lark-mcp\\dist\\mcp-tool\\tools\\zh"""; node "$p"'`,
     ].join(' ');
-    const html = renderToStaticMarkup(
-      createElement(MessageContent, {
-        text:
-          `先替一张表。 🔧 command_execution: ${command} ` +
-          `🔧 command_execution: rg -n replace_image docx_image\\upload_all\\media.xupload node_modules 继续检查。`,
-        streaming: false,
-      }),
-    );
-    const rendered = document.createElement('div');
-    rendered.innerHTML = html;
-    expect(rendered.querySelectorAll('.ai-tool-card')).toHaveLength(2);
-    expect(html).toMatch(/先替一张表/);
-    expect(html).not.toMatch(/🔧/);
-    expect(html).not.toMatch(/ai-file-chip/);
-    expect(html).not.toMatch(/Program Files/);
+    const text = `先替一张表。 🔧 command_execution: ${command} ` +
+      `🔧 command_execution: rg -n replace_image docx_image\\upload_all\\media.xupload node_modules 继续检查。`;
+    await withExpandedExecution(text, (container) => {
+      expect(container.querySelectorAll('.ai-tool-card')).toHaveLength(2);
+      expect(container.textContent).toContain('先替一张表');
+      expect(container.textContent).not.toContain('🔧');
+      expect(container.querySelector('.ai-file-chip')).toBeNull();
+      expect(container.textContent).not.toContain('Program Files');
+    });
   });
 
   it('renders structured tool output with rich code chrome', async () => {
@@ -728,8 +735,9 @@ describe('MessageContent integration', () => {
       await act(async () => {
         root.render(createElement(MessageContent, { text, streaming: false }));
       });
+      await expandExecutionProcesses(container);
       await act(async () => {
-        container.querySelector<HTMLButtonElement>('.ai-tool-toggle')?.click();
+        container.querySelector<HTMLButtonElement>('.ai-tool-toggle')!.click();
       });
 
       expect(container.querySelector('.ai-tool-panel.ai-code')).not.toBeNull();
@@ -768,8 +776,9 @@ describe('MessageContent integration', () => {
       await act(async () => {
         root.render(createElement(MessageContent, { text, streaming: false }));
       });
+      await expandExecutionProcesses(container);
       await act(async () => {
-        container.querySelector<HTMLButtonElement>('.ai-tool-toggle')?.click();
+        container.querySelector<HTMLButtonElement>('.ai-tool-toggle')!.click();
       });
 
       // Diff body should be rendered with the diff language class so the
@@ -816,8 +825,9 @@ describe('MessageContent integration', () => {
       await act(async () => {
         root.render(createElement(MessageContent, { text, streaming: false }));
       });
+      await expandExecutionProcesses(container);
       await act(async () => {
-        container.querySelector<HTMLButtonElement>('.ai-tool-toggle')?.click();
+        container.querySelector<HTMLButtonElement>('.ai-tool-toggle')!.click();
       });
 
       const diffScroll = container.querySelector('.ai-code--diff');

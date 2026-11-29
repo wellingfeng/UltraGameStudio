@@ -1,12 +1,11 @@
 import {
-  encodeToolPatch,
   extractToolSentinels,
   hasToolSentinel,
   mergeToolPatches,
   TOOL_CLOSE,
   type ToolEvent,
 } from '@/components/ai/lib/toolEvent';
-import { extractSessionFiles, type SessionFileEntry } from './sessionFiles';
+import { editedPathsFromToolEvent, extractSessionFiles, type SessionFileEntry } from './sessionFiles';
 import type { Message } from '@/store/types';
 import type { WorkspaceChanges, WorkspaceChangeFileStatus } from './tauri';
 import { createBoundedTextCache } from '@/components/ai/lib/boundedTextCache';
@@ -165,21 +164,23 @@ function nativeDetails(event: ToolEvent, paths: string[]): TurnFileChange[] {
 /** Prefer confirmed native writes. A fresh per-turn snapshot is the fallback. */
 const singleRevisionCache = createBoundedTextCache<TurnFileChanges | undefined>(128, 1_000_000);
 const confirmedRevisionCache = createBoundedTextCache<Array<{ id: string; files: TurnFileChange[] }>>(128, 1_000_000);
+const confirmedMessageCache = new WeakMap<Message, { text: string; changes: Array<{ id: string; files: TurnFileChange[] }> }>();
 
 function confirmedMessageChanges(message: Message) {
+  const cached = confirmedMessageCache.get(message);
+  if (cached?.text === message.text) return cached.changes;
   const closedAt = message.text.lastIndexOf(TOOL_CLOSE);
   const end = closedAt < 0 ? 0 : closedAt + TOOL_CLOSE.length;
   // Prose cannot revise confirmed native writes. An unfinished patch may,
   // so retain the original decoder path whenever a tool starts in the tail.
   const revision = hasToolSentinel(message.text.slice(end)) ? message.text : message.text.slice(0, end);
-  return confirmedRevisionCache.get(revision, () =>
+  const changes = confirmedRevisionCache.get(revision, () =>
     mergeToolPatches(extractToolSentinels(revision).patches)
       .filter((event) => event.status === 'done')
-      .map((event) => {
-        const paths = extractSessionFiles([{ ...message, fileChanges: undefined,
-          text: encodeToolPatch(event) }]).filter((entry) => entry.action === 'edited').map((entry) => entry.path);
-        return { id: event.id, files: nativeDetails(event, paths) };
-      }), (value) => JSON.stringify(value).length);
+      .map((event) => ({ id: event.id, files: nativeDetails(event, editedPathsFromToolEvent(event)) })),
+    (value) => JSON.stringify(value).length);
+  confirmedMessageCache.set(message, { text: message.text, changes });
+  return changes;
 }
 
 export function collectTurnFileChanges(

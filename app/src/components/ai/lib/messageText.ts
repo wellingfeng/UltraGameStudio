@@ -10,6 +10,7 @@ const ROUTE_LINE_RE =
 /** Leading `⏱ HH:MM:SS → HH:MM:SS · 耗时 …` line prepended to assistant turns. */
 const TIMING_LINE_RE = /^⏱[^\n]*(?:\n|$)/;
 const cleanTextCache = createBoundedTextCache<string>(128, 1_000_000);
+const answerTextCache = createBoundedTextCache<string>(128, 8_000_000);
 
 export function routeLabelFromText(text: string): string {
   const match = text.match(ROUTE_LINE_RE);
@@ -85,11 +86,13 @@ export function turnTimingFromMessage(message: {
  * chrome, reasoning, legacy tool lines, or structured tool cards.
  */
 export function answerActionText(text: string): string {
-  const visible = stripRouteLine(text).replace(/^⏱[^\n]*\n/u, '');
-  return segmentMessage(visible, false)
-    .filter((segment) => segment.type === 'answer')
-    .map((segment) => segment.text.trim())
-    .filter(Boolean)
-    .join('\n\n')
-    .trim();
+  return answerTextCache.get(text, () => {
+    const visible = stripRouteLine(text).replace(/^⏱[^\n]*\n/u, '');
+    return segmentMessage(visible, false)
+      .filter((segment) => segment.type === 'answer')
+      .map((segment) => segment.text.trim())
+      .filter(Boolean)
+      .join('\n\n')
+      .trim();
+  }, (value) => value.length);
 }
