@@ -7,5 +7,5 @@
     "macos": "https://github.com/wellingfeng/UltraGameStudio/releases/download/v0.6.0/UltraGameStudio_0.6.0_universal.dmg",
     "linux": "https://github.com/wellingfeng/UltraGameStudio/releases/download/v0.6.0/UltraGameStudio_0.6.0_amd64.AppImage"
   },
-  "url": "https://github.com/wellingfeng/UltraGameStudio/releases/latest"
+  "url": "https://github.com/wellingfeng/UltraGameStudio/releases/tag/v0.6.0"
 }
