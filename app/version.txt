@@ -1,11 +1,11 @@
 {
-  "version": "0.5.27",
-  "notes": "UltraGameStudio v0.5.27",
-  "pubDate": "2026-11-29",
+  "version": "0.6.0",
+  "notes": "UltraGameStudio v0.6.0",
+  "pubDate": "2026-12-05",
   "platforms": {
-    "windows": "https://github.com/wellingfeng/UltraGameStudio/releases/download/v0.5.27/UltraGameStudio_0.5.27_x64-setup.exe",
-    "macos": "https://github.com/wellingfeng/UltraGameStudio/releases/download/v0.5.27/UltraGameStudio_0.5.27_universal.dmg",
-    "linux": "https://github.com/wellingfeng/UltraGameStudio/releases/download/v0.5.27/UltraGameStudio_0.5.27_amd64.AppImage"
+    "windows": "https://github.com/wellingfeng/UltraGameStudio/releases/download/v0.6.0/UltraGameStudio_0.6.0_x64-setup.exe",
+    "macos": "https://github.com/wellingfeng/UltraGameStudio/releases/download/v0.6.0/UltraGameStudio_0.6.0_universal.dmg",
+    "linux": "https://github.com/wellingfeng/UltraGameStudio/releases/download/v0.6.0/UltraGameStudio_0.6.0_amd64.AppImage"
   },
-  "url": "https://github.com/wellingfeng/UltraGameStudio/releases/tag/v0.5.27"
+  "url": "https://github.com/wellingfeng/UltraGameStudio/releases/latest"
 }
