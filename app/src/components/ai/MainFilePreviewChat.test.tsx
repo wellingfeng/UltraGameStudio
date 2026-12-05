@@ -20,7 +20,6 @@ vi.mock('@/components/temporaryChat/context', () => ({
   observeCurrentSource: () => () => {},
 }));
 
-const scope = 'e:/game';
 const chatWidthKey = 'ultragamestudio.previewChatWidth.v1';
 const previewFile = async (path: string): Promise<LocalFilePreview> => ({
   path, fileName: path, kind: 'text', mime: 'text/markdown', text: `# ${path}`,
@@ -40,22 +39,22 @@ beforeEach(async () => {
     }
     return undefined;
   });
-  useFilePreviewTabs.setState({ tabs: [], activeByScope: {}, browserTabs: [] });
+  useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState());
   useStore.setState({ composer: { ...useStore.getState().composer, workspace: 'E:/Game' } });
   for (const name of ['one.md', 'two.md']) useFilePreviewTabs.getState().open({
-    scope, ref: { path: name, basename: name }, cwd: 'E:/Game', previewFile,
+    ref: { path: name, basename: name }, cwd: 'E:/Game', previewFile,
     diffEnabled: false, canOpenExternally: false,
   });
   const first = useFilePreviewTabs.getState().tabs[0];
-  useFilePreviewTabs.getState().select(scope, first.id);
+  useFilePreviewTabs.getState().select(first.id);
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-  await act(async () => root.render(<><FilePreviewTabs scope={scope}><span>会话</span></FilePreviewTabs><MainFilePreview scope={scope} /></>));
+  await act(async () => root.render(<><FilePreviewTabs><span>会话</span></FilePreviewTabs><MainFilePreview /></>));
 });
 
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
-  useFilePreviewTabs.setState({ tabs: [], activeByScope: {}, browserTabs: [] });
+  useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState());
   localStorage.removeItem(chatWidthKey);
 });
 
@@ -124,7 +123,7 @@ it('关闭所有文件后重新预览，聊天面板默认收起', async () => {
   await click('[aria-label="关闭预览：one.md"]');
   await click('[aria-label="关闭预览：two.md"]');
   await act(async () => useFilePreviewTabs.getState().open({
-    scope, ref: { path: 'three.md', basename: 'three.md' }, cwd: 'E:/Game', previewFile,
+    ref: { path: 'three.md', basename: 'three.md' }, cwd: 'E:/Game', previewFile,
     diffEnabled: false, canOpenExternally: false,
   }));
   expect(host.querySelector('.ugs-preview-chat')).toBeNull();
@@ -166,7 +165,7 @@ it('拖动边框按实际宽度调整，限制范围并在切换与重新打开�
   await click('[aria-label="针对当前文件随手聊"]');
   expect(host.querySelector<HTMLElement>('.ugs-main-file-preview-content:not([hidden]) .ugs-preview-chat')?.style.getPropertyValue('--ugs-preview-chat-width')).toBe('510px');
   await act(async () => root.render(null));
-  await act(async () => root.render(<MainFilePreview scope={scope} />));
+  await act(async () => root.render(<MainFilePreview />));
   expect(host.querySelector<HTMLElement>('.ugs-main-file-preview-content:not([hidden]) .ugs-preview-chat')?.style.getPropertyValue('--ugs-preview-chat-width')).toBe('510px');
 });
 
@@ -195,7 +194,7 @@ it('窄预览区保留文件空间，并在拖拽取消后停止响应', async (
 
 it('关闭文件标签再打开后恢复该文件的多个会话', async () => {
   await act(async () => useFilePreviewTabs.getState().open({
-    scope, ref: { path: 'persist-one.md', basename: 'persist-one.md' }, cwd: 'E:/Game', previewFile,
+    ref: { path: 'persist-one.md', basename: 'persist-one.md' }, cwd: 'E:/Game', previewFile,
     diffEnabled: false, canOpenExternally: false,
   }));
   await click('[aria-label="针对当前文件随手聊"]');
@@ -207,7 +206,7 @@ it('关闭文件标签再打开后恢复该文件的多个会话', async () => {
   await send(frame, '持久会话二');
   await click('[aria-label="关闭预览：persist-one.md"]');
   await act(async () => useFilePreviewTabs.getState().open({
-    scope, ref: { path: 'persist-one.md', basename: 'persist-one.md' }, cwd: 'E:/Game', previewFile,
+    ref: { path: 'persist-one.md', basename: 'persist-one.md' }, cwd: 'E:/Game', previewFile,
     diffEnabled: false, canOpenExternally: false,
   }));
   const reopened = host.querySelector<HTMLIFrameElement>('.ugs-main-file-preview-content:not([hidden]) iframe[title^="文件随手聊"]')!;

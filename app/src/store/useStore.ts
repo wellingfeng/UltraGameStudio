@@ -406,6 +406,7 @@ import {
 import { collectTurnFileChanges, supportsNativeFileChanges } from '@/lib/turnFileChanges';
 import { ensureWorkspaceChangesBaseline, listWorkspaceChanges } from '@/lib/tauri';
 import { createSessionChangeScheduler } from '@/lib/sessionChangeScheduler';
+import { useFilePreviewTabs } from './filePreviewTabs';
 import {
   historyStore,
   isAutoTitlePlaceholder,
@@ -418,6 +419,7 @@ import { generateSessionTitle } from './sessionTitleNaming';
 import {
   DEFAULT_WORKSPACE_ID,
   type SessionMeta,
+  type SessionOrigin,
   type SessionPatch,
   type SessionRecord,
   type SessionSummary,
@@ -2204,6 +2206,7 @@ interface PendingSessionRunStatus {
   sessionKey: WorkflowSessionKey;
   status: IRRunStatus | undefined;
   unreadCompletion: boolean;
+  origin: Promise<SessionOrigin | null>;
   inFlight?: Promise<void>;
 }
 const pendingSessionRunStatuses = new Map<string, PendingSessionRunStatus>();
@@ -2525,14 +2528,19 @@ function persistPendingSessionRunStatus(key: string, pending: PendingSessionRunS
   if (pending.inFlight) return pending.inFlight;
   const { workspaceId, sessionId } = pending.sessionKey;
   if (!workspaceId || !sessionId) return Promise.resolve();
-  const write = historyStore
-    .updateSession(workspaceId, sessionId, {
+  const write = (async () => {
+    const origin = await pending.origin;
+    // Only confirmed absence or a changed incarnation retires this status.
+    // Access/parse/IO errors remain failures owned by this producer and quit.
+    if (!origin) return;
+    await historyStore.updateSessionIfGeneration(workspaceId, sessionId, origin, {
       meta: {
         runStatus: pending.status ?? 'idle',
         unreadCompletion: pending.unreadCompletion,
       },
       terminalStatusOnly: true,
-    }, { terminal: true })
+    }, undefined, { terminal: true });
+  })()
     .then(() => {
       if (pendingSessionRunStatuses.get(key) === pending) pendingSessionRunStatuses.delete(key);
     }).finally(() => {
@@ -2547,8 +2555,16 @@ export function syncAndPersistSessionRunStatus(
   status: IRRunStatus | undefined,
 ): void {
   const key = runKey(sessionKey.workspaceId, sessionKey.sessionId);
+  // Bind before asynchronous retries/deletion can reuse this ID. New status
+  // revisions share the original obligation, never rebind an old failure.
+  const origin = pendingSessionRunStatuses.get(key)?.origin ??
+    (sessionKey.workspaceId && sessionKey.sessionId
+      ? historyStore.getSessionForGeneration(sessionKey.workspaceId, sessionKey.sessionId, { captureKnownOrigin: true })
+        .then(record => record ? { generation: record.generation, createdAt: record.createdAt, sourceFingerprint: record.sourceFingerprint } : null)
+      : Promise.resolve(null));
+  void origin.catch(() => {});
   const pending: PendingSessionRunStatus = {
-    sessionKey, status, unreadCompletion: sessionRunUnreadCompletion(sessionKey, status),
+    sessionKey, status, unreadCompletion: sessionRunUnreadCompletion(sessionKey, status), origin,
   };
   if (sessionKey.workspaceId && sessionKey.sessionId) pendingSessionRunStatuses.set(key, pending);
   syncSessionRunStatus(sessionKey, status);
@@ -5307,12 +5323,14 @@ export const useStore = create<StoreState>((set, get) => ({
   },
 
   newSession: () => {
+    useFilePreviewTabs.getState().select(null);
     void createNewChatSession();
   },
 
   continueSessionWithHandoff,
 
   selectSession: (sessionId, workspaceId) => {
+    useFilePreviewTabs.getState().select(null);
     void activateHistorySession(sessionId, workspaceId);
   },
 

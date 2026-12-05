@@ -627,9 +627,34 @@ export async function listGeminiAccountModels(): Promise<string[]> {
   return (await getInvoke())<string[]>('list_gemini_account_models');
 }
 
-export async function openGeminiAccountLogin(): Promise<boolean> {
+/**
+ * Google 账号（Antigravity CLI）的结构化模型目录。`id` 是传给 `--model` 的
+ * 精确值；`family`（gemini / claude / gpt / other）与 `baseModel`/`effort`
+ * 由后端从 id 推导，用于前端分组展示与思考档位联动。
+ */
+export interface GeminiAccountCatalogEntry {
+  id: string;
+  label: string;
+  family: string;
+  baseModel: string;
+  effort: string | null;
+}
+
+export async function listGeminiAccountCatalog(): Promise<GeminiAccountCatalogEntry[]> {
   if (!tauriAvailable()) throw new Error('NO_BACKEND');
-  return (await getInvoke())<boolean>('open_gemini_account_login');
+  return (await getInvoke())<GeminiAccountCatalogEntry[]>('list_gemini_account_catalog');
+}
+
+export async function openGeminiAccountLogin(onProgress: (percent: number) => void): Promise<void> {
+  if (!tauriAvailable()) throw new Error('NO_BACKEND');
+  const { invoke, Channel } = await import('@tauri-apps/api/core');
+  const channel = new Channel<number>();
+  channel.onmessage = onProgress;
+  try {
+    await invoke<void>('open_gemini_account_login', { onProgress: channel });
+  } finally {
+    channel.onmessage = () => {};
+  }
 }
 
 export async function listCodexModels(cliCommand?: string): Promise<CodexCatalogModel[]> {
@@ -639,6 +664,56 @@ export async function listCodexModels(cliCommand?: string): Promise<CodexCatalog
     cliCommand: cliCommand ?? null,
     shell: runShellPayload(),
   });
+}
+
+export interface ProviderUsageChannelInput {
+  id: string;
+  kind: string;
+  name: string;
+  baseUrl?: string;
+  apiKey?: string;
+}
+
+export interface ProviderUsageBucket {
+  name: string;
+  window: string;
+  remainingFraction: number | null;
+  resetTime: string | null;
+}
+
+export interface ProviderUsageGroup {
+  name: string;
+  description: string;
+  buckets: ProviderUsageBucket[];
+}
+
+export interface ProviderUsageBalance {
+  currency: string;
+  total: string;
+  granted: string;
+  toppedUp: string;
+  available: boolean;
+}
+
+export interface ProviderUsageEntry {
+  id: string;
+  title: string;
+  subtitle: string;
+  status: 'ok' | 'error';
+  error: string | null;
+  groups: ProviderUsageGroup[];
+  balance: ProviderUsageBalance | null;
+  fetchedAt: number;
+}
+
+/** Probe official provider quotas (Claude Code / Codex / Gemini / DeepSeek); relays are excluded. */
+export async function fetchProviderUsage(
+  channels: ProviderUsageChannelInput[],
+  geminiGoogleAccount: boolean,
+): Promise<ProviderUsageEntry[]> {
+  if (!tauriAvailable()) throw new Error('NO_BACKEND');
+  const invoke = await getInvoke();
+  return invoke<ProviderUsageEntry[]>('fetch_provider_usage', { channels, geminiGoogleAccount });
 }
 
 export interface CloudflareImageRequest {
@@ -984,27 +1059,48 @@ export async function aiEditViaCli(
       try { void invoke('cancel_ai_cli', { runId }).catch(() => {}); } catch { /* best effort */ }
     };
     opts.signal?.addEventListener('abort', cancelDispatched, { once: true });
-    const result = await waitForHttpBudget(() => {
+    const shell = runShellPayload();
+    const runCli = () => waitForHttpBudget(() => {
       nativeDispatched = true;
       return invoke<string | AiCliResult>('ai_cli', {
-      prompt,
-      adapter,
-      cliCommand: opts.cliCommand ?? null,
-      model: opts.model ?? null,
-      cwd: opts.cwd ?? null,
-      extraWorkspacePaths: opts.extraWorkspacePaths ?? [],
-      permission: opts.permission ?? null,
-      envVars: opts.env ?? null,
-      timeoutSeconds: opts.timeoutSeconds ?? null,
-      idleTimeoutSeconds: opts.idleTimeoutSeconds ?? null,
-      runId,
-      skillTools,
-      sessionId: opts.sessionId ?? null,
-      resume: opts.resume ?? null,
-      languageDirective: opts.languageDirective ?? null,
-      shell: runShellPayload(),
+        prompt,
+        adapter,
+        cliCommand: opts.cliCommand ?? null,
+        model: opts.model ?? null,
+        cwd: opts.cwd ?? null,
+        extraWorkspacePaths: opts.extraWorkspacePaths ?? [],
+        permission: opts.permission ?? null,
+        envVars: opts.env ?? null,
+        timeoutSeconds: opts.timeoutSeconds ?? null,
+        idleTimeoutSeconds: opts.idleTimeoutSeconds ?? null,
+        runId,
+        skillTools,
+        sessionId: opts.sessionId ?? null,
+        resume: opts.resume ?? null,
+        languageDirective: opts.languageDirective ?? null,
+        shell,
       });
     }, opts.signal, undefined);
+    let result: string | AiCliResult;
+    try {
+      result = await runCli();
+    } catch (error) {
+      const model = opts.model?.trim();
+      const message = error instanceof Error ? error.message : String(error);
+      // agy emits this terminal error before starting the turn if its startup
+      // catalog is missing a model. A fresh catalog can confirm a safe retry.
+      if (adapter !== 'gemini' || opts.env?.UGS_GEMINI_GOOGLE_ACCOUNT !== '1' || !model
+        || !message.split(/\r?\n/, 1)[0].endsWith(
+          `本轮执行出错：invalid model selection (--model "${model}" --effort ""): model ${model} is not recognized as a known model or custom model in settings`,
+        )) throw error;
+
+      nativeDispatched = false;
+      const models = await waitForHttpBudget<string[]>(
+        () => listGeminiAccountModels().catch(() => []), opts.signal, undefined,
+      );
+      if (!models.includes(model)) throw error;
+      result = await runCli();
+    }
     if (isAiCliResult(result)) {
       if (result.usage != null) {
         opts.onUsage?.(result.usage);

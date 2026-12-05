@@ -1,0 +1,86 @@
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { providerUsage } from '@/lib/providerUsage';
+import ProviderUsage from './ProviderUsage';
+
+const ipc = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: ipc.invoke }));
+
+const usageEntries = [{
+  id: 'gemini-google-account',
+  title: 'Gemini',
+  subtitle: 'Google 账号',
+  status: 'ok',
+  error: null,
+  groups: [
+    {
+      name: 'Gemini Models',
+      description: '',
+      buckets: [
+        { name: 'Weekly Limit Remaining', window: 'weekly', remainingFraction: 0.47, resetTime: '2026-12-08T07:10:12Z' },
+        { name: 'Five Hour Limit Remaining', window: '5h', remainingFraction: 0.79, resetTime: '2026-12-02T16:55:42Z' },
+      ],
+    },
+    {
+      name: 'Claude and GPT models',
+      description: '',
+      buckets: [{ name: 'Weekly Limit Remaining', window: 'weekly', remainingFraction: 1, resetTime: null }],
+    },
+  ],
+  balance: null,
+  fetchedAt: 1,
+}, {
+  id: 'deepseek-channel',
+  title: 'MyDeepSeekHarness',
+  subtitle: 'DeepSeek 官方 API',
+  status: 'ok',
+  error: null,
+  groups: [],
+  balance: { currency: 'CNY', total: '110.00', granted: '10.00', toppedUp: '100.00', available: true },
+  fetchedAt: 1,
+}] as const;
+
+let host: HTMLDivElement;
+let root: Root;
+beforeEach(() => {
+  localStorage.clear();
+  providerUsage.resetForTests();
+  ipc.invoke.mockReset();
+  ipc.invoke.mockResolvedValue(usageEntries);
+  vi.stubGlobal('isTauri', true);
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-02T10:00:00Z'));
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+it('renders quota rings, countdowns and the DeepSeek balance for official channels', async () => {
+  await act(async () => root.render(<ProviderUsage />));
+  expect(host.querySelector('#ugs-provider-usage-panel')).toBeNull();
+  await act(async () => host.querySelector('.ugs-provider-usage')!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })));
+  expect(host.textContent).toContain('Gemini Models');
+  expect(host.textContent).toContain('每周限额');
+  expect(host.textContent).toContain('47% 剩余');
+  expect(host.textContent).toContain('79% 剩余');
+  expect(host.textContent).toContain('5 天 21 小时后重置');
+  expect(host.querySelectorAll('.ugs-provider-usage-ring-value').length).toBeGreaterThan(0);
+  expect(host.textContent).toContain('¥110.00');
+  expect(host.textContent).toContain('余额可用');
+  expect(host.textContent).toContain('MyDeepSeekHarness');
+});
+
+it('shows the empty state and explains relays are hidden', async () => {
+  ipc.invoke.mockResolvedValue([]);
+  await act(async () => root.render(<ProviderUsage />));
+  await act(async () => host.querySelector('.ugs-provider-usage')!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })));
+  expect(host.textContent).toContain('没有可查询的官方渠道账号');
+  expect(host.textContent).toContain('仅官方渠道，中转渠道不显示');
+});

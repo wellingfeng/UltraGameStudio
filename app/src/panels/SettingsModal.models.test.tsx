@@ -29,6 +29,8 @@ const tauriEventMocks = vi.hoisted(() => ({
 
 const tauriMocks = vi.hoisted(() => ({
   isTauri: vi.fn(() => true),
+  openGeminiAccountLogin: vi.fn<(onProgress: (percent: number) => void) => Promise<void>>(),
+  openExternal: vi.fn<(_url: string) => Promise<void>>(),
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -40,6 +42,8 @@ vi.mock('@/lib/tauri', async (importOriginal) => {
   return {
     ...actual,
     isTauri: tauriMocks.isTauri,
+    openGeminiAccountLogin: tauriMocks.openGeminiAccountLogin,
+    openExternal: tauriMocks.openExternal,
   };
 });
 
@@ -220,9 +224,49 @@ afterEach(() => {
   document.body.innerHTML = '';
   vi.restoreAllMocks();
   tauriMocks.isTauri.mockReturnValue(true);
+  tauriMocks.openGeminiAccountLogin.mockReset();
+  tauriMocks.openExternal.mockReset();
 });
 
 describe('SettingsModal programming model selection', () => {
+  it('waits for Google login setup and only opens manual instructions on request', async () => {
+    const provider: Provider = {
+      id: 'gemini-account',
+      kind: 'gemini',
+      name: 'MyGemini',
+      apiKey: '',
+      baseUrl: '',
+    };
+    window.localStorage.setItem(PROVIDERS_STORAGE, JSON.stringify([provider]));
+
+    let failSetup!: (error: Error) => void;
+    tauriMocks.openGeminiAccountLogin
+      .mockImplementationOnce(() => new Promise((_, reject) => { failSetup = reject; }))
+      .mockResolvedValueOnce(undefined);
+    tauriMocks.openExternal.mockResolvedValue(undefined);
+
+    const view = await renderSettingsModal();
+    try {
+      await clickButtonByText(view.container, '编程渠道');
+      await clickButtonByText(view.container, '登录 Google 账号');
+      expect(findButtonContaining(view.container, '正在准备 Google 登录…').disabled).toBe(true);
+      await act(async () => tauriMocks.openGeminiAccountLogin.mock.calls[0][0](37));
+      expect(findButtonContaining(view.container, '正在下载 Antigravity CLI（37%）').disabled).toBe(true);
+      await act(async () => failSetup(new Error('下载失败')));
+      expect(view.container.textContent).toContain('下载失败');
+      expect(tauriMocks.openExternal).not.toHaveBeenCalled();
+      await clickButtonByText(view.container, '查看手动安装说明');
+      expect(tauriMocks.openExternal).toHaveBeenCalledWith(
+        'https://antigravity.google/docs/getting-started?tab=cli#download-and-install',
+      );
+      await clickButtonByText(view.container, '登录 Google 账号');
+      expect(view.container.textContent).toContain('请在终端和浏览器完成登录');
+      expect(tauriMocks.openExternal).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
   it.each([false, true])(
     'autosaves default thinking depth across reopening settings (provider: %s)',
     async (withProvider) => {

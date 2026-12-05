@@ -32,6 +32,7 @@ export default defineConfig({
       input: {
         main: fileURLToPath(new URL('./index.html', import.meta.url)),
         'temporary-chat': fileURLToPath(new URL('./temporary-chat.html', import.meta.url)),
+        'file-preview': fileURLToPath(new URL('./file-preview.html', import.meta.url)),
       },
     },
   },

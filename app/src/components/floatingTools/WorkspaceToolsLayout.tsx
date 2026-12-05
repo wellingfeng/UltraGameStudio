@@ -2,8 +2,7 @@ import { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import WorkspaceMainSurface from '@/components/WorkspaceMainSurface';
 import { useMainSurface } from '@/components/MainSurface';
-import { filePreviewScope, useFilePreviewTabs } from '@/store/filePreviewTabs';
-import { useStore } from '@/store/useStore';
+import { useFilePreviewTabs } from '@/store/filePreviewTabs';
 import { PROJECT_RIGHT_PANEL_VISIBILITY_EVENT } from '@/panels/projectRightPanelEvents';
 import { hasProjectFileDragData, nativeFileDropTarget } from '@/lib/projectFileDrag';
 import { tauriAvailable } from '@/lib/tauri';
@@ -12,10 +11,9 @@ import './floatingTools.css';
 
 export default function WorkspaceToolsLayout() {
   const { surface } = useMainSurface();
-  const scope = filePreviewScope(useStore((state) => state.composer.workspace));
   const browserTabs = useFilePreviewTabs((state) => state.browserTabs);
-  const activePreviewId = useFilePreviewTabs((state) => state.activeByScope[scope]);
-  const expandedActive = browserTabs.some((tab) => tab.scope === scope && tab.expanded && tab.id === activePreviewId);
+  const activePreviewId = useFilePreviewTabs((state) => state.activeId);
+  const expandedActive = browserTabs.some((tab) => tab.expanded && tab.id === activePreviewId);
   const [projectDragging, setProjectDragging] = useState(false);
 
   useEffect(() => {
@@ -61,27 +59,27 @@ export default function WorkspaceToolsLayout() {
     const onVisibility = (event: Event) => {
       const detail = (event as CustomEvent<{ open: boolean }>).detail;
       if (detail?.open) {
-        useFilePreviewTabs.getState().browserTabs.filter((tab) => tab.scope === scope && !tab.expanded)
+        useFilePreviewTabs.getState().browserTabs.filter((tab) => !tab.expanded)
           .forEach((tab) => useFilePreviewTabs.getState().closeBrowser(tab.id));
       }
     };
     window.addEventListener(PROJECT_RIGHT_PANEL_VISIBILITY_EVENT, onVisibility);
     return () => window.removeEventListener(PROJECT_RIGHT_PANEL_VISIBILITY_EVENT, onVisibility);
-  }, [scope]);
+  }, []);
 
   useEffect(() => {
     if (surface !== 'chat') {
-      useFilePreviewTabs.getState().browserTabs.filter((tab) => tab.scope === scope && !tab.expanded)
+      useFilePreviewTabs.getState().browserTabs.filter((tab) => !tab.expanded)
         .forEach((tab) => useFilePreviewTabs.getState().closeBrowser(tab.id));
     }
-  }, [scope, surface]);
+  }, [surface]);
 
   return <div className="ugs-workspace-tools-layout">
     <div className="ugs-workspace-chat-region">
       <WorkspaceMainSurface />
     </div>
-    {browserTabs.map((tab) => <BrowserPane key={tab.id} browserId={tab.id} scope={tab.scope} expanded={tab.expanded} file={tab.file} projectDragging={projectDragging}
-      visible={surface === 'chat' && tab.scope === scope && (tab.expanded ? activePreviewId === tab.id : !expandedActive)}
+    {browserTabs.map((tab) => <BrowserPane key={tab.id} browserId={tab.id} expanded={tab.expanded} file={tab.file} initialUrl={tab.url} projectDragging={projectDragging}
+      visible={surface === 'chat' && (tab.expanded ? activePreviewId === tab.id : !expandedActive)}
       onExpandedChange={(expanded) => useFilePreviewTabs.getState().setBrowserExpanded(tab.id, expanded)}
       onClose={() => useFilePreviewTabs.getState().closeBrowser(tab.id)} />)}
   </div>;

@@ -548,6 +548,33 @@ describe('model gateway compatibility', () => {
     });
   });
 
+  it('normalizes Kimi For Coding base URLs missing /v1 for kimi-code OpenAI-compatible requests', () => {
+    expect(
+      gatewayRouteEnv({
+        adapter: 'kimi',
+        transport: 'cli',
+        apiKey: 'sk-kimi',
+        baseUrl: 'https://api.kimi.com/coding/',
+        model: 'kimi-k3',
+      }),
+    ).toMatchObject({
+      KIMI_MODEL_API_KEY: 'sk-kimi',
+      KIMI_MODEL_NAME: 'kimi-k3',
+      KIMI_MODEL_BASE_URL: 'https://api.kimi.com/coding/v1',
+    });
+    expect(
+      gatewayRouteEnv({
+        adapter: 'kimi',
+        transport: 'cli',
+        apiKey: 'sk-kimi',
+        baseUrl: 'https://api.kimi.ai/coding',
+        model: 'kimi-k3',
+      }),
+    ).toMatchObject({
+      KIMI_MODEL_BASE_URL: 'https://api.kimi.ai/coding/v1',
+    });
+  });
+
   it('omits kimi env when the channel has a key but no model (env overlay needs both)', () => {
     expect(
       gatewayRouteEnv({

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { saveTemporaryChatSettings } from '@/lib/temporaryChatSettings';
+import { loadTemporaryChatSettings, saveTemporaryChatSettings } from '@/lib/temporaryChatSettings';
 import { TemporaryChat, handleChatAction, type ChatEvent, type ChatPort, type ChatRequest } from './chat';
 import { ChatSessions } from './sessions';
 
@@ -54,7 +54,7 @@ describe('isolated temporary chat', () => {
       await f.chat.refresh();
       expect(f.chat.state.models[f.chat.state.selected]).toEqual(deepSeek);
 
-      saveTemporaryChatSettings({ defaultModel: otherDeepSeek });
+      saveTemporaryChatSettings({ ...loadTemporaryChatSettings(), defaultModel: otherDeepSeek });
       expect(f.chat.state.models[f.chat.state.selected]).toEqual(otherDeepSeek);
       f.chat.select(0);
       f.port.models = async () => [deepSeek, otherDeepSeek, gemini];
@@ -114,7 +114,36 @@ describe('isolated temporary chat', () => {
     a.chat.send('刚才是什么？');
     expect(a.requests[1].messages).toEqual([{ role: 'user', content: '记住：海鸥' }, { role: 'assistant', content: '已记住' }, { role: 'user', content: '刚才是什么？' }]);
     b.chat.send('你好'); expect(b.requests[0].messages).toEqual([{ role: 'user', content: '你好' }]);
-    expect(Object.keys(a.requests[0]).sort()).toEqual(['messages', 'model', 'providerId', 'requestId']);
+    expect(Object.keys(a.requests[0]).sort()).toEqual(['messages', 'model', 'providerId', 'replyPreferences', 'requestId']);
+  });
+  it('loads default preferences for older settings and applies saves to the next reply in open chats', async () => {
+    const key = 'ultragamestudio.temporaryChat.v1';
+    const previous = localStorage.getItem(key);
+    const defaultModel = { providerId: 'test', model: 'gemini-test' };
+    localStorage.setItem(key, JSON.stringify({ defaultModel }));
+    const f = fixture();
+    try {
+      await f.chat.refresh();
+      f.chat.send('第一问');
+      expect(f.requests[0].replyPreferences).toContain('假设我是初学者');
+      f.callbacks[0]({ type: 'delta', text: '第一条回答' });
+      f.callbacks[0]({ type: 'done' });
+
+      saveTemporaryChatSettings({ defaultModel, replyPreferences: '先给结论，再解释原因。\n用短句。' });
+      f.chat.send('继续追问');
+      expect(f.requests[1].replyPreferences).toBe('先给结论，再解释原因。\n用短句。');
+      expect(f.requests[1].messages.map(({ content }) => content)).toEqual(['第一问', '第一条回答', '继续追问']);
+      f.callbacks[1]({ type: 'done' });
+
+      saveTemporaryChatSettings({ defaultModel, replyPreferences: '' });
+      f.chat.send('清空后再问');
+      expect(f.requests[2]).not.toHaveProperty('replyPreferences');
+      expect(loadTemporaryChatSettings()).toEqual({ defaultModel, replyPreferences: '' });
+    } finally {
+      f.chat.dispose();
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
   });
   it('cancels close/stop even when IPC admission resolves late; discards late deltas', async () => {
     const f = fixture(); let admitted!: () => void;

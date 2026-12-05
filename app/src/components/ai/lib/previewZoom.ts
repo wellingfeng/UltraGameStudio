@@ -1,12 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { MAX_PREVIEW_ZOOM, MIN_PREVIEW_ZOOM, wheelZoomSource, zoomFromWheel } from '@/lib/wheelZoom';
 
-export const MIN_PREVIEW_ZOOM = 0.25;
-export const MAX_PREVIEW_ZOOM = 4;
-
-export function zoomFromWheel(scale: number, delta: number, mode = 0, pageHeight = 800): number {
-  const pixels = delta * (mode === 1 ? 16 : mode === 2 ? pageHeight : 1);
-  return Math.min(MAX_PREVIEW_ZOOM, Math.max(MIN_PREVIEW_ZOOM, scale * Math.exp(-pixels * 0.002)));
-}
+export { MAX_PREVIEW_ZOOM, MIN_PREVIEW_ZOOM, zoomFromWheel } from '@/lib/wheelZoom';
 
 export function usePreviewZoom(identity: string) {
   const [zoom, setZoom] = useState(1);
@@ -50,13 +45,39 @@ export function useCtrlWheelZoom(ref: RefObject<HTMLElement>, zoom: number, onZo
   }, [ref, zoom, onZoom, identity]);
 }
 
-// The iframe has an opaque origin. Its own script handles wheel and image clicks;
-// the parent only exchanges zoom values with the exact frame it owns.
+const frameExternalLinks = (token: string) => String.raw`(() => {
+  const postToParent = parent.postMessage.bind(parent);
+  // Keep the token out of reach of scripts in the preview document.
+  document.currentScript.remove();
+  const onLink = event => {
+    if (event.button !== (event.type === 'auxclick' ? 1 : 0)) return;
+    const link = event.target instanceof Element ? event.target.closest('a[href],area[href]') : null;
+    const href = link?.getAttribute('href')?.trim();
+    if (!href) return;
+    if (href.startsWith('#')) {
+      event.preventDefault();
+      // Relative links in srcdoc otherwise resolve against the host page.
+      if (event.type === 'click') location.href = 'about:srcdoc' + href;
+      return;
+    }
+    let url;
+    try { url = new URL(href, document.baseURI); } catch { return; }
+    if (!['http:', 'https:'].includes(url.protocol) || url.hostname === 'asset.localhost') return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.isTrusted) postToParent({ type: 'ugs-preview-open-link', token: ${JSON.stringify(token)}, url: url.href }, '*');
+  };
+  window.addEventListener('click', onLink, true);
+  window.addEventListener('auxclick', onLink, true);
+})();`;
+
+// The iframe has an opaque origin. Its own script handles wheel and image clicks.
 const FRAME_INTERACTIONS = String.raw`(() => {
+  const zoomFromWheel = ${wheelZoomSource};
   let zoom = 1;
   let lightbox = null;
   const applyZoom = (value, notify) => {
-    zoom = Math.min(4, Math.max(0.25, value));
+    zoom = Math.min(${MAX_PREVIEW_ZOOM}, Math.max(${MIN_PREVIEW_ZOOM}, value));
     document.documentElement.style.zoom = String(zoom);
     if (lightbox) lightbox.style.zoom = String(1 / zoom);
     if (notify) parent.postMessage({ type: 'ugs-preview-zoom', value: zoom }, '*');
@@ -69,8 +90,7 @@ const FRAME_INTERACTIONS = String.raw`(() => {
   document.addEventListener('wheel', event => {
     if (!event.ctrlKey || lightbox) return;
     event.preventDefault();
-    const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? innerHeight : 1);
-    applyZoom(zoom * Math.exp(-delta * 0.002), true);
+    applyZoom(zoomFromWheel(zoom, event.deltaY, event.deltaMode, innerHeight), true);
   }, { capture: true, passive: false });
   document.addEventListener('click', event => {
     const image = event.target instanceof Element ? event.target.closest('img') : null;
@@ -111,11 +131,14 @@ const FRAME_INTERACTIONS = String.raw`(() => {
   }, true);
 })();`;
 
-export function withPreviewInteractions(html: string, scriptNonce?: string): string {
+export function withPreviewInteractions(
+  html: string,
+  { scriptNonce, externalLinkToken }: { scriptNonce?: string; externalLinkToken?: string } = {},
+): string {
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const script = doc.createElement('script');
-  script.textContent = FRAME_INTERACTIONS;
-  // Install before author scripts so Ctrl-wheel is handled even in interactive reports.
+  script.textContent = (externalLinkToken ? frameExternalLinks(externalLinkToken) : '') + FRAME_INTERACTIONS;
+  // Install before author scripts so preview interactions take precedence.
   doc.head.prepend(script);
   if (scriptNonce) {
     script.setAttribute('nonce', scriptNonce);

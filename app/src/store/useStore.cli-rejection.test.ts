@@ -23,6 +23,7 @@ import {
 } from './channelRegistry';
 import { historyStore } from './history/store';
 import type { SessionRecord } from './history/types';
+import type { SessionDelta } from './history/sessionDelta';
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 const gateway = vi.hoisted(() => ({
@@ -112,6 +113,30 @@ function localHistoryChildren(relPath: string): string[] {
   return [...children].sort();
 }
 
+// Native history IPC returns replayed records, not the journal envelope itself.
+// Keep the fixture's backing bytes independent of the renderer record cache.
+function writeHistoryFixture(relPath: string, json: string): void {
+  const key = HISTORY_PREFIX + relPath;
+  const payload = JSON.parse(json) as SessionRecord | SessionDelta;
+  if (!('__ugsJournal' in payload)) {
+    window.localStorage.setItem(key, json);
+    return;
+  }
+  const previous = JSON.parse(window.localStorage.getItem(key)!) as SessionRecord;
+  const next = { ...previous, ...payload.fields, messages: [...previous.messages] };
+  for (const field of payload.deleted) delete (next as unknown as Record<string, unknown>)[field];
+  for (const message of payload.messages.upserts) {
+    const index = next.messages.findIndex((item) => item.id === message.id);
+    if (index === -1) next.messages.push(message); else next.messages[index] = message;
+  }
+  if (payload.messages.order) next.messages = payload.messages.order.map((id) => {
+    const message = next.messages.find((item) => item.id === id);
+    if (!message) throw new Error('Fixture journal order references a missing message');
+    return message;
+  });
+  window.localStorage.setItem(key, JSON.stringify(next));
+}
+
 beforeEach(async () => {
   window.localStorage.clear();
   resetSnapshotCache();
@@ -144,7 +169,7 @@ beforeEach(async () => {
       case 'history_read_json':
         return window.localStorage.getItem(HISTORY_PREFIX + String(payload.relPath));
       case 'history_write_json':
-        window.localStorage.setItem(HISTORY_PREFIX + String(payload.relPath), String(payload.json));
+        writeHistoryFixture(String(payload.relPath), String(payload.json));
         return;
       case 'history_list_dir':
         return localHistoryChildren(String(payload.relPath ?? ''));

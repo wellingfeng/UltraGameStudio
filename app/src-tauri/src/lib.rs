@@ -17,6 +17,7 @@ mod cache_cleanup;
 mod cc_switch_import;
 mod cli_runtime;
 mod gemini_account;
+mod provider_usage;
 mod claude_usage;
 mod dsh_log;
 mod free_proxy;
@@ -30,6 +31,7 @@ mod native_assets;
 mod native_notifications;
 mod performance;
 mod presentation_preview;
+mod preview_window;
 mod project_run;
 mod memory_transactions;
 mod skill_candidates;
@@ -4390,26 +4392,7 @@ fn open_external_blocking(url: String) -> Result<(), String> {
     if !(u.starts_with("http://") || u.starts_with("https://")) {
         return Err("invalid url".to_string());
     }
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = new_spawn_command("cmd");
-        c.args(["/C", "start", "", u]);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = new_spawn_command("open");
-        c.arg(u);
-        c
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = new_spawn_command("xdg-open");
-        c.arg(u);
-        c
-    };
-    cmd.spawn().map_err(|e| e.to_string())?;
-    Ok(())
+    tauri_plugin_opener::open_url(u, None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -6666,7 +6649,9 @@ fn git_command_name() -> &'static str {
 }
 
 fn project_run_git(args: &[&str], cwd: &Path) -> Result<String, String> {
-    let output = std::process::Command::new(git_command_name())
+    let mut command = std::process::Command::new(git_command_name());
+    hide_console(&mut command);
+    let output = command
         .args(args)
         .current_dir(cwd)
         .output()
@@ -6715,7 +6700,10 @@ fn bun_command_for_shim(exe: &str) -> String {
 }
 
 fn project_run_npm(args: &[&str], cwd: &Path) -> Result<String, String> {
-    let output = std::process::Command::new(npm_command_name())
+    // spawn_cli_command wraps .cmd/.bat in `cmd /C` (CreateProcess cannot run
+    // batch files directly) and applies CREATE_NO_WINDOW so no console flashes.
+    let mut command = spawn_cli_command(npm_command_name());
+    let output = command
         .args(args)
         .current_dir(cwd)
         .output()
@@ -7364,7 +7352,9 @@ fn ue_mcp_unreal_editor_running() -> bool {
     if !cfg!(target_os = "windows") {
         return false;
     }
-    let output = Command::new("tasklist")
+    let mut command = Command::new("tasklist");
+    hide_console(&mut command);
+    let output = command
         .arg("/FO")
         .arg("CSV")
         .arg("/NH")
@@ -15801,6 +15791,11 @@ fn normalize_spawn_env(
     let gemini_key = env_value(&out, "GEMINI_API_KEY")
         .map(ToString::to_string)
         .or_else(|| {
+            // A Google account route must not be converted to API-key mode by
+            // credentials inherited from the process that launched UGS.
+            if gemini_account::is_selected(&out) {
+                return None;
+            }
             std::env::var("GEMINI_API_KEY")
                 .ok()
                 .map(|value| value.trim().to_string())
@@ -18630,10 +18625,27 @@ async fn ai_cli_runtime(
             && cli_runtime::adapter_protocol(&adapter) == "claude")
         .map(|_| skills::native_launch::NativeSkillCliOwner::register(&run_id))
         .transpose()?;
+    let mut env_vars = normalize_spawn_env(env_vars);
+    let protocol = cli_runtime::adapter_protocol(&adapter);
+    let gemini_google_account = protocol == "gemini"
+        && env_vars.as_ref().is_some_and(gemini_account::is_selected);
+    let account_binary = if gemini_google_account {
+        let started = std::time::Instant::now();
+        let binary = gemini_account::ensure_installed(|percent| {
+            let stage = format!("正在下载 Google Antigravity CLI · {percent}%");
+            let text = encode_running_status_patch(&run_id, started.elapsed().as_secs(), &stage);
+            let _ = app.emit("ai-cli-progress", serde_json::json!({ "runId": run_id, "text": text }));
+        }).await?;
+        if take_ai_cli_cancelled(&run_id) {
+            return Err("CLI 任务已取消。".into());
+        }
+        Some(binary)
+    } else {
+        None
+    };
     let stream_slot = Arc::new(native_background::stream_lane().try_acquire_owned().map_err(|_| "CLI 后台任务繁忙，请稍后重试。")?);
     tauri::async_runtime::spawn_blocking(move || -> Result<AiCliResult, String> {
         let _cancel_owner = cancel_owner;
-        let mut env_vars = normalize_spawn_env(env_vars);
         // Resolve the shipped CLI here: the agent's cwd need not be the UGS repository.
         if let Some(env) = env_vars.as_mut().filter(|env| env.contains_key("UGS_TOOL_CATALOG_SCOPE")) {
             if let Ok(path) = locate_ugs_cli(cwd.as_deref(), &app) {
@@ -18689,14 +18701,8 @@ async fn ai_cli_runtime(
         // If the stored cli_command is a stale shim path that no longer exists,
         // fall back to the package's `lib/bin.js` (spawned via node below).
         let protocol = cli_runtime::adapter_protocol(&adapter);
-        let gemini_google_account = protocol == "gemini" && env_vars.as_ref().is_some_and(|env| {
-            env_value(env, "UGS_GEMINI_GOOGLE_ACCOUNT") == Some("1")
-                && !env_has_value(env, "GEMINI_API_KEY")
-                && !env_has_value(env, "GOOGLE_API_KEY")
-                && !env_has_value(env, "GOOGLE_GEMINI_BASE_URL")
-        });
-        let binary = if gemini_google_account {
-            gemini_account::binary()?.to_string_lossy().into_owned()
+        let binary = if let Some(binary) = account_binary {
+            binary.to_string_lossy().into_owned()
         } else if cli_command
             .as_deref()
             .map(|s| {
@@ -19653,7 +19659,7 @@ async fn ai_cli_runtime(
         }
         if let Some(env) = env_vars.as_ref() {
             if gemini_google_account {
-                gemini_account::configure(&mut cmd, env);
+                gemini_account::configure(&mut cmd, env)?;
             } else if google_gemini_channel {
                 configure_google_gemini_cli(&mut cmd, env);
             }
@@ -25855,7 +25861,9 @@ pub fn run() {
             local_model_list,
             list_remote_models,
             gemini_account::list_gemini_account_models,
+            gemini_account::list_gemini_account_catalog,
             gemini_account::open_gemini_account_login,
+            provider_usage::fetch_provider_usage,
             list_codex_models,
             list_zcode_models,
             generate_cloudflare_image,
@@ -25945,6 +25953,18 @@ pub fn run() {
             floating_browser::floating_browser_page_context,
             floating_browser::floating_browser_close,
             floating_browser::floating_browser_open_system_file,
+            preview_window::preview_window_open,
+            preview_window::preview_window_get_payload,
+            preview_window::preview_window_get_state,
+            preview_window::preview_window_select_tab,
+            preview_window::preview_window_close_tab,
+            preview_window::preview_window_reorder_tab,
+            preview_window::preview_window_reattach,
+            preview_window::preview_window_begin_drag,
+            preview_window::preview_window_finish_drag,
+            preview_window::preview_window_tab_drag_hover,
+            preview_window::preview_window_tab_drag_clear,
+            preview_window::preview_window_drop_tab,
             cache_cleanup::manual_cache_cleanup,
             autosave::autosave_now,
             autosave::autosave_config,

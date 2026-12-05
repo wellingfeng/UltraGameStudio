@@ -9,7 +9,10 @@ const mocks = vi.hoisted(() => ({
   zcodeCatalog: vi.fn(),
   cli: vi.fn(),
 }));
-vi.mock('@/lib/apiConfig', () => ({ listProviders: mocks.providers }));
+vi.mock('@/lib/apiConfig', () => ({
+  listProviders: mocks.providers,
+  usesGeminiGoogleAccount: () => false,
+}));
 vi.mock('@/lib/modelGateway/modelGateway', () => ({ resolveCliGatewayRoute: mocks.cli }));
 vi.mock('@/lib/tauri', () => ({ listCodexModels: mocks.catalog, listZcodeModels: mocks.zcodeCatalog }));
 vi.mock('@/lib/modelLists', () => ({
@@ -93,5 +96,23 @@ describe('交接模型选择', () => {
     expect(await resolveHandoffSelection(selection, geminiRoute, '', 'E:/project')).toMatchObject({ modelOverride: 'gemini-3.7-pro', thinkingLevel: 'high' });
     mocks.refreshProvider.mockResolvedValue({ source: 'remote', availableModels: ['gemini-2.5-pro'] });
     expect((await resolveHandoffSelection({ ...selection, modelOverride: 'gemini-2.5-pro' }, geminiRoute, '', 'E:/project')).thinkingLevel).toBeUndefined();
+  });
+
+  it('agy 风格档位后缀参与排序：同族同版本选中 high 而非首个 low', () => {
+    expect(
+      strongestHandoffModel(
+        ['claude-opus-5-5-low', 'claude-opus-5-5-medium', 'claude-opus-5-5-high'],
+        'claude-opus-5-5-medium',
+        'gemini',
+      ),
+    ).toBe('claude-opus-5-5-high');
+    // 无后缀变体之间仍按版本与 tier 排序。
+    expect(
+      strongestHandoffModel(
+        ['claude-sonnet-5-5-low', 'claude-opus-5-5-low'],
+        'claude-sonnet-5-5-low',
+        'gemini',
+      ),
+    ).toBe('claude-opus-5-5-low');
   });
 });

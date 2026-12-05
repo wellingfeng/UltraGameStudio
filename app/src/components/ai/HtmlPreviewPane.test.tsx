@@ -2,9 +2,10 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import HtmlPreviewPane from './HtmlPreviewPane';
-import type { LocalFilePreview } from '@/lib/tauri';
+import { openExternal, type LocalFilePreview } from '@/lib/tauri';
 
 vi.mock('@tauri-apps/api/core', () => ({ convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}` }));
+vi.mock('@/lib/tauri', () => ({ openExternal: vi.fn().mockResolvedValue(undefined) }));
 
 describe('HTML theme preview', () => {
   let container: HTMLDivElement, root: Root, oldStyle: string | null;
@@ -109,5 +110,36 @@ describe('HTML theme preview', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 404 })));
     await act(async () => root.render(createElement(HtmlPreviewPane, { file })));
     expect(container.textContent).toContain('无法预览：HTTP 404');
+  });
+
+  it('opens only web URLs requested by the visible preview with its own token', async () => {
+    const random = vi.spyOn(crypto, 'getRandomValues').mockReturnValue(new Uint32Array([1, 2, 3, 4]));
+    const url = 'https://example.com/article?x=1&y=2';
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('<p>正文</p>')));
+    try {
+      await act(async () => root.render(createElement(HtmlPreviewPane, { file, openLinksExternally: true })));
+      const frame = container.querySelector('iframe')!;
+      const original = frame.srcdoc;
+      const send = (url: string, source = frame.contentWindow, token = '1-2-3-4', origin = 'null') => {
+        window.dispatchEvent(new MessageEvent('message', {
+          source, origin, data: { type: 'ugs-preview-open-link', token, url },
+        }));
+      };
+      send(url, window);
+      send(url, frame.contentWindow, 'wrong-token');
+      send(url, frame.contentWindow, '1-2-3-4', 'https://example.com');
+      send('file:///E:/docs/file.html');
+      send('http://asset.localhost/report.html');
+      container.hidden = true;
+      send(url);
+      expect(openExternal).not.toHaveBeenCalled();
+      container.hidden = false;
+      send(url);
+      expect(openExternal).toHaveBeenCalledExactlyOnceWith(url);
+      expect(frame.srcdoc).toBe(original);
+    } finally {
+      random.mockRestore();
+      vi.mocked(openExternal).mockClear();
+    }
   });
 });

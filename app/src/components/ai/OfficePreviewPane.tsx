@@ -46,7 +46,7 @@ type OfficeState =
   | { status: 'error'; message: string };
 
 function wrapOfficeHtml(body: string, theme: string): string {
-  return withPreviewInteractions(`<!doctype html><html><head><meta charset="utf-8"><style>${theme}${OFFICE_STYLE}</style></head><body>${body}</body></html>`, OFFICE_PREVIEW_NONCE);
+  return withPreviewInteractions(`<!doctype html><html><head><meta charset="utf-8"><style>${theme}${OFFICE_STYLE}</style></head><body>${body}</body></html>`, { scriptNonce: OFFICE_PREVIEW_NONCE });
 }
 
 /**

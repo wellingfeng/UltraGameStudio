@@ -221,16 +221,25 @@ import {
   type ConsensusSettings as ConsensusSettingsValues,
 } from '@/lib/consensusSettings';
 import {
+  cachedModelLabels,
   canRefreshFreeChannelModels,
   endpointModelCacheKey,
   freeChannelModelCacheKey,
   freeChannelModelOptions,
+  GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY,
+  getCachedModels,
   providerModelCacheKey,
   providerModelOptions,
   refreshEndpointModels,
   refreshFreeChannelModels,
   refreshProviderModels,
 } from '@/lib/modelLists';
+import {
+  agyGroupLabel,
+  collapseAgyModelGroups,
+  splitAgyModelId,
+  strongestClaudeBaseModel,
+} from '@/lib/agyModelCatalog';
 import {
   formatUsd,
   getModelPricingStatus,
@@ -2539,6 +2548,38 @@ function uniqueModelOptions(
   return out;
 }
 
+/** Google 账号渠道的模型下拉：档位后缀变体折叠为基础模型。 */
+function agyCollapsedModelOptions(
+  models: Array<string | undefined | null>,
+  labelsCacheKey: string,
+): Array<{ id: string; label: string; hint?: string }> {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const raw of models) {
+    const model = raw?.trim();
+    if (!model) continue;
+    const key = model.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    ids.push(model);
+  }
+  const labels = cachedModelLabels(labelsCacheKey);
+  const hasDefault = ids.some((id) => id.toLowerCase() === 'default');
+  const groups = collapseAgyModelGroups(
+    ids.filter((id) => id.toLowerCase() !== 'default'),
+  );
+  const out: Array<{ id: string; label: string; hint?: string }> = [];
+  if (hasDefault) out.push({ id: 'default', label: 'default' });
+  for (const group of groups) {
+    out.push({
+      id: group.id,
+      label: agyGroupLabel(group, labels),
+      hint: group.efforts.length > 0 ? group.efforts.join(' / ') : undefined,
+    });
+  }
+  return out;
+}
+
 function ChannelsSettings({
   locale,
   cliRuntime,
@@ -2823,13 +2864,24 @@ function GlobalRunControls({
               ...CLAUDE_MODEL_CLASS_OPTIONS,
             ]
           : ['default', runSelection.modelClass];
+      const flat = [
+        provider.model,
+        ...providerModelOptions(provider),
+        ...fallback,
+      ];
+      if (
+        selectedDefaultProvider.adapter === 'gemini' &&
+        usesGeminiGoogleAccount(provider)
+      ) {
+        // Google 账号渠道：档位后缀变体折叠为基础模型，档位由思考深度选择。
+        return [
+          defaultOption,
+          ...agyCollapsedModelOptions(flat, providerModelCacheKey(provider)),
+        ];
+      }
       return [
         defaultOption,
-        ...uniqueModelOptions([
-          provider.model,
-          ...providerModelOptions(provider),
-          ...fallback,
-        ]),
+        ...uniqueModelOptions(flat),
       ];
     }
     if (selectedAdapter === 'claude-code') {
@@ -2856,13 +2908,23 @@ function GlobalRunControls({
     selectedFreeChannel,
   ]);
 
+  const googleAccountChannel =
+    selectedDefaultProvider?.adapter === 'gemini' &&
+    usesGeminiGoogleAccount(selectedDefaultProvider.provider);
   const modelValue = selectedFreeChannel
     ? selectedFreeChannel.id === FREE_CHANNEL_AUTO_ID
       ? getFreeChannelModel(selectedFreeChannel.id) || FREE_CHANNEL_AUTO_MODEL
       : getFreeChannelModel(selectedFreeChannel.id) || MODEL_DEFAULT_OPTION_ID
     : selectedDefaultProvider
-      ? (selectedDefaultProvider.provider.model ?? '').trim() ||
-        MODEL_DEFAULT_OPTION_ID
+      ? (() => {
+          const raw =
+            (selectedDefaultProvider.provider.model ?? '').trim() ||
+            MODEL_DEFAULT_OPTION_ID;
+          // 折叠视图下，旧配置里的带后缀 id 显示为基础模型。
+          return googleAccountChannel && raw !== MODEL_DEFAULT_OPTION_ID
+            ? splitAgyModelId(raw).base
+            : raw;
+        })()
       : runSelection.systemDefault || runSelection.modelClass === 'default'
         ? MODEL_DEFAULT_OPTION_ID
         : runSelection.modelClass;
@@ -2951,6 +3013,10 @@ function GlobalRunControls({
       baseUrl: provider?.baseUrl ?? '',
       model,
       transport,
+      googleAccount:
+        provider != null &&
+        usesGeminiGoogleAccount(provider) &&
+        transport === 'cli',
       declaredLevels: declaredLevelsFor(
         model,
         parseThinkingLevelOverrides(thinkingLevelOverrides),
@@ -3551,18 +3617,27 @@ function useModelPricing(model: string): {
 const CHANNEL_CARD_TINT = 'var(--channel-card-tint)';
 /** 免费渠道卡片背景色调（绿色，区分收费渠道的蓝色）。 */
 const CHANNEL_CARD_TINT_FREE = 'var(--channel-card-tint-free)';
+const GEMINI_CLI_INSTALL_GUIDE = 'https://antigravity.google/docs/getting-started?tab=cli#download-and-install';
 
 function GeminiAccountLogin({ locale }: { locale: Locale }) {
   const [pending, setPending] = useState(false);
+  const [progress, setProgress] = useState<number | null>(null);
   const [status, setStatus] = useState<{ text: string; error?: boolean } | null>(null);
 
   const openLogin = async () => {
     setPending(true);
+    setProgress(null);
+    setStatus(null);
     try {
-      const openedTerminal = await openGeminiAccountLogin();
-      setStatus({
-        text: t(locale, openedTerminal ? 'settings.models.geminiLoginOpened' : 'settings.models.geminiInstallOpened'),
-      });
+      await openGeminiAccountLogin(setProgress);
+      setStatus({ text: t(locale, 'settings.models.geminiLoginOpened') });
+      // 登录完成后免手动「获取模型」：尽力刷新一次目录缓存；尚未完成登录时
+      // 静默失败，用户仍可在渠道卡片上手动刷新。
+      void refreshProviderModels({ kind: 'gemini', apiKey: '', baseUrl: '' })
+        .then(() => {
+          window.dispatchEvent(new Event('ugs:model-list-changed'));
+        })
+        .catch(() => undefined);
     } catch (err) {
       setStatus({ text: describeError(err), error: true });
     } finally {
@@ -3570,16 +3645,52 @@ function GeminiAccountLogin({ locale }: { locale: Locale }) {
     }
   };
 
+  /** 一键创建复用同一 Google 登录态、默认模型指向最强 Claude 的快捷渠道。 */
+  const saveClaudePreset = () => {
+    const cached =
+      getCachedModels(GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY)?.models ?? [];
+    const model = strongestClaudeBaseModel(cached) ?? 'claude-opus-5-5';
+    const name = 'Google Claude';
+    if (!listProviders().some((provider) => provider.name.trim() === name)) {
+      addProvider({
+        kind: 'gemini',
+        name,
+        apiKey: '',
+        baseUrl: '',
+        transport: 'cli',
+        model,
+      });
+      window.dispatchEvent(new Event('ugs:gateway-config-changed'));
+    }
+    setStatus({ text: t(locale, 'settings.models.geminiClaudePresetDone') });
+  };
+
+  let buttonLabel = t(locale, 'settings.models.geminiLogin');
+  if (pending) {
+    buttonLabel = progress === null
+      ? t(locale, 'settings.models.geminiLoginPending')
+      : t(locale, 'settings.models.geminiLoginDownloading').replace('{percent}', String(progress));
+  }
+
   return (
     <div className="space-y-1">
-      <button
-        type="button"
-        disabled={pending || !isTauri()}
-        onClick={() => void openLogin()}
-        className="rounded border border-border bg-panel px-2 py-1 text-xs text-fg-dim hover:border-accent hover:text-fg disabled:opacity-50"
-      >
-        {t(locale, 'settings.models.geminiLogin')}
-      </button>
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          disabled={pending || !isTauri()}
+          onClick={() => void openLogin()}
+          className="rounded border border-border bg-panel px-2 py-1 text-xs text-fg-dim hover:border-accent hover:text-fg disabled:opacity-50"
+        >
+          {buttonLabel}
+        </button>
+        <button
+          type="button"
+          onClick={saveClaudePreset}
+          className="rounded border border-border bg-panel px-2 py-1 text-xs text-fg-dim hover:border-accent hover:text-fg"
+        >
+          {t(locale, 'settings.models.geminiClaudePreset')}
+        </button>
+      </div>
       <p className="text-[11px] leading-relaxed text-fg-faint">
         {t(locale, 'settings.models.geminiAccountHelp')}
       </p>
@@ -3587,6 +3698,17 @@ function GeminiAccountLogin({ locale }: { locale: Locale }) {
         <p role="status" className={cn('text-[11px]', status.error ? 'text-status-error' : 'text-fg-faint')}>
           {status.text}
         </p>
+      )}
+      {status?.error && (
+        <button
+          type="button"
+          className="text-[11px] text-fg-dim underline hover:text-fg"
+          onClick={() => void openExternal(GEMINI_CLI_INSTALL_GUIDE).catch((err) => {
+            setStatus({ text: describeError(err), error: true });
+          })}
+        >
+          {t(locale, 'settings.models.geminiInstallGuide')}
+        </button>
       )}
     </div>
   );

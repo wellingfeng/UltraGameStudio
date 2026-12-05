@@ -5517,6 +5517,8 @@ describe('simple-workflow chat mode', () => {
     gatewayMocks.completeGatewayText.mockResolvedValue('恢复后已完成。');
     const write = vi.spyOn(historyStore, 'updateSession')
       .mockRejectedValue(new Error('HISTORY_SERIALIZATION_BYTES_FULL'));
+    const statusWrite = vi.spyOn(historyStore, 'updateSessionIfGeneration')
+      .mockRejectedValue(new Error('HISTORY_SERIALIZATION_BYTES_FULL'));
     try {
       useStore.getState().sendPrompt('继续');
       await waitFor(() => !useStore.getState().aiStreaming &&
@@ -5531,11 +5533,13 @@ describe('simple-workflow chat mode', () => {
       expect(useStore.getState().sessions.find((item) => item.id === record.id)?.runStatus).toBe('success');
       expect(useStore.getState().sessionTree[workspace.id].find((item) => item.id === record.id)?.runStatus).toBe('success');
       write.mockRestore();
+      statusWrite.mockRestore();
       useStore.getState().selectSession(record.id, workspace.id);
       await waitFor(async () => (await historyStore.getSession(workspace.id, record.id))?.meta?.runStatus === 'success',
         'retry to persist the latest terminal status');
     } finally {
       write.mockRestore();
+      statusWrite.mockRestore();
     }
   });
 
@@ -5548,15 +5552,16 @@ describe('simple-workflow chat mode', () => {
       meta: { runStatus: 'interrupted' },
     });
     resetStore(simpleBlueprint('状态顺序'));
-    let finishOlder!: (value: typeof record) => void;
-    const write = vi.spyOn(historyStore, 'updateSession')
+    let finishOlder!: (value: { record: typeof record; messages: Message[] }) => void;
+    const write = vi.spyOn(historyStore, 'updateSessionIfGeneration')
       .mockImplementationOnce(() => new Promise((resolve) => { finishOlder = resolve; }))
       .mockRejectedValue(new Error('HISTORY_SERIALIZATION_BYTES_FULL'));
     try {
       const key = { workspaceId: workspace.id, sessionId: record.id };
       syncAndPersistSessionRunStatus(key, 'success');
       syncAndPersistSessionRunStatus(key, 'error');
-      finishOlder(record);
+      await waitFor(() => typeof finishOlder === 'function', 'original status to reach the guarded writer');
+      finishOlder({ record, messages: [] });
       await Promise.resolve();
       await Promise.resolve();
       expect(sessionFromRecord(record).runStatus).toBe('error');
@@ -5576,14 +5581,15 @@ describe('simple-workflow chat mode', () => {
       meta: { runStatus: 'interrupted' },
     });
     resetStore(simpleBlueprint('持久化状态'));
-    let finish!: (value: typeof record) => void;
-    const write = vi.spyOn(historyStore, 'updateSession')
+    let finish!: (value: { record: typeof record; messages: Message[] }) => void;
+    const write = vi.spyOn(historyStore, 'updateSessionIfGeneration')
       .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     try {
       syncAndPersistSessionRunStatus({ workspaceId: workspace.id, sessionId: record.id }, 'success');
       expect(sessionFromRecord(record).runStatus).toBe('success');
-      finish(record);
-      await Promise.resolve();
+      await waitFor(() => typeof finish === 'function', 'status to reach the guarded writer');
+      finish({ record, messages: [] });
+      await waitFor(() => sessionFromRecord({ ...record, meta: { runStatus: 'error' } }).runStatus === 'error', 'guarded status acknowledgement');
       expect(sessionFromRecord({ ...record, meta: { runStatus: 'error' } }).runStatus).toBe('error');
     } finally {
       write.mockRestore();

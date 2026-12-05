@@ -33,8 +33,17 @@ import {
   declaredLevelsFor,
   parseThinkingLevelOverrides,
   resolveThinkingPlan,
+  THINKING_LEVEL_DEFAULT_ID,
   thinkingPlanEnv,
 } from '@/lib/thinkingLevels';
+import {
+  agyModelWithEffort,
+  splitAgyModelId,
+} from '@/lib/agyModelCatalog';
+import {
+  GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY,
+  getCachedModels,
+} from '@/lib/modelLists';
 import { loadThinkingLevelOverrides } from '@/lib/composerStorage';
 import { isTauri } from '@/lib/tauri';
 import {
@@ -379,17 +388,39 @@ export function resolveGatewayRoute(
     return cliFallbackRoute(selection, source);
   }
 
-  const model = resolveChannelModel(provider, channel, selection);
+  // Google 账号（Antigravity CLI）渠道：同一登录态跑 gemini / claude / gpt
+  // 模型，档位通过「目录匹配」拼进 `--model`。旧配置里保存的带档位后缀 id
+  // （如 claude-opus-5-5-medium）先归一化为「基础模型 + 档位」，再按档位
+  // 反查目录里的精确 id —— 旧会话不丢状态，也不会把虚构 id 传给 agy。
+  const googleAccountChannel =
+    provider.adapter === 'gemini' &&
+    channel.route.transport === 'cli' &&
+    usesGeminiGoogleAccount({
+      kind: provider.adapter,
+      apiKey: channel.apiKey ?? '',
+      baseUrl: channel.route.baseUrl ?? channel.baseUrl ?? '',
+    });
+  const routeSelection = googleAccountChannel
+    ? normalizeAgyGoogleAccountSelection(selection)
+    : selection;
+  let model = resolveChannelModel(provider, channel, routeSelection);
+  if (googleAccountChannel && model) {
+    const level = routeSelection.thinkingLevel;
+    if (level && level !== THINKING_LEVEL_DEFAULT_ID) {
+      model =
+        agyModelWithEffort(model, level, googleAccountCatalogIds()) ?? model;
+    }
+  }
   const baseUrl = (channel.route.baseUrl ?? channel.baseUrl ?? '').trim();
   const apiKey = (channel.apiKey ?? '').trim();
   const route: ResolvedGatewayRoute = {
     selection: {
-      ...selection,
+      ...routeSelection,
       providerId: provider.id,
       channelId: channel.id,
     },
     adapter: provider.adapter,
-    modelClass: selection.modelClass,
+    modelClass: routeSelection.modelClass,
     model,
     providerId: provider.id,
     providerName: provider.name,
@@ -403,12 +434,12 @@ export function resolveGatewayRoute(
         : 'cli',
     apiKey,
     baseUrl,
-    label: `${runtimeAdapterLabel(provider.adapter)} · ${provider.name} · ${channel.name} · ${selection.modelClass}`,
+    label: `${runtimeAdapterLabel(provider.adapter)} · ${provider.name} · ${channel.name} · ${routeSelection.modelClass}`,
     source,
   };
   const env = gatewayRouteEnv({
     ...route,
-    thinkingLevel: selection.thinkingLevel,
+    thinkingLevel: routeSelection.thinkingLevel,
     declaredLevels: declaredThinkingLevelsFor(model),
   });
   return env ? { ...route, env } : route;
@@ -615,6 +646,14 @@ export function gatewayRouteEnv(
       model: route.model,
       transport: route.transport,
       declaredLevels: route.declaredLevels,
+      googleAccount:
+        route.adapter === 'gemini' &&
+        route.transport === 'cli' &&
+        usesGeminiGoogleAccount({
+          kind: route.adapter,
+          apiKey: route.apiKey,
+          baseUrl: route.baseUrl,
+        }),
     },
     route.thinkingLevel,
   );
@@ -696,7 +735,9 @@ export function gatewayRouteEnv(
       if (route.apiKey && route.model) {
         env.KIMI_MODEL_API_KEY = route.apiKey;
         env.KIMI_MODEL_NAME = route.model;
-        if (route.baseUrl) env.KIMI_MODEL_BASE_URL = route.baseUrl;
+        if (route.baseUrl) {
+          env.KIMI_MODEL_BASE_URL = normalizeKimiBaseUrl(route.baseUrl);
+        }
       }
     } else if (route.adapter === 'grok') {
       // grok (`@xai-official/grok`) reads its xAI credential from `XAI_API_KEY`
@@ -706,6 +747,27 @@ export function gatewayRouteEnv(
     }
   }
   return Object.keys(env).length > 0 ? env : undefined;
+}
+
+function normalizeKimiBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if ((host === 'api.kimi.com' || host === 'api.kimi.ai') && cleanPath === '/coding') {
+      parsed.pathname = '/coding/v1';
+      return parsed.toString().replace(/\/+$/, '');
+    }
+    if ((host === 'api.moonshot.cn' || host === 'api.moonshot.ai') && cleanPath === '') {
+      parsed.pathname = '/v1';
+      return parsed.toString().replace(/\/+$/, '');
+    }
+  } catch {
+    // Keep non-URL inputs untouched.
+  }
+  return trimmed;
 }
 
 function normalizeKnownProviderModel(
@@ -959,4 +1021,28 @@ function normalizeAdapter(value: unknown): RuntimeAdapterId {
     return value;
   }
   return 'claude-code';
+}
+
+/** Google 账号目录里的精确模型 id（`agy models` 缓存），供目录匹配。 */
+function googleAccountCatalogIds(): string[] {
+  return getCachedModels(GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY)?.models ?? [];
+}
+
+/**
+ * 旧配置兼容：`claude-opus-5-5-medium` 这类带档位后缀的 modelOverride
+ * 归一化为「基础模型 + thinkingLevel」。显式设置的 thinkingLevel 优先，
+ * 后缀档位只作为缺省回填。
+ */
+function normalizeAgyGoogleAccountSelection(
+  selection: GatewaySelection,
+): GatewaySelection {
+  const override = selection.modelOverride?.trim();
+  if (!override) return selection;
+  const { base, effort } = splitAgyModelId(override);
+  if (!effort) return selection;
+  return {
+    ...selection,
+    modelOverride: base,
+    thinkingLevel: selection.thinkingLevel ?? effort,
+  };
 }

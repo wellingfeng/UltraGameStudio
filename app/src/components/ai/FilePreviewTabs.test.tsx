@@ -9,7 +9,6 @@ import type { LocalFilePreview } from '@/lib/tauri';
 
 let root: Root;
 let host: HTMLDivElement;
-const scope = 'e:/game';
 const read = vi.fn(async (path: string): Promise<LocalFilePreview> => ({
   path, fileName: path, kind: 'text', mime: 'text/markdown',
   text: `# ${path}\n\n文件内容`, sizeBytes: 32, truncated: false, base64: null,
@@ -17,20 +16,20 @@ const read = vi.fn(async (path: string): Promise<LocalFilePreview> => ({
 function Demo() {
   const [ref, setRef] = useState<{ path: string; basename: string } | null>({ path: 'one.md', basename: 'one.md' });
   return <>
-    <FilePreviewTabs scope={scope}><button>测试会话</button></FilePreviewTabs>
+    <FilePreviewTabs><button>测试会话</button></FilePreviewTabs>
     <button id="second" onClick={() => setRef({ path: 'two.md', basename: 'two.md' })}>打开第二个文件</button>
-    <MainFilePreview scope={scope} />
+    <MainFilePreview />
     <FilePreviewDrawer refData={ref} cwd="E:/Game" previewFile={read} variant="embedded" onClose={() => setRef(null)} />
   </>;
 }
 beforeEach(async () => {
   read.mockClear();
-  useFilePreviewTabs.setState({ tabs: [], activeByScope: {}, browserTabs: [] });
+  useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState());
   useStore.setState({ composer: { ...useStore.getState().composer, workspace: 'E:/Game' } });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
   await act(async () => root.render(<Demo />));
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); useFilePreviewTabs.setState({ tabs: [], activeByScope: {}, browserTabs: [] }); });
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState()); });
 async function click(selector: string) { await act(async () => host.querySelector<HTMLButtonElement>(selector)!.click()); }
 
 it('uses diagonal arrows for the main preview action', () => {
@@ -59,20 +58,20 @@ it('keeps multiple files and closes only the active tab on Escape', async () => 
   expect(useFilePreviewTabs.getState().tabs).toHaveLength(2);
   await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
   expect(useFilePreviewTabs.getState().tabs.map((tab) => tab.ref.basename)).toEqual(['one.md']);
-  expect(useFilePreviewTabs.getState().activeByScope[scope]).toBeNull();
+  expect(useFilePreviewTabs.getState().activeId).toBeNull();
 });
 
-it('reuses the same resolved file and preserves another workspace selection', async () => {
+it('跨工作区复用同一文件，但保留不同目录下的同名文件', async () => {
   await click('[aria-label="在主区域预览"]');
   const first = useFilePreviewTabs.getState().tabs[0];
   await act(async () => {
-    useFilePreviewTabs.getState().open({ ...first, ref: { path: 'E:\\Game\\ONE.md', basename: 'ONE.md' } });
-    useFilePreviewTabs.getState().open({ ...first, scope: 'e:/other' });
+    useFilePreviewTabs.getState().open({ ...first, cwd: 'E:/Other', ref: { path: 'E:\\Game\\ONE.md', basename: 'ONE.md' } });
+    useFilePreviewTabs.getState().open({ ...first, cwd: 'E:/Other' });
   });
   expect(useFilePreviewTabs.getState().tabs).toHaveLength(2);
-  expect(host.querySelectorAll('.ugs-preview-file-tab')).toHaveLength(1);
+  expect(host.querySelectorAll('.ugs-preview-file-tab')).toHaveLength(2);
   await click('[aria-label="关闭预览：ONE.md"]');
-  expect(useFilePreviewTabs.getState().activeByScope['e:/other']).toBeTruthy();
+  expect(host.querySelector('[role="tab"][title="E:/Other/one.md"]')?.getAttribute('aria-selected')).toBe('true');
 });
 
 it('switches tabs with arrow keys', async () => {

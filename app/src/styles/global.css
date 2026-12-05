@@ -2396,6 +2396,14 @@ html.ugs-stream-scheme-solarized-dark {
 .ai-file-preview-diff__line--replacedDeleted {
   background: var(--diff-del-bg);
 }
+.ai-file-preview-diff__line--target {
+  background: color-mix(in oklab, var(--accent) 16%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.ai-file-preview-diff__line--target .ai-file-preview-diff__line-no {
+  color: var(--accent);
+  font-weight: 600;
+}
 .ai-file-preview-diff__line--virtual .ai-file-preview-diff__text {
   color: var(--hl-deletion);
 }

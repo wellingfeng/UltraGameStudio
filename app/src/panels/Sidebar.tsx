@@ -1403,10 +1403,11 @@ export default function Sidebar({
 
       if (event.key === 'Enter' && firstSearchMatch) {
         event.preventDefault();
+        setSurface('chat');
         selectSession(firstSearchMatch.sessionId, firstSearchMatch.workspaceId);
       }
     },
-    [firstSearchMatch, searchQuery.length, selectSession],
+    [firstSearchMatch, searchQuery.length, selectSession, setSurface],
   );
 
   const { width, onResizeStart } = useResizableWidth({

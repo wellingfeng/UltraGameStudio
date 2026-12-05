@@ -4,10 +4,32 @@ import { withPreviewInteractions, zoomFromWheel } from './previewZoom';
 import { pdfImageRegions } from './pdfImageRegions';
 
 const { JSDOM } = createRequire(import.meta.url)('jsdom') as {
-  JSDOM: new (html: string, options: { runScripts: 'dangerously' }) => { window: Window & typeof globalThis };
+  JSDOM: new (html: string, options: { runScripts: 'dangerously'; url?: string }) => { window: Window & typeof globalThis };
 };
 
 describe('document preview interactions', () => {
+  it('reserves web link activation for the parent while preserving document anchors', () => {
+    const dom = new JSDOM(withPreviewInteractions(`
+      <a href="https://example.com/article" target="_blank"><span>网页</span></a>
+      <a href="#section">目录</a><section id="section">正文</section>
+      <a href="http://asset.localhost/report.html">本地报告</a>
+    `, { externalLinkToken: 'preview-token' }), { runScripts: 'dangerously', url: 'about:srcdoc' });
+    const { window } = dom;
+    try {
+      const click = (selector: string, type = 'click', button = 0) => {
+        const event = new window.MouseEvent(type, { bubbles: true, cancelable: true, button });
+        return window.document.querySelector(selector)!.dispatchEvent(event);
+      };
+      expect(click('a span')).toBe(false);
+      expect(click('a span', 'auxclick', 1)).toBe(false);
+      expect(click('a[href^="#"]')).toBe(false);
+      expect(window.location.href).toBe('about:srcdoc#section');
+      expect(click('a[href*="asset.localhost"]', 'auxclick', 1)).toBe(true);
+    } finally {
+      window.close();
+    }
+  });
+
   it('scales with Ctrl-wheel and leaves ordinary scrolling alone', () => {
     const dom = new JSDOM(withPreviewInteractions('<html><head></head><body><p>正文</p></body></html>'), { runScripts: 'dangerously' });
     const { window } = dom;

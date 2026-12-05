@@ -1,0 +1,50 @@
+.ugs-provider-usage { position: relative; height: 100%; display: flex; align-items: center; flex: none; }
+.ugs-provider-usage-trigger { display: flex; align-items: center; justify-content: center; width: 29px; height: 29px; margin: 0 8px; padding: 0; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--fg-dim); }
+.ugs-provider-usage-trigger:hover, .ugs-provider-usage-trigger[aria-expanded='true'] { color: var(--fg); border-color: color-mix(in oklab, var(--accent) 26%, var(--border)); background: color-mix(in oklab, var(--accent) 10%, var(--panel)); }
+.ugs-provider-usage-trigger svg { color: var(--accent); }
+.ugs-provider-usage-panel { position: absolute; top: 100%; right: 0; width: min(380px, calc(100vw - 20px)); max-height: min(560px, calc(100vh - 50px)); display: flex; flex-direction: column; overflow: hidden; border: 1px solid color-mix(in oklab, var(--accent) 16%, var(--border)); border-radius: 12px; background: var(--bg-alt); color: var(--fg); box-shadow: 0 20px 55px rgba(0, 0, 0, .35), 0 3px 12px rgba(0, 0, 0, .18); user-select: text; }
+.ugs-provider-usage-heading { display: flex; align-items: center; gap: 11px; padding: 17px 18px 13px; background: radial-gradient(ellipse at 12% 0%, color-mix(in oklab, var(--accent) 13%, transparent), transparent 65%); }
+.ugs-provider-usage-icon { display: grid; place-items: center; flex: none; width: 38px; height: 38px; border: 1px solid color-mix(in oklab, var(--accent) 30%, transparent); border-radius: 11px; background: color-mix(in oklab, var(--accent) 13%, var(--panel)); color: var(--accent); }
+.ugs-provider-usage-heading-copy { display: grid; flex: 1; gap: 3px; min-width: 0; }
+.ugs-provider-usage-heading-copy strong { font-size: 14px; font-weight: 650; }
+.ugs-provider-usage-heading-copy span { color: var(--fg-faint); font-size: 11px; }
+.ugs-provider-usage-refresh { display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--fg-dim); }
+.ugs-provider-usage-refresh:hover { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 26%, var(--border)); background: color-mix(in oklab, var(--accent) 10%, var(--panel)); }
+.ugs-provider-usage-refresh[aria-disabled='true'] { cursor: default; }
+.ugs-provider-usage-spinning { animation: ugs-provider-usage-spin 1s linear infinite; }
+@keyframes ugs-provider-usage-spin { to { transform: rotate(360deg); } }
+.ugs-provider-usage-list { flex: 1; min-height: 80px; overflow: auto; overscroll-behavior: contain; padding: 0 12px; display: grid; gap: 10px; align-content: start; }
+.ugs-provider-usage-card { border: 1px solid var(--border-soft); border-radius: 10px; padding: 12px 14px; display: grid; gap: 9px; background: color-mix(in oklab, var(--panel) 70%, transparent); }
+.ugs-provider-usage-card[data-status='error'] { border-color: color-mix(in oklab, #e5534b 30%, var(--border)); }
+.ugs-provider-usage-card-heading { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.ugs-provider-usage-card-heading strong { font-size: 12.5px; font-weight: 650; }
+.ugs-provider-usage-card-heading span { color: var(--fg-faint); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ugs-provider-usage-error { color: #e5534b; font-size: 11px; line-height: 1.4; }
+.ugs-provider-usage-group { display: grid; gap: 5px; }
+.ugs-provider-usage-group-name { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ugs-provider-usage-bucket { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+.ugs-provider-usage-bucket-copy { display: grid; flex: 1; gap: 1px; min-width: 0; }
+.ugs-provider-usage-bucket-copy span { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ugs-provider-usage-bucket-copy small { color: var(--fg-faint); font-size: 10px; }
+.ugs-provider-usage-percent { font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ugs-provider-usage-ring { width: 22px; height: 22px; flex: none; }
+.ugs-provider-usage-ring-track { stroke: color-mix(in oklab, var(--fg) 12%, transparent); stroke-width: 2.6; }
+.ugs-provider-usage-ring-value { stroke-width: 2.6; stroke-linecap: round; transition: stroke-dashoffset .35s ease; }
+.ugs-provider-usage-ring[data-tone='high'] .ugs-provider-usage-ring-value { stroke: #3fb950; }
+.ugs-provider-usage-ring[data-tone='mid'] .ugs-provider-usage-ring-value { stroke: #d29922; }
+.ugs-provider-usage-ring[data-tone='low'] .ugs-provider-usage-ring-value { stroke: #e5534b; }
+.ugs-provider-usage-balance { display: grid; gap: 4px; }
+.ugs-provider-usage-balance-main { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+.ugs-provider-usage-balance-main svg { color: var(--accent); }
+.ugs-provider-usage-balance-main strong { font-variant-numeric: tabular-nums; }
+.ugs-provider-usage-balance-badge { padding: 2px 7px; border-radius: 999px; font-size: 10px; background: color-mix(in oklab, #3fb950 18%, transparent); color: #3fb950; }
+.ugs-provider-usage-balance-badge[data-available='false'] { background: color-mix(in oklab, #e5534b 18%, transparent); color: #e5534b; }
+.ugs-provider-usage-balance-detail { color: var(--fg-faint); font-size: 10.5px; }
+.ugs-provider-usage-empty { padding: 26px 12px; text-align: center; color: var(--fg-faint); font-size: 12px; display: grid; gap: 6px; }
+.ugs-provider-usage-empty small { color: var(--fg-faint); font-size: 10.5px; line-height: 1.5; }
+.ugs-provider-usage-footer { display: flex; justify-content: space-between; gap: 10px; padding: 11px 18px; border-top: 1px solid var(--border-soft); color: var(--fg-faint); font-size: 10px; }
+@media (max-width: 900px) { .ugs-provider-usage-trigger { margin: 0 4px; } }
+.ugs-provider-usage-switch { display: grid; gap: 5px; padding: 8px 10px; border-radius: 8px; background: color-mix(in oklab, #d29922 10%, transparent); border: 1px solid color-mix(in oklab, #d29922 25%, transparent); }
+.ugs-provider-usage-switch span { font-size: 10.5px; line-height: 1.5; color: var(--fg-dim); }
+.ugs-provider-usage-switch button { justify-self: start; padding: 3px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--fg); font-size: 10.5px; cursor: pointer; }
+.ugs-provider-usage-switch button:hover { border-color: var(--accent); color: var(--accent); }

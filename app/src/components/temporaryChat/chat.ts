@@ -21,7 +21,7 @@ import { useStore } from '@/store/useStore';
 export type { ChatModel } from '@/lib/temporaryChatSettings';
 export type ChatTurn = { user: string; assistant: string; status: 'running' | 'done' | 'stopped' | 'error'; error?: string };
 export type ChatEvent = { type: 'delta'; text: string } | { type: 'done' } | { type: 'error'; message: string };
-export type ChatRequest = { requestId: string; providerId: string; model: string; messages: { role: string; content: string }[]; context?: { text: string; image?: { mime: string; base64: string } }; thinking?: TemporaryChatThinking; projectRoot?: string };
+export type ChatRequest = { requestId: string; providerId: string; model: string; messages: { role: string; content: string }[]; context?: { text: string; image?: { mime: string; base64: string } }; thinking?: TemporaryChatThinking; projectRoot?: string; replyPreferences?: string };
 export type ChatState = {
   models: ChatModel[]; selected: number; turns: ChatTurn[]; busy: boolean; status: string; error: string;
   thinkingOptions: { id: string; label: string }[][]; thinkingLevel?: string; showThinking: boolean;
@@ -67,6 +67,9 @@ export class TemporaryChat {
     this.updateThinkingOptions();
     this.sync();
   };
+  private readonly onCatalogChanged = () => {
+    void this.refresh();
+  };
   private context?: ChatContext;
   private referenceVersion = 0;
 
@@ -77,6 +80,8 @@ export class TemporaryChat {
     this.state.sessionId = this.group.selectedId;
     this.unsubscribe = this.group.subscribe(() => this.sync());
     window.addEventListener(TEMPORARY_CHAT_SETTINGS_CHANGED, this.onSettingsChanged);
+    window.addEventListener('ugs:gateway-config-changed', this.onCatalogChanged);
+    window.addEventListener('ugs:model-list-changed', this.onCatalogChanged);
     this.sync();
     if (source) void this.loadContext(source);
   }
@@ -214,7 +219,8 @@ export class TemporaryChat {
     const group = this.group;
     const session = group.sessions.find(s => s.id === this.state.sessionId);
     if (this.disposed || group.loading || !session || group.running.has(session.id) || (this.state.reference && this.state.reference.status !== 'ready') || !model || typeof text !== 'string' || !text.trim() || text.length > 20000) return;
-    const projectRoot = this.port.projectRoot?.();
+    const projectRoot = this.source?.cwd?.trim() || this.port.projectRoot?.();
+    const replyPreferences = this.settings.replyPreferences.trim();
     const snapshot = this.context;
     const live = this.source?.live ? this.source : undefined;
     const thinking = this.state.thinkingLevel
@@ -237,6 +243,7 @@ export class TemporaryChat {
       return this.port.start({
         requestId: active.id, providerId: model.providerId, model: model.model, messages,
         ...(context ? { context } : {}), ...(thinking ? { thinking } : {}), ...(projectRoot ? { projectRoot } : {}),
+        ...(replyPreferences ? { replyPreferences } : {}),
       }, onEvent);
     };
     const onEvent = (event: ChatEvent) => {
@@ -275,6 +282,8 @@ export class TemporaryChat {
     this.disposed = true;
     this.unsubscribe();
     window.removeEventListener(TEMPORARY_CHAT_SETTINGS_CHANGED, this.onSettingsChanged);
+    window.removeEventListener('ugs:gateway-config-changed', this.onCatalogChanged);
+    window.removeEventListener('ugs:model-list-changed', this.onCatalogChanged);
     for (const active of this.active) this.stopActive(active);
   }
 }

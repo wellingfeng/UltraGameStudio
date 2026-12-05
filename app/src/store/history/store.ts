@@ -1779,6 +1779,14 @@ export const historyStore: HistoryStore = {
       if (!current || current.deletedAt || current.workspaceId !== request.workspaceId || current.id !== request.sessionId ||
           current.generation !== request.origin.generation || current.createdAt !== request.origin.createdAt ||
           current.sourceFingerprint !== request.origin.sourceFingerprint) return null;
+      // A status-only save must not discard this incarnation's optimistic UI
+      // view, nor use that view as the durable delta/full-write baseline.
+      const cached = request.patch.terminalStatusOnly
+        ? cachedSessionRecord(request.workspaceId, request.sessionId) : null;
+      const optimistic = cached && !cached.deletedAt && cached.id === current.id &&
+        cached.workspaceId === current.workspaceId && cached.generation === current.generation &&
+        cached.createdAt === current.createdAt && cached.sourceFingerprint === current.sourceFingerprint
+        ? cached : null;
       rememberSessionRecord(current);
       let nextPatch = request.patch;
       if (request.reconciliation) {
@@ -1797,8 +1805,18 @@ export const historyStore: HistoryStore = {
           } : {}) };
         }
       }
-      const record = await updateSessionInternal(request.workspaceId, request.sessionId, nextPatch);
-      return { record, messages: nextPatch.messages ?? [] };
+      try {
+        const record = await updateSessionInternal(request.workspaceId, request.sessionId, nextPatch);
+        if (optimistic) rememberSessionRecord({
+          ...optimistic,
+          updatedAt: nextPatch.preserveUpdatedAt ? optimistic.updatedAt : record.updatedAt,
+          ...(nextPatch.meta ? { meta: { ...(optimistic.meta ?? {}), ...nextPatch.meta } } : {}),
+        });
+        return { record, messages: nextPatch.messages ?? [] };
+      } catch (error) {
+        if (optimistic) rememberSessionRecord(optimistic);
+        throw error;
+      }
     }, payload, JSON.stringify([workspaceId, sessionId]), undefined, true, options?.terminal);
   },
 

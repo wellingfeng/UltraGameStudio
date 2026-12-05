@@ -26,6 +26,8 @@
  *   high / xhigh / max（`dsh-llm-pi-ai` 的 `reasoningEfforts` 键必须落在其中）
  */
 import type { TranslationKey } from '@/lib/i18n';
+import { agyVariantLevels } from '@/lib/agyModelCatalog';
+import { GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY, getCachedModels } from '@/lib/modelLists';
 
 export interface ThinkingLevelOption {
   /** 展示与选择用的档位 id（原生拼写）。 */
@@ -42,6 +44,7 @@ export interface ThinkingLevelOption {
 export type ThinkingWireChannel =
   | 'cli-claude-effort'
   | 'cli-codex-effort'
+  | 'cli-agy-effort'
   | 'dsh-deepseek-native'
   | 'dsh-pi-ai'
   | 'http-openai'
@@ -55,6 +58,9 @@ export interface ThinkingLevelSource {
   baseUrl?: string;
   /** 传输方式（GatewayTransport）；缺省按 `'cli'` 处理。 */
   transport?: string;
+  /** 渠道是 Google 账号（Antigravity CLI）登录态：档位通过目录匹配转成
+   * `--model <base>-<level>` 下发，不走 `--effort` 类参数。 */
+  googleAccount?: boolean;
   /** 用户显式声明的档位列表（覆盖模型族判定）。 */
   declaredLevels?: readonly string[];
   /** 用户显式声明的档位 → wire 拼写。 */
@@ -279,6 +285,11 @@ export function resolveThinkingChannel(source: ThinkingLevelSource): ThinkingWir
       return 'cli-claude-effort';
     case 'codex':
       return 'cli-codex-effort';
+    case 'gemini':
+      // Google 账号（Antigravity CLI）通道：gemini / claude / gpt 模型共用
+      // 一条 CLI，档位靠「目录匹配」拼进 `--model`（如 claude-opus-5-5-high）。
+      if (source.googleAccount) return 'cli-agy-effort';
+      return null;
     case 'deepseek-harness':
       // CLI 子进程通道：官方端点走 dsh native 适配器，其余端点走 pi-ai
       // 通用兼容路由（UGS 在 overlap 层按同一判据切换）。
@@ -324,6 +335,17 @@ export function thinkingLevelOptions(source: ThinkingLevelSource): ThinkingLevel
   // 忽略该档，而在这里收缩只会让用户平白少一个可用档位。
   if (channel === 'cli-claude-effort' || channel === 'cli-codex-effort') {
     return fallbackLevels(channel).map((id) => makeOption(id, id));
+  }
+
+  // agy（Google 账号）通道：可选档位 = 模型目录里该基础模型真实存在的
+  // 后缀变体（如 claude-opus-5-5 有 low / medium / high）。无变体的模型
+  // （如编排器）不渲染选择器；目录未缓存时同样不给档位，避免虚构 id。
+  if (channel === 'cli-agy-effort') {
+    const variants = agyVariantLevels(
+      source.model,
+      getCachedModels(GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY)?.models ?? [],
+    );
+    return variants.map((id) => makeOption(id, id));
   }
 
   // 明确不推理的模型：给档位只会得到 400，整体不渲染。
@@ -386,6 +408,8 @@ export function thinkingDefault(source: ThinkingLevelSource): ThinkingDefault {
     }
     case 'cli-codex-effort':
       return { level: null, hintKey: 'dock.thinkingDefaultCodex' };
+    case 'cli-agy-effort':
+      return { level: null, hintKey: 'dock.thinkingDefaultAgy' };
     case 'dsh-deepseek-native':
       return { level: null, hintKey: 'dock.thinkingDefaultDeepseek' };
     case 'dsh-pi-ai':

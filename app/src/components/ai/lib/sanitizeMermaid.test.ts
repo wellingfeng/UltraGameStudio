@@ -55,4 +55,37 @@ describe('sanitizeMermaid', () => {
       ].join('\n'),
     );
   });
+
+  it('preserves already-quoted labels containing brackets or parens like DirectionalLights[0]', () => {
+    const src = [
+      'flowchart TD',
+      '  F2["过滤规则 ShadowRendering.cpp:2909-2921\\n仅取 DirectionalLights[0] 中\\nbUseHalfViewShadow && bAllocated 的阴影"]',
+      '  P2("ShadowProjectionPS (bit 0)")',
+      '  B2{"obj{k:v}"}',
+      '  S1["arr[0] and arr[1]"]',
+    ].join('\n');
+    expect(sanitizeMermaid(src)).toBe(src);
+  });
+
+  it('quotes unquoted labels containing balanced nested brackets or parens', () => {
+    const src = [
+      'flowchart TD',
+      '  F2[仅取 DirectionalLights[0] 中的阴影]',
+      '  P1(ShadowProjectionPS (bit 0) 输出)',
+      '  S1[[subroutine arr[0]]]',
+    ].join('\n');
+    expect(sanitizeMermaid(src)).toBe(
+      [
+        'flowchart TD',
+        '  F2["仅取 DirectionalLights[0] 中的阴影"]',
+        '  P1("ShadowProjectionPS (bit 0) 输出")',
+        '  S1[["subroutine arr[0]"]]',
+      ].join('\n'),
+    );
+  });
+
+  it('escapes multiple quoted segments inside an unquoted label', () => {
+    const out = sanitizeMermaid('flowchart TD\n  A["foo" + "bar"]');
+    expect(out).toBe('flowchart TD\n  A["#quot;foo#quot; + #quot;bar#quot;"]');
+  });
 });

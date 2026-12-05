@@ -206,23 +206,12 @@ impl ToolRound {
         protocol: ChatProtocol,
         text: String,
         project: &project::Project,
-        mut calls_left: usize,
-        remaining: &mut usize,
     ) -> Vec<Value> {
-        let mut execute_call = |name: &str, input: Value| {
-            let result = if calls_left == 0 {
-                Err("项目工具调用次数已达本轮上限，此调用未执行".into())
-            } else if *remaining == 0 {
-                Err("项目读取结果已达本轮上限，请根据已有结果回答".into())
-            } else {
-                calls_left -= 1;
-                project::run(project, name, input)
-            };
-            match result {
+        let execute_call = |name: &str, input: Value| {
+            match project::run(project, name, input) {
                 Ok(value) => {
                     let wire = value.to_string();
-                    if wire.len() <= (*remaining).min(24_000) {
-                        *remaining -= wire.len();
+                    if wire.len() <= 24_000 {
                         (wire, false)
                     } else {
                         ("工具输出过大，请缩小目录或行号范围".into(), true)

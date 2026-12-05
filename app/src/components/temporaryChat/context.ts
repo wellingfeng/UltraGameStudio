@@ -3,11 +3,11 @@ import { PDF_DOCUMENT_OPTIONS } from '@/lib/pdfAssets'; // Moon Add
 import { displayFileRefPath, type FileRef } from '@/components/ai/lib/filePath';
 import { previewLocalFile, previewOfficeDocument, readImageThumbnail } from '@/lib/tauri';
 import { extractSessionFiles } from '@/lib/sessionFiles';
-import { useFilePreviewTabs, filePreviewScope } from '@/store/filePreviewTabs';
+import { useFilePreviewTabs, normalizePreviewPath } from '@/store/filePreviewTabs';
 
 export type ChatContext = { label: string; text: string; image?: { mime: string; base64: string }; note?: string };
 // live: reload before every send so the reference tracks content that keeps changing (e.g. a running session).
-export type ContextSource = { label: string; key?: string; live?: boolean; load: () => Promise<ChatContext | undefined> };
+export type ContextSource = { label: string; key?: string; cwd?: string; live?: boolean; load: () => Promise<ChatContext | undefined> };
 export const SOURCE_CHANGED_EVENT = 'ugs:temporary-chat-source-changed';
 const visibleSources = new Map<symbol, ContextSource>();
 export function registerVisibleSource(source: ContextSource): () => void {
@@ -22,8 +22,8 @@ function limited(text: string): { text: string; note?: string } {
 }
 
 export function fileSource(ref: FileRef, cwd?: string): ContextSource {
-  const path = filePreviewScope(displayFileRefPath(ref, cwd));
-  return { label: ref.basename, key: JSON.stringify(['file', path]), load: async () => {
+  const path = normalizePreviewPath(displayFileRefPath(ref, cwd));
+  return { label: ref.basename, key: JSON.stringify(['file', path]), cwd, load: async () => {
     const file = await previewLocalFile(ref.path, { cwd });
     const prefix = `文件：${file.path}\n`;
     if (file.kind === 'image') {
@@ -82,9 +82,8 @@ export async function currentSource(): Promise<ContextSource | undefined> {
   const latestVisible = Array.from(visibleSources.values()).at(-1);
   if (latestVisible) return latestVisible;
   const state = useStore.getState();
-  const scope = filePreviewScope(state.composer.workspace);
   const previews = useFilePreviewTabs.getState();
-  const tab = previews.tabs.find(item => item.scope === scope && item.id === previews.activeByScope[scope]);
+  const tab = previews.tabs.find(item => item.id === previews.activeId);
   if (tab) return fileSource(tab.ref, tab.cwd);
   if (!state.activeSessionId) return { label: '随手聊', key: JSON.stringify(['unscoped']), load: async () => undefined };
   return sessionSource(state.activeSessionId, state.composer.workspace);
@@ -92,7 +91,7 @@ export async function currentSource(): Promise<ContextSource | undefined> {
 
 // Reads the store at load time so each send sees the latest transcript; long sessions keep the newest part.
 export function sessionSource(sessionId: string, workspace: string): ContextSource {
-  return { label: '当前会话', live: true, key: JSON.stringify(['session', filePreviewScope(workspace), sessionId]), load: async () => {
+  return { label: '当前会话', live: true, key: JSON.stringify(['session', normalizePreviewPath(workspace), sessionId]), cwd: workspace, load: async () => {
     const { useStore } = await import('@/store/useStore');
     const state = useStore.getState();
     if (state.activeSessionId !== sessionId) throw new Error('会话已切换，请重新打开随手聊');

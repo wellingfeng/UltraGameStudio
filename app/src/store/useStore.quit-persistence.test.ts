@@ -70,8 +70,8 @@ it('quit retries an undurable terminal status before finishing', async () => {
   const id = `quit-status-${Date.now()}`;
   await historyStore.createSession({ workspaceId: '__default__', id, isWorkflow: false,
     title: '状态恢复', meta: { runStatus: 'interrupted' } });
-  const original = historyStore.updateSession.bind(historyStore);
-  const write = vi.spyOn(historyStore, 'updateSession')
+  const original = historyStore.updateSessionIfGeneration.bind(historyStore);
+  const write = vi.spyOn(historyStore, 'updateSessionIfGeneration')
     .mockRejectedValueOnce(new Error('状态暂时写入失败'))
     .mockImplementation(original);
   const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -92,7 +92,7 @@ it('does not accept quit while the latest terminal status still cannot be saved'
   const id = `quit-status-failure-${Date.now()}`;
   await historyStore.createSession({ workspaceId: '__default__', id, isWorkflow: false,
     title: '状态未保存', meta: { runStatus: 'interrupted' } });
-  const write = vi.spyOn(historyStore, 'updateSession').mockRejectedValue(new Error('状态持续写入失败'));
+  const write = vi.spyOn(historyStore, 'updateSessionIfGeneration').mockRejectedValue(new Error('状态持续写入失败'));
   const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
   try {
     syncAndPersistSessionRunStatus({ workspaceId: '__default__', sessionId: id }, 'success');

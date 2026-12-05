@@ -4,7 +4,6 @@ import type { LocalFilePreview } from '@/lib/tauri';
 
 export interface FilePreviewTab {
   id: string;
-  scope: string;
   ref: FileRef;
   cwd?: string;
   previewFile: (path: string, opts?: { cwd?: string }) => Promise<LocalFilePreview>;
@@ -12,14 +11,13 @@ export interface FilePreviewTab {
   canOpenExternally: boolean;
 }
 
-export function filePreviewScope(workspace: string): string {
-  const normalized = workspace.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+export function normalizePreviewPath(path: string): string {
+  const normalized = path.trim().replace(/\\/g, '/').replace(/\/+$/, '');
   return /^[A-Za-z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 
 export interface BrowserPreviewTab {
   id: string;
-  scope: string;
   expanded: boolean;
   url?: string;
   title?: string;
@@ -47,22 +45,23 @@ export function browserTabLabel(tab: BrowserPreviewTab): string {
 
 interface FilePreviewTabsState {
   tabs: FilePreviewTab[];
-  activeByScope: Record<string, string | null>;
+  activeId: string | null;
   browserTabs: BrowserPreviewTab[];
-  chatOpenByScope: Record<string, boolean>;
-  setPreviewChatOpen: (scope: string, open: boolean) => void;
+  chatOpen: boolean;
+  setPreviewChatOpen: (open: boolean) => void;
   open: (tab: Omit<FilePreviewTab, 'id'>) => void;
-  openBrowser: (scope: string) => void;
+  openBrowser: () => void;
+  reattachBrowser: (tab: { url?: string; title?: string; file?: FileRef }) => void;
   openBrowserFiles: (id: string, paths: string[], newTabIfOccupied?: boolean) => void;
   setBrowserLocation: (id: string, url: string, clearFile?: boolean) => void;
   setBrowserTitle: (id: string, title: string) => void;
   closeBrowser: (id: string) => void;
   setBrowserExpanded: (id: string, expanded: boolean) => void;
-  select: (scope: string, id: string | null) => void;
+  select: (id: string | null) => void;
   close: (id: string) => void;
 }
 
-// Reader tabs are UI state, independent of conversation/history/model context.
+// Preview tabs and selection are shared across workspaces and conversations.
 let browserSequence = 0;
 function newBrowserId(): string {
   return `${Date.now().toString(36)}-${++browserSequence}`;
@@ -70,27 +69,37 @@ function newBrowserId(): string {
 
 export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
   tabs: [],
-  activeByScope: {},
+  activeId: null,
   browserTabs: [],
-  chatOpenByScope: {},
-  setPreviewChatOpen: (scope, open) => set((state) => ({ chatOpenByScope: { ...state.chatOpenByScope, [scope]: open } })),
+  chatOpen: false,
+  setPreviewChatOpen: (chatOpen) => set({ chatOpen }),
   open: (tab) => set((state) => {
-    const path = filePreviewScope(displayFileRefPath(tab.ref, tab.cwd));
-    const id = JSON.stringify([tab.scope, path]);
+    const path = normalizePreviewPath(displayFileRefPath(tab.ref, tab.cwd));
+    const id = JSON.stringify(['file', path]);
     const next = { ...tab, id };
     return {
       tabs: state.tabs.some((item) => item.id === id)
         ? state.tabs.map((item) => item.id === id ? next : item)
         : [...state.tabs, next],
-      activeByScope: { ...state.activeByScope, [tab.scope]: id },
+      activeId: id,
     };
   }),
-  openBrowser: (scope) => set((state) => {
+  openBrowser: () => set((state) => {
     const id = newBrowserId();
     return {
-      browserTabs: [...state.browserTabs.map((tab) => tab.scope === scope ? { ...tab, expanded: true } : tab),
-        { id, scope, expanded: true }],
-      activeByScope: { ...state.activeByScope, [scope]: id },
+      browserTabs: [...state.browserTabs.map((tab) => tab.expanded ? tab : { ...tab, expanded: true }),
+        { id, expanded: true }],
+      activeId: id,
+    };
+  }),
+  reattachBrowser: (tab) => set((state) => {
+    const id = newBrowserId();
+    return {
+      browserTabs: [
+        ...state.browserTabs.map((item) => item.expanded ? item : { ...item, expanded: true }),
+        { id, expanded: true, url: tab.url, title: tab.title, file: tab.file },
+      ],
+      activeId: id,
     };
   }),
   openBrowserFiles: (id, paths, newTabIfOccupied = true) => set((state) => {
@@ -101,16 +110,14 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
     });
     if (!target || files.length === 0) return state;
 
-    const { scope } = target;
     const reuse = !newTabIfOccupied || (!target.url && !target.file);
-    const added = files.slice(reuse ? 1 : 0).map((file) => ({ id: newBrowserId(), scope, expanded: true, file }));
-    const selected = added.at(-1)?.id ?? (target.expanded ? id : state.activeByScope[scope] ?? null);
+    const added = files.slice(reuse ? 1 : 0).map((file) => ({ id: newBrowserId(), expanded: true, file }));
     return {
       browserTabs: [...state.browserTabs.map((tab) => {
         if (reuse && tab.id === id) tab = { ...tab, file: files[0], url: undefined, title: undefined };
-        return added.length > 0 && tab.scope === scope && !tab.expanded ? { ...tab, expanded: true } : tab;
+        return added.length > 0 && !tab.expanded ? { ...tab, expanded: true } : tab;
       }), ...added],
-      activeByScope: { ...state.activeByScope, [scope]: selected },
+      activeId: added.at(-1)?.id ?? (target.expanded ? id : state.activeId),
     };
   }),
   setBrowserLocation: (id, url, clearFile = false) => set((state) => {
@@ -126,43 +133,31 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
     return { browserTabs: state.browserTabs.map((item) => item.id === id ? { ...item, title: normalized } : item) };
   }),
   closeBrowser: (id) => set((state) => {
-    const tab = state.browserTabs.find((item) => item.id === id);
-    if (!tab) return state;
+    if (!state.browserTabs.some((item) => item.id === id)) return state;
     const browserTabs = state.browserTabs.filter((item) => item.id !== id);
-    const next = [...browserTabs].reverse().find((item) => item.scope === tab.scope && item.expanded);
+    const next = [...browserTabs].reverse().find((item) => item.expanded);
     return {
       browserTabs,
-      chatOpenByScope: !browserTabs.some((item) => item.scope === tab.scope && item.expanded) && !state.tabs.some((item) => item.scope === tab.scope)
-        ? { ...state.chatOpenByScope, [tab.scope]: false } : state.chatOpenByScope,
-      activeByScope: state.activeByScope[tab.scope] === id
-        ? { ...state.activeByScope, [tab.scope]: next?.id ?? null }
-        : state.activeByScope,
+      chatOpen: state.chatOpen && Boolean(state.tabs.length || next),
+      activeId: state.activeId === id ? next?.id ?? null : state.activeId,
     };
   }),
   setBrowserExpanded: (id, expanded) => set((state) => {
-    const target = state.browserTabs.find((item) => item.id === id);
-    if (!target) return state;
+    if (!state.browserTabs.some((item) => item.id === id)) return state;
     return {
       browserTabs: state.browserTabs.map((tab) => tab.id === id ? { ...tab, expanded }
-        : !expanded && tab.scope === target.scope && !tab.expanded ? { ...tab, expanded: true } : tab),
-      activeByScope: { ...state.activeByScope, [target.scope]: expanded ? id
-        : state.activeByScope[target.scope] === id ? null : state.activeByScope[target.scope] },
+        : !expanded && !tab.expanded ? { ...tab, expanded: true } : tab),
+      activeId: expanded ? id : state.activeId === id ? null : state.activeId,
     };
   }),
-  select: (scope, id) => set((state) => ({
-    activeByScope: { ...state.activeByScope, [scope]: id },
-  })),
+  select: (activeId) => set({ activeId }),
   close: (id) => set((state) => {
-    const tab = state.tabs.find((item) => item.id === id);
-    if (!tab) return state;
+    if (!state.tabs.some((item) => item.id === id)) return state;
     const tabs = state.tabs.filter((item) => item.id !== id);
     return {
       tabs,
-      chatOpenByScope: !tabs.some((item) => item.scope === tab.scope) && !state.browserTabs.some((item) => item.scope === tab.scope && item.expanded)
-        ? { ...state.chatOpenByScope, [tab.scope]: false } : state.chatOpenByScope,
-      activeByScope: state.activeByScope[tab.scope] === id
-        ? { ...state.activeByScope, [tab.scope]: null }
-        : state.activeByScope,
+      chatOpen: state.chatOpen && (tabs.length > 0 || state.browserTabs.some((item) => item.expanded)),
+      activeId: state.activeId === id ? null : state.activeId,
     };
   }),
 }));

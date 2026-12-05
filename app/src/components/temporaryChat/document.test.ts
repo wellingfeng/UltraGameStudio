@@ -6,7 +6,7 @@ let frame: HTMLIFrameElement | undefined;
 afterEach(() => { frame?.remove(); frame = undefined; vi.restoreAllMocks(); });
 
 function mount() {
-  const html = temporaryChatDocument({ fileTab: true });
+  const html = temporaryChatDocument({ fileTab: true, pasteImages: true });
   frame = document.createElement('iframe'); document.body.append(frame);
   const win = frame.contentWindow! as Window & typeof globalThis;
   const doc = win.document;
@@ -20,6 +20,81 @@ function mount() {
   const publish = (next: unknown) => receive({ source: parent, data: { scope: 'ugs-temporary-chat', type: 'state', state: next } });
   return { doc, win, post, publish, receive, parent };
 }
+
+it('保存剪贴板截图后把路径插入选区，普通文字仍可直接粘贴', () => {
+  const { doc, win, post, publish, receive, parent } = mount();
+  const input = doc.querySelector('textarea')!;
+  const send = doc.querySelector<HTMLButtonElement>('#send')!;
+  publish({ models: [{ label: '模型' }], selected: 0, turns: [], sessions: [], sessionId: 'first' });
+  const image = new win.File(['image'], 'screenshot.png', { type: 'image/png' });
+  const textPaste = new win.Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(textPaste, 'clipboardData', { value: { items: [{ kind: 'string', type: 'text/plain' }], files: [] } });
+  expect(input.dispatchEvent(textPaste)).toBe(true);
+
+  input.value = '看这张截图';
+  input.setSelectionRange(1, 5);
+  const imagePaste = new win.Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(imagePaste, 'clipboardData', { value: {
+    items: [{ kind: 'file', type: 'image/png', getAsFile: () => image }], files: [image],
+  } });
+  expect(input.dispatchEvent(imagePaste)).toBe(false);
+  const action = post.mock.lastCall?.[0];
+  expect(action).toMatchObject({ type: 'paste-images', files: [image] });
+  expect(send.disabled).toBe(true);
+
+  const path = 'E:\\Game Project\\.ultragamestudio\\clipboard-images\\shot.png';
+  receive({ source: parent, data: { scope: 'ugs-temporary-chat', type: 'paste-result', id: action.id, paths: [path], error: '' } });
+  expect(input.value).toBe('看`' + path + '`');
+  expect(input.selectionStart).toBe(input.value.length);
+  expect(send.disabled).toBe(false);
+  send.click();
+  expect(post.mock.lastCall?.[0]).toMatchObject({ type: 'send', text: input.value });
+});
+
+it('缩放工具条与 Ctrl 滚轮同步，并在上限和下限禁用对应按钮', () => {
+  const { doc, win } = mount();
+  const wheel = (target: Element, deltaY: number, ctrlKey: boolean, deltaMode = 0) => target.dispatchEvent(
+    new win.WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey, deltaY, deltaMode }),
+  );
+  const main = doc.querySelector('main')!;
+  const input = doc.querySelector('textarea')!;
+  const percent = doc.querySelector<HTMLOutputElement>('#zoom-percent')!;
+  const zoomIn = doc.querySelector<HTMLButtonElement>('#zoom-in')!;
+  const zoomOut = doc.querySelector<HTMLButtonElement>('#zoom-out')!;
+  const reset = doc.querySelector<HTMLButtonElement>('#zoom-reset')!;
+  const zoom = () => doc.documentElement.style.getPropertyValue('--chat-zoom');
+
+  expect(percent.value).toBe('100%');
+  expect(wheel(main, -100, false)).toBe(true);
+  expect(zoom()).toBe('');
+  zoomIn.click();
+  expect(zoom()).toBe('1.2');
+  expect(percent.value).toBe('120%');
+  reset.click();
+  expect(zoom()).toBe('1');
+  expect(percent.value).toBe('100%');
+
+  expect(wheel(main, -100, true)).toBe(false);
+  expect(Number(zoom())).toBeCloseTo(Math.exp(0.2));
+  expect(percent.value).toBe('122%');
+  zoomOut.click();
+  expect(Number(zoom())).toBeCloseTo(Math.exp(0.2) / 1.2);
+  expect(percent.value).toBe('102%');
+  expect(wheel(input, -1000, true)).toBe(false);
+  expect(zoom()).toBe('4');
+  expect(percent.value).toBe('400%');
+  expect(zoomIn.disabled).toBe(true);
+  expect(zoomOut.disabled).toBe(false);
+  expect(wheel(main, 100, true, 1)).toBe(false);
+  expect(zoom()).toBe('0.25');
+  expect(percent.value).toBe('25%');
+  expect(zoomOut.disabled).toBe(true);
+  expect(zoomIn.disabled).toBe(false);
+  reset.click();
+  expect(zoom()).toBe('1');
+  expect(percent.value).toBe('100%');
+  expect(zoomOut.disabled).toBe(false);
+});
 
 it('默认用 Ctrl+Enter 发送，更新快捷键时保留草稿并避开输入法确认键', () => {
   const { doc, win, post, publish, receive, parent } = mount();

@@ -8,7 +8,7 @@ import {
   getFreeChannelModelOverride,
   type FreeChannel,
 } from '@/lib/freeChannels';
-import { listGeminiAccountModels, listLocalModels, listRemoteModels, tauriAvailable } from '@/lib/tauri';
+import { listGeminiAccountCatalog, listLocalModels, listRemoteModels, tauriAvailable } from '@/lib/tauri';
 import { readSettingsRaw, writeSettingsRaw } from '@/lib/generationSettingsStore';
 
 const MODEL_LIST_CACHE_STORAGE = 'ugs_model_list_cache_v1';
@@ -100,6 +100,24 @@ function saveCachedModels(key: string, models: string[]): CachedModelList {
 export function getCachedModels(key: string): CachedModelList | null {
   const cached = readCache()[key];
   return cached && cached.models.length > 0 ? cached : null;
+}
+
+/**
+ * 结构化目录里的官方展示名（`agy models` 第二列），按缓存键登记。只做
+ * 展示增强：进程内内存态，不持久化，查不到时调用方回退为自行美化 id。
+ */
+const modelLabelRegistry = new Map<string, Map<string, string>>();
+
+export function cachedModelLabels(key: string): Map<string, string> {
+  return modelLabelRegistry.get(key) ?? new Map();
+}
+
+function registerModelLabels(key: string, labels: Map<string, string>): void {
+  if (labels.size === 0) {
+    modelLabelRegistry.delete(key);
+    return;
+  }
+  modelLabelRegistry.set(key, labels);
 }
 
 export function addCachedModel(key: string, model: string): CachedModelList | null {
@@ -366,13 +384,16 @@ function modelListUrls(
 }
 
 export function providerModelCacheKey(provider: ProviderModelSource): string {
-  if (usesGeminiGoogleAccount(provider)) return 'provider:gemini:google-account';
+  if (usesGeminiGoogleAccount(provider)) return GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY;
   return [
     'provider',
     provider.kind,
     stripTrailingSlash(providerDefaultBaseUrl(provider)).toLowerCase(),
   ].join(':');
 }
+
+/** Google 账号（Antigravity CLI）渠道的模型列表缓存键。 */
+export const GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY = 'provider:gemini:google-account';
 
 export function freeChannelModelCacheKey(channelId: string): string {
   return `free:${channelId}`;
@@ -520,7 +541,15 @@ export async function refreshProviderModels(
 
   try {
     const fetched = googleAccount
-      ? await listGeminiAccountModels()
+      ? await listGeminiAccountCatalog().then((catalog) => {
+          // Google 账号（Antigravity CLI）走结构化目录：id 之外还带官方
+          // 展示名与 family/baseModel/effort 推导，供下拉分组与档位折叠。
+          registerModelLabels(
+            cacheKey,
+            new Map(catalog.map((entry) => [entry.id, entry.label])),
+          );
+          return catalog.map((entry) => entry.id);
+        })
       : (await listRemoteModels({
           urls,
           apiKey: provider.apiKey,

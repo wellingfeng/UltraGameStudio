@@ -40,9 +40,9 @@ function localBrowserPath(address: string): string | null {
   }
 }
 
-export default function BrowserPane({ browserId, onClose, expanded, visible = true, onExpandedChange, scope = '', file, projectDragging = false }: {
-  browserId: string; onClose: () => void; expanded: boolean; visible?: boolean; onExpandedChange: (expanded: boolean) => void; scope?: string;
-  file?: BrowserPreviewTab['file']; projectDragging?: boolean;
+export default function BrowserPane({ browserId, onClose, expanded, visible = true, onExpandedChange, file, initialUrl, hideExpandToggle = false, projectDragging = false }: {
+  browserId: string; onClose: () => void; expanded: boolean; visible?: boolean; onExpandedChange: (expanded: boolean) => void;
+  file?: BrowserPreviewTab['file']; initialUrl?: string; hideExpandToggle?: boolean; projectDragging?: boolean;
 }) {
   const desktop = tauriAvailable();
   const { width, onResizeStart } = useResizableWidth({ storageKey: 'floatingBrowserWidth', defaultWidth: 600, min: 320, max: 1200, edge: 'left' });
@@ -59,7 +59,7 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
   const showNative = visible && !file && !projectDragging;
   const hasContent = !!(file || pageUrl);
   const source = () => file ? fileSource(file) : browserSource(pageUrl, browserId);
-  const chatOpen = useFilePreviewTabs((state) => !!state.chatOpenByScope[scope]);
+  const chatOpen = useFilePreviewTabs((state) => state.chatOpen);
   const setChatOpen = useFilePreviewTabs((state) => state.setPreviewChatOpen);
   const [chatStarted, setChatStarted] = useState(false);
   const { width: chatWidth, resize: resizeChat } = usePreviewChatWidth();
@@ -110,6 +110,13 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
       if (latest && !disposed.current) await invoke('floating_browser_bounds', { browserId, bounds: latest });
     });
   }, [bounds, browserId, desktop, enqueue]);
+
+  const initialNavigated = useRef(false);
+  useEffect(() => {
+    if (initialNavigated.current || file || !initialUrl?.trim()) return;
+    initialNavigated.current = true;
+    navigate(initialUrl);
+  }, [file, initialUrl, navigate]);
 
   useEffect(() => {
     disposed.current = false;
@@ -213,7 +220,7 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
   };
 
   const floatingTools = <PreviewFloatingTools label={file ? '针对当前文件随手聊' : '针对当前网页随手聊'} source={source} disabled={!hasContent}
-    onOpen={expanded ? () => setChatOpen(scope, true) : undefined} />;
+    onOpen={expanded ? () => setChatOpen(true) : undefined} />;
 
   return <aside id={`ugs-floating-browser-${browserId}`} className={`ugs-browser-pane${expanded ? ' ugs-browser-pane-expanded' : ''}`} data-ugs-browser-panel={browserId} data-expanded={expanded} hidden={!visible}
     onDragOver={acceptProjectDrag} onDrop={dropProjectFiles}
@@ -221,8 +228,10 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
     {!expanded && <div className="ugs-browser-resize" title="拖动调整宽度" onMouseDown={onResizeStart} />}
     <div className="ugs-browser-heading"><Globe2 size={14} /><span>浏览器</span>
       {desktop && <div className="ugs-browser-floating-tools-slot">{floatingTools}</div>}
-      <button type="button" title={expanded ? '还原到侧栏' : '在信息流区域打开'} aria-label={expanded ? '还原到侧栏' : '在信息流区域打开'}
-        onClick={() => onExpandedChange(!expanded)}>{expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>
+      {!hideExpandToggle && (
+        <button type="button" title={expanded ? '还原到侧栏' : '在信息流区域打开'} aria-label={expanded ? '还原到侧栏' : '在信息流区域打开'}
+          onClick={() => onExpandedChange(!expanded)}>{expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>
+      )}
       <button type="button" title={file ? '用系统默认程序打开' : '用系统浏览器打开'} aria-label={file ? '用系统默认程序打开' : '用系统浏览器打开'} disabled={!hasContent}
         onClick={() => { void openInSystem(); }}><ExternalLink size={14} /></button>
       <button type="button" title="关闭浏览器" aria-label="关闭浏览器" onClick={onClose}><X size={15} /></button>
@@ -256,7 +265,7 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
         <PreviewChatResizeHandle onResize={resizeChat} />
         <div className="ugs-preview-chat-heading">
           <span className="ugs-preview-chat-mark" aria-hidden="true">✦</span><span>随手聊</span>
-          <button type="button" aria-label={file ? '关闭文件随手聊' : '关闭网页随手聊'} title="关闭随手聊" onClick={() => setChatOpen(scope, false)}><X size={15} /></button>
+          <button type="button" aria-label={file ? '关闭文件随手聊' : '关闭网页随手聊'} title="关闭随手聊" onClick={() => setChatOpen(false)}><X size={15} /></button>
         </div>
         <TemporaryChatFrame source={source()} title={file ? '文件随手聊' : '网页随手聊'} fileTab updateSource />
       </section>}

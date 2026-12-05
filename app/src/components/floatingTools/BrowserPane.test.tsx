@@ -34,7 +34,7 @@ describe('浏览器面板操作', () => {
     localStorage.removeItem('ultragamestudio.previewChatWidth.v1');
     mocks.invoke.mockReset(); mocks.openExternal.mockClear(); mocks.listeners.clear();
     mocks.invoke.mockImplementation(async (command) => command === 'temporary_chat_models' ? [] : command === 'floating_browser_page_context' ? { url: 'https://example.com/path', title: '测试网页', text: '测试正文' } : undefined);
-    useFilePreviewTabs.setState({ tabs: [], activeByScope: {}, browserTabs: [], chatOpenByScope: {} });
+    useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState());
     resizeCallbacks = new Map();
     vi.stubGlobal('ResizeObserver', class {
       constructor(private callback: () => void) {}
@@ -46,7 +46,7 @@ describe('浏览器面板操作', () => {
       const [expanded, setExpanded] = useState(false);
       const [visible, setVisible] = useState(true);
       const [second, setSecond] = useState(false);
-      return <><FilePreviewTabs scope="test"><span>会话</span></FilePreviewTabs><MainFilePreview scope="test" /><button aria-label="添加第二个面板" onClick={() => setSecond(true)} /><button aria-label="切换网页可见性" onClick={() => setVisible(!visible)} />
+      return <><FilePreviewTabs><span>会话</span></FilePreviewTabs><MainFilePreview /><button aria-label="添加第二个面板" onClick={() => setSecond(true)} /><button aria-label="切换网页可见性" onClick={() => setVisible(!visible)} />
         <BrowserPane browserId="first-1" expanded={expanded} visible={visible} onExpandedChange={setExpanded} onClose={() => {}} />
         {second && <BrowserPane browserId="second-2" expanded visible onExpandedChange={() => {}} onClose={() => {}} />}</>;
     }
@@ -137,11 +137,11 @@ describe('浏览器面板操作', () => {
 
     await act(async () => {
       useFilePreviewTabs.getState().open({
-        scope: 'test', ref: { path: 'one.md', basename: 'one.md' }, cwd: 'E:/Game',
+        ref: { path: 'one.md', basename: 'one.md' }, cwd: 'E:/Game',
         previewFile: async () => ({ path: 'one.md', fileName: 'one.md', kind: 'text', mime: 'text/markdown', text: '', sizeBytes: 0, truncated: false, base64: null }),
         diffEnabled: false, canOpenExternally: false,
       });
-      useFilePreviewTabs.getState().setPreviewChatOpen('test', true);
+      useFilePreviewTabs.getState().setPreviewChatOpen(true);
     });
     const fileChat = host.querySelector<HTMLElement>('.ugs-main-file-preview-content:not([hidden]) .ugs-preview-chat')!;
     expect(fileChat.style.getPropertyValue('--ugs-preview-chat-width')).toBe('510px');
@@ -211,10 +211,10 @@ describe('浏览器面板操作', () => {
   it('网页标题随页面变化并与其他浏览器标签隔离', async () => {
     await act(async () => useFilePreviewTabs.setState({
       browserTabs: [
-        { id: 'first-1', scope: 'test', expanded: true },
-        { id: 'second-2', scope: 'test', expanded: true },
+        { id: 'first-1', expanded: true },
+        { id: 'second-2', expanded: true },
       ],
-      activeByScope: { test: 'first-1' },
+      activeId: 'first-1',
     }));
     await click('添加第二个面板');
     await location('file:///E:/notes/a%20b.html');

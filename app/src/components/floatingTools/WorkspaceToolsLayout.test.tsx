@@ -5,18 +5,17 @@ import { MainSurfaceProvider, useMainSurface } from '@/components/MainSurface';
 import { TitleBarContent, TitleBarLayout } from '@/components/TitleBar';
 import { PROJECT_RIGHT_PANEL_VISIBILITY_EVENT, CLOSE_PROJECT_RIGHT_PANEL_EVENT } from '@/panels/projectRightPanelEvents';
 import { FilePreviewTabs } from '@/components/ai/FilePreviewTabs';
-import { filePreviewScope, useFilePreviewTabs } from '@/store/filePreviewTabs';
+import { useFilePreviewTabs } from '@/store/filePreviewTabs';
 import { useStore } from '@/store/useStore';
 import BrowserOpenButton from './BrowserOpenButton';
 import WorkspaceToolsLayout from './WorkspaceToolsLayout';
 
-vi.mock('@/components/WorkspaceMainSurface', () => ({ default: () => {
-  const scope = filePreviewScope(useStore((state) => state.composer.workspace));
-  return <div data-ugs-chat-surface><TitleBarContent enabled><header>
-    <FilePreviewTabs scope={scope}><button>测试会话</button></FilePreviewTabs>
-    <div className="ugs-chat-header-actions"><BrowserOpenButton scope={scope} /><button>复制</button></div>
-  </header></TitleBarContent>聊天</div>;
-} }));
+vi.mock('@/components/WorkspaceMainSurface', () => ({ default: () =>
+  <div data-ugs-chat-surface><TitleBarContent enabled><header>
+    <FilePreviewTabs><button>测试会话</button></FilePreviewTabs>
+    <div className="ugs-chat-header-actions"><BrowserOpenButton /><button>复制</button></div>
+  </header></TitleBarContent>聊天</div>
+}));
 vi.mock('./BrowserPane', () => ({ default: ({ onClose, expanded, visible = true, onExpandedChange }: { onClose: () => void; expanded: boolean; visible?: boolean; onExpandedChange: (value: boolean) => void }) => <aside data-ugs-browser-panel data-expanded={expanded} hidden={!visible}><button onClick={() => onExpandedChange(!expanded)}>{expanded ? '还原侧栏' : '放大浏览器'}</button><button onClick={onClose}>关闭浏览器</button></aside> }));
 
 function SurfaceControls() {
@@ -28,14 +27,14 @@ let root: Root;
 let container: HTMLDivElement;
 
 beforeEach(async () => {
-  useFilePreviewTabs.setState({ tabs: [], activeByScope: {}, browserTabs: [] });
+  useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState());
   useStore.setState({ composer: { ...useStore.getState().composer, workspace: 'E:/Game' } });
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
   await act(async () => root.render(<MainSurfaceProvider><TitleBarLayout><WorkspaceToolsLayout /><SurfaceControls /></TitleBarLayout></MainSurfaceProvider>));
 });
-afterEach(async () => { await act(async () => root.unmount()); container.remove(); useFilePreviewTabs.setState({ tabs: [], activeByScope: {}, browserTabs: [] }); });
+afterEach(async () => { await act(async () => root.unmount()); container.remove(); useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState()); });
 
 async function click(selector: string) {
   const button = container.querySelector<HTMLElement>(selector);
@@ -107,17 +106,16 @@ describe('标题栏浏览器入口', () => {
     expect(container.querySelectorAll('[role="tab"][aria-label="浏览器"]')).toHaveLength(2);
   });
 
-  it('切换文件、工作区和其他主界面时隐藏网页，返回后保留原浏览器', async () => {
+  it('跨工作区保留当前浏览器，切换文件或其他主界面时隐藏', async () => {
     await click('[aria-label="打开浏览器"]');
     const pane = container.querySelector<HTMLElement>('[data-ugs-browser-panel]')!;
-    await act(async () => useFilePreviewTabs.getState().open({ scope: 'e:/game', ref: { path: 'one.md', basename: 'one.md' }, previewFile: vi.fn(), diffEnabled: false, canOpenExternally: false }));
+    await act(async () => useFilePreviewTabs.getState().open({ ref: { path: 'one.md', basename: 'one.md' }, previewFile: vi.fn(), diffEnabled: false, canOpenExternally: false }));
     expect(pane.hidden).toBe(true);
     await click('[role="tab"][aria-label="浏览器"]');
     expect(pane.hidden).toBe(false);
     await act(async () => useStore.setState({ composer: { ...useStore.getState().composer, workspace: 'E:/Other' } }));
-    expect(pane.hidden).toBe(true);
-    await act(async () => useStore.setState({ composer: { ...useStore.getState().composer, workspace: 'E:/Game' } }));
     expect(pane.hidden).toBe(false);
+    expect(container.querySelector('[role="tab"][aria-label="浏览器"]')?.getAttribute('aria-selected')).toBe('true');
     await clickText('切换到任务');
     expect(pane.hidden).toBe(true);
     await clickText('切换到会话');
@@ -131,6 +129,8 @@ describe('标题栏浏览器入口', () => {
     await clickText('还原侧栏');
     expect(container.querySelector('[role="tab"][aria-label="浏览器"]')).toBeNull();
     expect(pane.dataset.expanded).toBe('false');
+    expect(pane.hidden).toBe(false);
+    await act(async () => useStore.setState({ composer: { ...useStore.getState().composer, workspace: 'E:/Other' } }));
     expect(pane.hidden).toBe(false);
     await click('[aria-label="打开浏览器"]');
     const panes = container.querySelectorAll<HTMLElement>('[data-ugs-browser-panel]');

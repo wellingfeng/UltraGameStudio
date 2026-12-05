@@ -46,7 +46,8 @@ fn require_main(webview: &Webview) -> Result<(), String> {
     let trusted = matches!(url.origin().ascii_serialization().as_str(),
         "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost")
         || cfg!(debug_assertions) && app_url.as_deref() == Some(url.origin().ascii_serialization().as_str());
-    if webview.label() == "main" && trusted { Ok(()) } else { Err("浏览器接口仅允许主窗口调用".into()) }
+    let allowed = webview.label() == "main" || crate::preview_window::is_preview_window_label(webview.label());
+    if allowed && trusted { Ok(()) } else { Err("浏览器接口仅允许应用窗口调用".into()) }
 }
 
 fn allowed_url(url: &Url, dev_origin: Option<&str>) -> bool {
@@ -95,6 +96,11 @@ pub async fn floating_browser_open(webview: Webview, browser_id: String, url: St
         browser.navigate(url).map_err(|error| error.to_string())?;
         return Ok(());
     }
+    let host_label = webview.label().to_string();
+    let new_window_host = host_label.clone();
+    let title_host = host_label.clone();
+    let load_host = host_label.clone();
+    let drop_host = host_label;
     let new_window_app = app.clone();
     let navigation_origin = origin.clone();
     let new_window_origin = origin.clone();
@@ -105,15 +111,15 @@ pub async fn floating_browser_open(webview: Webview, browser_id: String, url: St
         .on_navigation(move |url| allowed_url(url, navigation_origin.as_deref()))
         .on_new_window(move |url, _| {
             if allowed_url(&url, new_window_origin.as_deref()) {
-                let _ = new_window_app.emit_to("main", "ugs:browser-open-url", BrowserEvent { browser_id: new_window_id.clone(), url: url.to_string() });
+                let _ = new_window_app.emit_to(&new_window_host, "ugs:browser-open-url", BrowserEvent { browser_id: new_window_id.clone(), url: url.to_string() });
             }
             tauri::webview::NewWindowResponse::Deny
         })
         .on_document_title_changed(move |browser, title| {
-            let _ = browser.app_handle().emit_to("main", "ugs:browser-title", BrowserTitleEvent { browser_id: title_browser_id.clone(), title });
+            let _ = browser.app_handle().emit_to(&title_host, "ugs:browser-title", BrowserTitleEvent { browser_id: title_browser_id.clone(), title });
         })
         .on_page_load(move |browser, payload| {
-            let _ = browser.app_handle().emit_to("main", "ugs:browser-location", BrowserEvent { browser_id: browser_id.clone(), url: payload.url().to_string() });
+            let _ = browser.app_handle().emit_to(&load_host, "ugs:browser-location", BrowserEvent { browser_id: browser_id.clone(), url: payload.url().to_string() });
         });
     let browser = webview.window().add_child(builder,
         tauri::LogicalPosition::new(bounds.x, bounds.y),
@@ -123,7 +129,7 @@ pub async fn floating_browser_open(webview: Webview, browser_id: String, url: St
     browser.on_webview_event(move |event| {
         if let WebviewEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
             if !paths.is_empty() {
-                let _ = app.emit_to("main", "ugs:browser-file-drop", BrowserFileDropEvent {
+                let _ = app.emit_to(&drop_host, "ugs:browser-file-drop", BrowserFileDropEvent {
                     browser_id: drop_browser_id.clone(),
                     paths: paths.clone(),
                 });

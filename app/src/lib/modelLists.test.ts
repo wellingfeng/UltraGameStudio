@@ -4,6 +4,7 @@ import {
   addCachedModel,
   addCachedModels,
   addUserModel,
+  cachedModelLabels,
   editableModelOptions,
   freeChannelModelCacheKey,
   freeChannelModelOptions,
@@ -18,13 +19,13 @@ import {
 } from './modelLists';
 
 const tauriMocks = vi.hoisted(() => ({
-  listGeminiAccountModels: vi.fn(),
+  listGeminiAccountCatalog: vi.fn(),
   listLocalModels: vi.fn(),
   listRemoteModels: vi.fn(),
 }));
 
 vi.mock('@/lib/tauri', () => ({
-  listGeminiAccountModels: tauriMocks.listGeminiAccountModels,
+  listGeminiAccountCatalog: tauriMocks.listGeminiAccountCatalog,
   listLocalModels: tauriMocks.listLocalModels,
   listRemoteModels: tauriMocks.listRemoteModels,
   tauriAvailable: () => false,
@@ -32,7 +33,7 @@ vi.mock('@/lib/tauri', () => ({
 
 afterEach(() => {
   window.localStorage.clear();
-  tauriMocks.listGeminiAccountModels.mockReset();
+  tauriMocks.listGeminiAccountCatalog.mockReset();
   tauriMocks.listLocalModels.mockReset();
   tauriMocks.listRemoteModels.mockReset();
 });
@@ -102,13 +103,37 @@ describe('manual model cache', () => {
   it('fetches Gemini account models from the CLI and keeps the API cache separate', async () => {
     const account = { kind: 'gemini' as const, apiKey: '', baseUrl: '' };
     const api = { ...account, apiKey: 'api-key' };
-    tauriMocks.listGeminiAccountModels.mockResolvedValue(['gemini-4-hydrogen-medium']);
+    tauriMocks.listGeminiAccountCatalog.mockResolvedValue([
+      {
+        id: 'gemini-4-hydrogen-medium',
+        label: 'Hydrogen (Medium)',
+        family: 'gemini',
+        baseModel: 'gemini-4-hydrogen',
+        effort: 'medium',
+      },
+      {
+        id: 'claude-opus-5-5-high',
+        label: 'Claude Opus 5.5 (High)',
+        family: 'claude',
+        baseModel: 'claude-opus-5-5',
+        effort: 'high',
+      },
+    ]);
     tauriMocks.listRemoteModels.mockResolvedValue({ models: ['models/gemini-3.1-flash-lite'] });
 
-    expect((await refreshProviderModels(account)).models).toEqual(['gemini-4-hydrogen-medium']);
+    expect((await refreshProviderModels(account)).models).toEqual([
+      'gemini-4-hydrogen-medium',
+      'claude-opus-5-5-high',
+    ]);
     expect(tauriMocks.listRemoteModels).not.toHaveBeenCalled();
     expect((await refreshProviderModels(api)).models).toEqual(['models/gemini-3.1-flash-lite']);
-    expect(providerModelOptions(account)).toEqual(['gemini-4-hydrogen-medium']);
+    expect(providerModelOptions(account)).toEqual([
+      'gemini-4-hydrogen-medium',
+      'claude-opus-5-5-high',
+    ]);
+    // 结构化目录的官方展示名登记在标签表里，供分组下拉使用。
+    expect(cachedModelLabels(providerModelCacheKey(account)).get('claude-opus-5-5-high'))
+      .toBe('Claude Opus 5.5 (High)');
   });
 
   it('keeps manual provider models when remote fetch succeeds', async () => {

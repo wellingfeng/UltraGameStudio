@@ -36,6 +36,10 @@ impl Project {
         self.engine.is_some()
     }
 
+    pub(super) fn linked_engine(&self) -> Option<&Path> {
+        self.engine.as_deref()
+    }
+
     fn resolve(&self, input: &str) -> Result<(&Path, PathBuf), String> {
         let input = crate::project_path_display(Path::new(input)).replace('\\', "/");
         let path = Path::new(&input);

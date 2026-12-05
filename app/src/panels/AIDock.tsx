@@ -15,7 +15,7 @@ import {
 import { FilePreviewTabs, MainFilePreview } from "@/components/ai/FilePreviewTabs";
 import UserMessageEditor from "@/components/ai/UserMessageEditor";
 import ChatRevisionControls from "@/components/ai/ChatRevisionControls";
-import { filePreviewScope, useFilePreviewTabs } from "@/store/filePreviewTabs";
+import { useFilePreviewTabs } from "@/store/filePreviewTabs";
 import { runKey } from "@/store/sessionKey";
 import { beginSessionHandoff, finishSessionHandoff, useSessionHandoffStatus } from "@/store/sessionHandoffStatus";
 import { TitleBarActions, TitleBarContent } from "@/components/TitleBar";
@@ -75,8 +75,8 @@ import { RUNTIME_ADAPTERS, type RuntimeAdapterId } from "@/lib/adapters";
 import {
   getProviderRuntimeInfo,
   listProviders,
+  usesGeminiGoogleAccount,
   type Provider,
-  type ProviderKind,
 } from "@/lib/apiConfig";
 import { getCliRuntimeSnapshot, isCliAdapterAvailable } from "@/lib/cliConfig";
 import { cn } from "@/lib/cn";
@@ -229,9 +229,7 @@ import {
   openExternal,
   openLocalPath,
   readLocalFileForUpload,
-  saveClipboardImage,
   slashCatalog,
-  type ClipboardImageSaveRequest,
   type LocalModelRuntimeStatus,
   type SessionCaptureSaveRequest,
   type SlashCatalogEntry,
@@ -239,6 +237,7 @@ import {
   type WorkspaceTreeEntry,
 } from "@/lib/tauri";
 import { downscalePastedImage } from "@/lib/pastedImage";
+import { clipboardMediaFiles, fileToBase64, savePastedClipboardMedia } from "@/lib/clipboardMedia";
 import {
   applyProjectFileDragDropEffect,
   clearProjectFileDragData,
@@ -254,11 +253,30 @@ import {
 } from "@/lib/projectFileDrag";
 import {
   canRefreshFreeChannelModels,
+  cachedModelLabels,
   freeChannelModelOptions,
+  providerModelCacheKey,
   providerModelOptions,
   refreshFreeChannelModels,
   refreshProviderModels,
 } from "@/lib/modelLists";
+import {
+  agyFamilyLabel,
+  agyGroupLabel,
+  collapseAgyModelGroups,
+  GOOGLE_ACCOUNT_SWITCH_EVENT,
+  splitAgyModelId,
+} from "@/lib/agyModelCatalog";
+import {
+  DEFAULT_PROVIDER_OPTION_PREFIX,
+  PINNED_CHANNELS_STORAGE,
+  dedupeDefaultChannelProviders,
+  defaultChannelRuntimeGroup,
+  defaultChannelRuntimeLabel,
+  defaultProviderOptionId,
+  loadPinnedChannelIds,
+  providerKindToAdapter,
+} from "@/lib/channelCatalog";
 import { formatCompactTokenCount } from "@/lib/contextUsage";
 import {
   uniqueWorkspaceHistory,
@@ -1014,52 +1032,6 @@ function pathsFromDataTransfer(dataTransfer: DataTransfer): string[] {
     .filter(Boolean);
 }
 
-function clipboardImageFiles(dataTransfer: DataTransfer): File[] {
-  const seen = new Set<string>();
-  const media: File[] = [];
-
-  const isMediaMime = (mime: string) => {
-    const t = mime.toLowerCase();
-    return t.startsWith("image/") || t.startsWith("video/");
-  };
-
-  const add = (file: File | null, mimeHint = "") => {
-    if (!file) return;
-    const mime = (file.type || mimeHint).toLowerCase();
-    if (!isMediaMime(mime)) return;
-    const key = [mime, file.name, file.size, file.lastModified].join("\0");
-    if (seen.has(key)) return;
-    seen.add(key);
-    media.push(file);
-  };
-
-  for (const item of Array.from(dataTransfer.items)) {
-    if (item.kind !== "file") continue;
-    if (!isMediaMime(item.type)) continue;
-    add(item.getAsFile(), item.type);
-  }
-  if (media.length > 0) return media;
-
-  for (const file of Array.from(dataTransfer.files)) add(file);
-
-  return media;
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    binary += String.fromCharCode(
-      ...bytes.subarray(offset, offset + chunkSize),
-    );
-  }
-  return btoa(binary);
-}
-
-async function fileToBase64(file: File): Promise<string> {
-  return bytesToBase64(new Uint8Array(await file.arrayBuffer()));
-}
-
 type RemoteUploadNamespace = "uploads" | "clipboard-images" | "session-captures";
 
 function filesFromDataTransfer(dataTransfer: DataTransfer): File[] {
@@ -1117,19 +1089,10 @@ async function savePastedImageFile(
   cwd: string,
   remoteRootPath?: string,
 ): Promise<string> {
-  // Shrink big screenshots before they hit disk / the remote upload so a single
-  // pasted image can't overflow the model request body.
-  const compressed = await downscalePastedImage(file);
   if (remoteRootPath) {
-    return uploadRemoteFile(remoteRootPath, compressed, "clipboard-images");
+    return uploadRemoteFile(remoteRootPath, await downscalePastedImage(file), "clipboard-images");
   }
-  const request: ClipboardImageSaveRequest = {
-    bytesBase64: await fileToBase64(compressed),
-    mime: compressed.type || "image/png",
-    fileName: compressed.name || null,
-    cwd: cwd || null,
-  };
-  return saveClipboardImage(request);
+  return savePastedClipboardMedia(file, cwd);
 }
 
 function remoteProjectDragInsertPaths(
@@ -1208,13 +1171,8 @@ function describeLocalModelStatus(
   return `${channel.label}: ${t(locale, "settings.freeChannels.localServiceError")}。${suffix}`;
 }
 
-const DEFAULT_PROVIDER_OPTION_PREFIX = "default-provider:";
 const SYSTEM_DEFAULT_OPTION_PREFIX = "system-default:";
 const FREE_CHANNEL_OPTION_PREFIX = "free:";
-
-function defaultProviderOptionId(providerId: string): string {
-  return `${DEFAULT_PROVIDER_OPTION_PREFIX}${providerId}`;
-}
 
 function systemDefaultOptionId(adapter: RuntimeAdapterId): string {
   return `${SYSTEM_DEFAULT_OPTION_PREFIX}${adapter}`;
@@ -1242,30 +1200,6 @@ function freeChannelFromOption(optionId: string): string | null {
   if (!optionId.startsWith(FREE_CHANNEL_OPTION_PREFIX)) return null;
   const channelId = optionId.slice(FREE_CHANNEL_OPTION_PREFIX.length);
   return freeChannelById(channelId) ? channelId : null;
-}
-
-function defaultChannelRuntimeLabel(
-  locale: Locale,
-  adapter: { label: string },
-): string {
-  return `${adapter.label} · ${t(locale, "dock.channelKindDefault")}`;
-}
-
-function defaultChannelRuntimeGroup(
-  locale: Locale,
-  adapter: { label: string },
-): string {
-  return `${t(locale, "dock.channelGroupDefault")} · ${adapter.label}`;
-}
-
-function providerKindToAdapter(kind: ProviderKind): RuntimeAdapterId {
-  if (kind === "codex") return "codex";
-  if (kind === "gemini") return "gemini";
-  if (kind === "kimi") return "kimi";
-  if (kind === "deepseek-harness") return "deepseek-harness";
-  if (kind === "zcode") return "zcode";
-  if (kind === "grok") return "grok";
-  return "claude-code";
 }
 
 function providerSelection(provider: Provider, modelOverride?: string) {
@@ -1331,6 +1265,44 @@ function uniqueModelSelectOptions(
     out.push({ id: model, label: model });
   }
   return out;
+}
+
+/**
+ * Google 账号（Antigravity CLI）渠道的模型下拉：目录 id 折叠为基础模型并按
+ * 家族分组；`default`（渠道配置模型）保留为单独首项。选择档位后缀变体的旧
+ * 会话由 resolver 归一化，这里只展示基础模型。
+ */
+function agyModelSelectOptions(
+  values: Array<string | undefined | null>,
+  labelsCacheKey: string,
+): SelectOption[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const raw of values) {
+    const model = raw?.trim();
+    if (!model) continue;
+    const key = model.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    ids.push(model);
+  }
+  const labels = cachedModelLabels(labelsCacheKey);
+  const hasDefault = ids.some((id) => id.toLowerCase() === "default");
+  const groups = collapseAgyModelGroups(
+    ids.filter((id) => id.toLowerCase() !== "default"),
+  );
+  const options: SelectOption[] = [];
+  if (hasDefault) options.push({ id: "default", label: "default" });
+  for (const group of groups) {
+    options.push({
+      id: group.id,
+      label: agyGroupLabel(group, labels),
+      hint:
+        group.efforts.length > 0 ? group.efforts.join(" / ") : undefined,
+      group: agyFamilyLabel(group.family),
+    });
+  }
+  return options;
 }
 
 function modelStrategyLabelKey(strategy: string | undefined) {
@@ -1569,7 +1541,7 @@ function InteractionWidget({
   ) => {
     if (disabled) return;
     if (!tauriAvailable() && !remoteRootPath) return;
-    const images = clipboardImageFiles(event.clipboardData);
+    const images = clipboardMediaFiles(event.clipboardData, true);
     if (images.length === 0) return;
     event.preventDefault();
     const target = event.currentTarget;
@@ -2297,12 +2269,8 @@ export default function AIDock({
   );
   const [dropActive, setDropActive] = useState(false);
   const [stickyDropActive, setStickyDropActive] = useState(false);
-  const previewScope = filePreviewScope(composer.workspace);
-  const activePreviewId = useFilePreviewTabs((state) => state.activeByScope[previewScope]);
+  const activePreviewId = useFilePreviewTabs((state) => state.activeId);
   const showMainPreview = isChat && Boolean(activePreviewId);
-  useEffect(() => {
-    useFilePreviewTabs.getState().select(previewScope, null);
-  }, [activeSessionId, previewScope]);
   const [filePreviewRef, setFilePreviewRef] = useState<FileRef | null>(null);
   const [filePreviewDrawerWidth, setFilePreviewDrawerWidth] = useState(0);
   const [chatVisibleRightInset, setChatVisibleRightInset] = useState(0);
@@ -2918,22 +2886,7 @@ export default function AIDock({
         });
         return { provider, adapter, status: runtime.status };
       });
-    // Collapse providers that render identically in the channel picker. Two
-    // entries with the same adapter + name + baseUrl + model (e.g. a stale
-    // `direct` copy left beside a cc-switch `cli` import) would otherwise show
-    // up as duplicate "default" rows. Keep the first one added.
-    const seen = new Set<string>();
-    return providers.filter(({ provider, adapter }) => {
-      const key = [
-        adapter,
-        provider.name.trim().toLowerCase(),
-        provider.baseUrl.trim().replace(/\/+$/, "").toLowerCase(),
-        (provider.model ?? "").trim().toLowerCase(),
-      ].join("\0");
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+    return dedupeDefaultChannelProviders(providers);
   }, [activeRemoteWorkspaceId, freeChannelRevision]);
   // Generation settings only affect generation-mode channel/model selectors and
   // related slash-command guards. Keep normal session switches on cheap defaults;
@@ -3414,22 +3367,14 @@ export default function AIDock({
       : "";
   const composerTipText =
     fileUploadTipText || blockedSendTipText || slashGuardTipText;
-  const [pinnedChannelIds, setPinnedChannelIds] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem("ugs_pinned_channels_v1");
-      if (raw) return JSON.parse(raw) as string[];
-    } catch {
-      /* ignore */
-    }
-    return [];
-  });
+  const [pinnedChannelIds, setPinnedChannelIds] = useState<string[]>(loadPinnedChannelIds);
   const toggleChannelPin = (id: string) => {
     setPinnedChannelIds((prev) => {
       const next = prev.includes(id)
         ? prev.filter((x) => x !== id)
         : [...prev, id];
       try {
-        localStorage.setItem("ugs_pinned_channels_v1", JSON.stringify(next));
+        localStorage.setItem(PINNED_CHANNELS_STORAGE, JSON.stringify(next));
       } catch {
         /* ignore */
       }
@@ -3722,11 +3667,21 @@ export default function AIDock({
               "haiku",
             ]
           : ["default", runSelection.modelOverride, runSelection.modelClass];
-      return uniqueModelSelectOptions([
+      const flat = [
         provider.model ?? "",
         ...providerModelOptions(provider),
         ...fallback,
-      ]);
+      ];
+      if (
+        selectedDefaultProvider.adapter === "gemini" &&
+        usesGeminiGoogleAccount(provider)
+      ) {
+        // Google 账号（Antigravity CLI）：同一基础模型的 low/medium/high
+        // 后缀变体折叠为一条，档位由思考深度控件选择；按 Claude / GPT /
+        // Gemini / Orchestrator 分组展示。
+        return agyModelSelectOptions(flat, providerModelCacheKey(provider));
+      }
+      return uniqueModelSelectOptions(flat);
     }
     if (selectedAdapter === "claude-code") {
       return uniqueModelSelectOptions([
@@ -3748,17 +3703,31 @@ export default function AIDock({
     composerModelOptions,
     modelListRevision,
   ]);
+  const googleAccountChannel =
+    !!selectedDefaultProvider &&
+    selectedDefaultProvider.adapter === "gemini" &&
+    usesGeminiGoogleAccount(selectedDefaultProvider.provider);
+  // 旧会话可能保存带档位后缀的 override（如 claude-opus-5-5-medium）：展示时
+  // 映射到折叠后的基础模型，后缀档位回显到思考深度选择器；运行时 resolver
+  // 也会做同样的归一化，不会把后缀 id 直接下发。
+  const agyLegacyOverride = googleAccountChannel
+    ? splitAgyModelId(runSelection.modelOverride ?? "")
+    : null;
+  const displayModelOverride =
+    agyLegacyOverride?.effort != null
+      ? agyLegacyOverride.base
+      : runSelection.modelOverride;
   const modelSelectValue = selectedFreeChannel
     ? selectedFreeChannel.id === FREE_CHANNEL_AUTO_ID
-      ? (runSelection.modelOverride ??
+      ? (displayModelOverride ??
           getFreeChannelModelOverride(selectedFreeChannel.id)) ||
         FREE_CHANNEL_AUTO_MODEL
-      : (runSelection.modelOverride ??
+      : (displayModelOverride ??
         (runSelection.modelClass === "default"
           ? "default"
           : getFreeChannelModel(selectedFreeChannel.id) || "default"))
     : selectedDefaultProvider
-      ? (runSelection.modelOverride ??
+      ? (displayModelOverride ??
         providerDisplayModel(
           runSelection.modelClass,
           selectedDefaultProvider.provider,
@@ -3799,6 +3768,10 @@ export default function AIDock({
       baseUrl: provider?.baseUrl ?? "",
       model,
       transport,
+      googleAccount:
+        provider != null &&
+        usesGeminiGoogleAccount(provider) &&
+        transport === "cli",
       declaredLevels: declaredLevelsFor(
         model,
         parseThinkingLevelOverrides(thinkingLevelOverrides),
@@ -3841,11 +3814,17 @@ export default function AIDock({
   ]);
   const thinkingUi = getThinkingUi(modelSelectValue);
   // 换渠道/换模型后上一个档位可能不再合法，此时显示「默认」——与实际下发的一致。
+  // Google 账号渠道的旧后缀 override（claude-*-medium）把后缀档位回显为当前档。
   const thinkingValue =
     runSelection.thinkingLevel &&
     thinkingUi.options.some((option) => option.id === runSelection.thinkingLevel)
       ? runSelection.thinkingLevel
-      : THINKING_LEVEL_DEFAULT_ID;
+      : agyLegacyOverride?.effort &&
+          thinkingUi.options.some(
+            (option) => option.id === agyLegacyOverride.effort,
+          )
+        ? agyLegacyOverride.effort
+        : THINKING_LEVEL_DEFAULT_ID;
   const getModelThinkingOptions = useCallback((modelId: string): SelectOption[] => {
     const ui = getThinkingUi(modelId);
     if (!thinkingLevelsEnabled || ui.options.length === 0) return [];
@@ -4070,6 +4049,18 @@ export default function AIDock({
       setSessionRunSelection,
     ],
   );
+  // 配额面板（ProviderUsage）发现 Gemini 额度见底、Claude 额度充足时广播
+  // 「切换到 Claude 模型」；仅当前渠道确实是 Google 账号时响应，避免误伤。
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (!detail || !googleAccountChannel || !selectedDefaultProvider) return;
+      onModelChange(detail);
+    };
+    window.addEventListener(GOOGLE_ACCOUNT_SWITCH_EVENT, handler);
+    return () =>
+      window.removeEventListener(GOOGLE_ACCOUNT_SWITCH_EVENT, handler);
+  }, [googleAccountChannel, selectedDefaultProvider, onModelChange]);
   const saveKeyModal = useCallback(() => {
     if (!keyModalChannel) return;
     const key = keyModalValue.trim();
@@ -6118,7 +6109,7 @@ export default function AIDock({
         return;
       }
 
-      const images = clipboardImageFiles(event.clipboardData);
+      const images = clipboardMediaFiles(event.clipboardData, true);
       if (images.length === 0) return;
 
       event.preventDefault();
@@ -6157,7 +6148,7 @@ export default function AIDock({
         return;
       }
 
-      const images = clipboardImageFiles(event.clipboardData);
+      const images = clipboardMediaFiles(event.clipboardData, true);
       if (images.length === 0) return;
 
       event.preventDefault();
@@ -8520,7 +8511,7 @@ export default function AIDock({
             }
           >
             {isChat ? (
-              <FilePreviewTabs scope={previewScope}>{chatTitleEditing ? (
+              <FilePreviewTabs>{chatTitleEditing ? (
                 <input
                   ref={chatTitleInputRef}
                   type="text"
@@ -8591,7 +8582,7 @@ export default function AIDock({
                     <Plus size={14} strokeWidth={1.5} />
                   </button>
                 )}
-                {isChat && <BrowserOpenButton scope={previewScope} />}
+                {isChat && <BrowserOpenButton />}
                 {isChat && <TitleBarActions />}
                 {conversationActions}
                 {searchToggleButton}
@@ -10320,7 +10311,7 @@ export default function AIDock({
           </div>
         </div>
       )}
-      {isChat && <MainFilePreview scope={previewScope} />}
+      {isChat && <MainFilePreview />}
       <FilePreviewDrawer
         refData={filePreviewRef}
         cwd={workspaceCwd || undefined}

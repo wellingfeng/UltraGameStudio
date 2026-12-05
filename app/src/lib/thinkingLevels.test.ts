@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, afterEach } from 'vitest';
 import {
   isOfficialDeepSeekBaseUrl,
   isSupportedThinkingLevel,
@@ -8,6 +8,10 @@ import {
   thinkingLevelOptions,
   thinkingPlanEnv,
 } from './thinkingLevels';
+import {
+  addCachedModels,
+  GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY,
+} from './modelLists';
 
 const ids = (source: Parameters<typeof thinkingLevelOptions>[0]) =>
   thinkingLevelOptions(source).map((o) => o.id);
@@ -266,5 +270,77 @@ describe('default thinking level', () => {
     expect(
       thinkingDefault({ adapter: 'claude-code', transport: 'anthropic' }).hintKey,
     ).toBe('dock.thinkingDefaultEndpoint');
+  });
+});
+
+describe('cli-agy-effort (Google 账号 · Antigravity CLI)', () => {
+  const seedCatalog = () =>
+    addCachedModels(GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY, [
+      'claude-opus-5-5-low',
+      'claude-opus-5-5-medium',
+      'claude-opus-5-5-high',
+      'gemini-4-neon-low',
+      'gemini-4-neon-medium',
+      'gemini-4-neon-high',
+      'gemini-4-neon-xhigh',
+      'gemini-pro-orchestrator',
+    ]);
+
+  afterEach(() => {
+    window.localStorage.clear();
+  });
+
+  it('routes gemini adapter over the Google account CLI to the agy channel', () => {
+    expect(
+      resolveThinkingChannel({ adapter: 'gemini', googleAccount: true }),
+    ).toBe('cli-agy-effort');
+    // 未标记 Google 账号的 gemini 渠道（API key / 中转）保持原行为：无档位。
+    expect(resolveThinkingChannel({ adapter: 'gemini' })).toBeNull();
+  });
+
+  it('derives levels from the catalog variants of the base model', () => {
+    seedCatalog();
+    expect(
+      ids({ adapter: 'gemini', googleAccount: true, model: 'claude-opus-5-5' }),
+    ).toEqual(['low', 'medium', 'high']);
+    // 带后缀的旧 id 同样命中同一组变体。
+    expect(
+      ids({ adapter: 'gemini', googleAccount: true, model: 'claude-opus-5-5-low' }),
+    ).toEqual(['low', 'medium', 'high']);
+    expect(
+      ids({ adapter: 'gemini', googleAccount: true, model: 'gemini-4-neon' }),
+    ).toEqual(['low', 'medium', 'high', 'xhigh']);
+    // 无变体的模型与目录未缓存时不虚构档位。
+    expect(
+      ids({ adapter: 'gemini', googleAccount: true, model: 'gemini-pro-orchestrator' }),
+    ).toEqual([]);
+    window.localStorage.clear();
+    expect(
+      ids({ adapter: 'gemini', googleAccount: true, model: 'claude-opus-5-5' }),
+    ).toEqual([]);
+  });
+
+  it('resolves a plan whose wire spelling stays the raw level id', () => {
+    seedCatalog();
+    const plan = resolveThinkingPlan(
+      { adapter: 'gemini', googleAccount: true, model: 'claude-opus-5-5' },
+      'high',
+    );
+    expect(plan?.channel).toBe('cli-agy-effort');
+    expect(plan?.wire).toBe('high');
+    expect(thinkingPlanEnv(plan).UGS_THINKING_LEVEL).toBe('high');
+    // 目录里不存在的档位不下发。
+    expect(
+      resolveThinkingPlan(
+        { adapter: 'gemini', googleAccount: true, model: 'claude-opus-5-5' },
+        'xhigh',
+      ),
+    ).toBeNull();
+  });
+
+  it('names the agy default honestly', () => {
+    expect(
+      thinkingDefault({ adapter: 'gemini', googleAccount: true }),
+    ).toEqual({ level: null, hintKey: 'dock.thinkingDefaultAgy' });
   });
 });

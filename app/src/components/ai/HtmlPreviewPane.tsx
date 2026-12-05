@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { Code2, FileWarning, Globe2, Loader2, RotateCw } from 'lucide-react';
-import type { LocalFilePreview } from '@/lib/tauri';
+import { openExternal, type LocalFilePreview } from '@/lib/tauri';
 import { embedLocalHtmlResources, resolveHtmlAssetUrl, rewriteLocalAssetsInHtml } from './lib/localHtmlAssets';
 import { themePreviewHtml, usePreviewTheme } from './lib/previewTheme';
 import PreviewZoomControls from './PreviewZoomControls';
@@ -9,15 +9,31 @@ import { useCtrlWheelZoom, usePreviewZoom, withPreviewInteractions } from './lib
 
 type HtmlState = { html: string; source: string } | { error: string } | null;
 
-export default function HtmlPreviewPane({ file }: { file: LocalFilePreview }) {
+export default function HtmlPreviewPane({ file, openLinksExternally }: { file: LocalFilePreview; openLinksExternally?: boolean }) {
   const theme = usePreviewTheme();
   const [state, setState] = useState<HtmlState>(null);
   const [mode, setMode] = useState<'preview' | 'source'>('preview');
   const [revision, setRevision] = useState(0);
   const { zoom, setZoom, frameRef, onFrameLoad } = usePreviewZoom(file.path);
   const sourceRef = useRef<HTMLPreElement>(null);
+  const externalLinkToken = useMemo(() => openLinksExternally ? crypto.getRandomValues(new Uint32Array(4)).join('-') : undefined, [openLinksExternally]);
   useCtrlWheelZoom(sourceRef, zoom, setZoom, `${mode}:${state && 'html' in state ? 'ready' : 'loading'}`);
   useEffect(() => setMode('preview'), [file.path]);
+  useEffect(() => {
+    if (!externalLinkToken) return;
+    const onMessage = (event: MessageEvent) => {
+      const frame = frameRef.current;
+      if (!frame || frame.closest('[hidden]') || event.source !== frame.contentWindow || event.origin !== 'null') return;
+      const data = event.data;
+      if (data?.type !== 'ugs-preview-open-link' || data.token !== externalLinkToken || typeof data.url !== 'string') return;
+      let url: URL;
+      try { url = new URL(data.url); } catch { return; }
+      if (!['http:', 'https:'].includes(url.protocol) || url.hostname === 'asset.localhost') return;
+      void openExternal(url.href).catch(error => console.error('无法在系统浏览器打开预览链接', error));
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [externalLinkToken, frameRef]);
   useEffect(() => {
     const controller = new AbortController();
     setState(null);
@@ -63,7 +79,9 @@ export default function HtmlPreviewPane({ file }: { file: LocalFilePreview }) {
     });
     return () => controller.abort();
   }, [file.path, file.streamPath, file.text, revision]);
-  const srcDoc = useMemo(() => state && 'html' in state ? withPreviewInteractions(themePreviewHtml(state.html, theme)) : '', [state, theme]);
+  const srcDoc = useMemo(() => state && 'html' in state
+    ? withPreviewInteractions(themePreviewHtml(state.html, theme), { externalLinkToken })
+    : '', [state, theme, externalLinkToken]);
   return <div className="flex min-h-0 flex-1 flex-col">
     <div role="toolbar" aria-label="HTML 预览工具" className="flex shrink-0 items-center gap-1 border-b border-border-soft bg-panel px-3 py-1.5">
       <button type="button" aria-label="显示 HTML 预览" aria-pressed={mode === 'preview'}

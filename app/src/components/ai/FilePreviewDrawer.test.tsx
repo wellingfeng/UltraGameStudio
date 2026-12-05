@@ -653,6 +653,156 @@ describe('FilePreviewDrawer', () => {
     expect(container.querySelector('.ai-file-preview-diff__minimap')).not.toBeNull();
     expect(container.textContent).toContain('相对版本库 · +1 / -1');
   });
+
+  it('opens a right-side secondary preview in main mode and jumps to the target code lines', async () => {
+    const scrollIntoView = vi.fn();
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      const mdPath = 'E:\\Game\\.ultragamestudio\\docs\\dev\\Flow.md';
+      const usfPath = 'E:\\Game\\Shaders\\MobileDeferredShading.usf';
+      const cppPath = 'E:\\Game\\Source\\ShadowRendering.cpp';
+      vi.mocked(previewLocalFile).mockImplementation(async (path) => {
+        if (path === mdPath) {
+          return {
+            path: mdPath,
+            fileName: 'Flow.md',
+            kind: 'text',
+            mime: 'text/markdown',
+            sizeBytes: 120,
+            truncated: false,
+            text:
+              `参考：[MobileDeferredShading.usf:3](${usfPath}:3)、` +
+              `[MobileDeferredShading.usf:5](${usfPath}:5)、` +
+              `[ShadowRendering.cpp:2-4](${cppPath}:2-4)`,
+            base64: null,
+          };
+        }
+        if (path === usfPath) {
+          return {
+            path: usfPath,
+            fileName: 'MobileDeferredShading.usf',
+            kind: 'text',
+            mime: 'text/plain',
+            sizeBytes: 60,
+            truncated: false,
+            text: 'line1\nline2\nline3\nline4\nline5\n',
+            base64: null,
+          };
+        }
+        return {
+          path: cppPath,
+          fileName: 'ShadowRendering.cpp',
+          kind: 'text',
+          mime: 'text/plain',
+          sizeBytes: 60,
+          truncated: false,
+          text: 'cpp1\ncpp2\ncpp3\ncpp4\ncpp5\n',
+          base64: null,
+        };
+      });
+
+      const onClose = vi.fn();
+      await act(async () => {
+        root.render(createElement(FilePreviewDrawer, {
+          refData: { path: mdPath, basename: 'Flow.md' },
+          cwd: 'E:\\Game',
+          variant: 'main',
+          onClose,
+        }));
+      });
+
+      const chips = Array.from(container.querySelectorAll<HTMLButtonElement>('.ai-file-chip'));
+      expect(chips.length).toBeGreaterThanOrEqual(3);
+
+      // Click MobileDeferredShading.usf:3 -> opens right-side overlay preview & jumps to line 3
+      await act(async () => { chips[0].click(); });
+      const aside = container.querySelector<HTMLElement>('aside');
+      expect(aside).not.toBeNull();
+      expect(aside?.querySelector('header')?.textContent).toContain('MobileDeferredShading.usf:3');
+      const targetLines = Array.from(aside!.querySelectorAll<HTMLElement>('[data-target-line="true"]'));
+      expect(targetLines.map((el) => el.dataset.vcsLine)).toEqual(['3']);
+      expect(scrollIntoView).toHaveBeenCalled();
+      const previewCallsAfterFirst = vi.mocked(previewLocalFile).mock.calls.length;
+
+      // Click same file MobileDeferredShading.usf:5 -> jumps without re-reading disk
+      scrollIntoView.mockClear();
+      await act(async () => { chips[1].click(); });
+      expect(vi.mocked(previewLocalFile).mock.calls.length).toBe(previewCallsAfterFirst);
+      expect(aside?.querySelector('header')?.textContent).toContain('MobileDeferredShading.usf:5');
+      expect(
+        Array.from(aside!.querySelectorAll<HTMLElement>('[data-target-line="true"]')).map((el) => el.dataset.vcsLine),
+      ).toEqual(['5']);
+      expect(scrollIntoView).toHaveBeenCalled();
+
+      // Click ShadowRendering.cpp:2-4 -> switches secondary preview and highlights lines 2..4
+      await act(async () => { chips[2].click(); });
+      expect(aside?.querySelector('header')?.textContent).toContain('ShadowRendering.cpp:2-4');
+      expect(
+        Array.from(aside!.querySelectorAll<HTMLElement>('[data-target-line="true"]')).map((el) => el.dataset.vcsLine),
+      ).toEqual(['2', '3', '4']);
+
+      // Escape closes only the secondary preview, preserving the main preview tab
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(container.querySelector('aside')).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(container.textContent).toContain('Flow.md');
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it('falls back to workspace cwd when a linked file is not relative to the Markdown directory', async () => {
+    const mdPath = 'E:\\Game\\.ultragamestudio\\docs\\dev\\Flow.md';
+    vi.mocked(previewLocalFile).mockImplementation(async (path, opts) => {
+      if (path === mdPath) {
+        return {
+          path: mdPath,
+          fileName: 'Flow.md',
+          kind: 'text',
+          mime: 'text/markdown',
+          sizeBytes: 64,
+          truncated: false,
+          text: '[slides.pptx](docs/slides.pptx)',
+          base64: null,
+        };
+      }
+      if (path === 'docs/slides.pptx' && opts?.cwd === 'E:\\Game') {
+        return {
+          path: 'E:\\Game\\docs\\slides.pptx',
+          fileName: 'slides.pptx',
+          kind: 'office',
+          mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+          sizeBytes: 2048,
+          truncated: false,
+          text: null,
+          base64: null,
+          streamPath: 'E:\\Game\\docs\\slides.pptx',
+          pageCount: 12,
+        };
+      }
+      throw new Error('找不到文件');
+    });
+
+    await act(async () => {
+      root.render(createElement(FilePreviewDrawer, {
+        refData: { path: mdPath, basename: 'Flow.md' },
+        cwd: 'E:\\Game',
+        variant: 'main',
+        onClose: vi.fn(),
+      }));
+    });
+
+    const chip = container.querySelector<HTMLButtonElement>('.ai-file-chip')!;
+    await act(async () => { chip.click(); });
+
+    const aside = container.querySelector<HTMLElement>('aside');
+    expect(aside).not.toBeNull();
+    expect(aside?.textContent).toContain('slides.pptx');
+    expect(aside?.textContent).toContain('12 页');
+  });
 });
 
 describe('rewriteLocalAssetsInHtml', () => {

@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -34,8 +35,7 @@ import {
   type WorkspaceChangeLine,
   type WorkspaceChangeLineKind,
 } from '@/lib/tauri';
-import { useStore } from '@/store/useStore';
-import { filePreviewScope, useFilePreviewTabs } from '@/store/filePreviewTabs';
+import { useFilePreviewTabs } from '@/store/filePreviewTabs';
 import { cn } from '@/lib/cn';
 import { createObjectUrlFromBase64, revokeObjectUrl } from '@/lib/objectUrl';
 import { readWorkspaceFileDiffOnDemand } from '@/lib/scanHost';
@@ -47,6 +47,7 @@ import {
 } from './lib/filePath';
 import { highlightCode } from './lib/highlight';
 import Markdown from './Markdown';
+import type { OpenFileFn } from './FileChip';
 import OfficePreviewPane from './OfficePreviewPane';
 import HtmlPreviewPane from './HtmlPreviewPane';
 import PdfPreview from './PdfPreview';
@@ -363,17 +364,25 @@ function minimapTop(line: number, totalLines: number): string {
 }
 
 function DiffCodePreview({
+  filePath,
   text,
   diff,
   language,
   zoom,
   onZoom,
+  targetStartLine,
+  targetEndLine,
+  jumpKey,
 }: {
+  filePath: string;
   text: string;
   diff: WorkspaceChangeFile | null;
   language: string;
   zoom: number;
   onZoom: (value: number) => void;
+  targetStartLine?: number;
+  targetEndLine?: number;
+  jumpKey?: number;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   useCtrlWheelZoom(scrollRef, zoom, onZoom);
@@ -386,18 +395,31 @@ function DiffCodePreview({
       }),
     [language, rows],
   );
-  const totalLines = splitPreviewLines(text).length;
+  const totalLines = useMemo(() => splitPreviewLines(text).length, [text]);
   const lineNumberWidth = Math.max(3, String(totalLines).length + 1);
   const markers = highlightedRows.filter((row) => row.tone);
+  const targetRange = useMemo(() => {
+    if (!targetStartLine || targetStartLine < 1 || totalLines < 1) return null;
+    const start = Math.min(targetStartLine, totalLines);
+    const rawEnd =
+      targetEndLine && targetEndLine >= targetStartLine ? targetEndLine : targetStartLine;
+    const end = Math.min(rawEnd, totalLines);
+    return { start, end };
+  }, [targetEndLine, targetStartLine, totalLines]);
 
-  const scrollToLine = (line: number) => {
+  const scrollToLine = useCallback((line: number) => {
     const root = scrollRef.current;
     if (!root) return;
     const target = root.querySelector<HTMLElement>(
       `[data-vcs-line="${line}"], [data-vcs-anchor="${line}"]`,
     );
-    target?.scrollIntoView({ block: 'center', inline: 'nearest' });
-  };
+    target?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+  }, []);
+
+  useEffect(() => {
+    if (!targetRange) return;
+    scrollToLine(targetRange.start);
+  }, [filePath, jumpKey, scrollToLine, targetRange?.end, targetRange?.start]);
 
   return (
     <div className="ai-file-preview-diff">
@@ -406,28 +428,38 @@ function DiffCodePreview({
           className="ai-file-preview-diff__code"
           style={{ '--line-number-width': `${lineNumberWidth}ch`, zoom } as CSSProperties}
         >
-          {highlightedRows.map((row) => (
-            <div
-              key={row.key}
-              data-vcs-line={row.newLine ?? undefined}
-              data-vcs-anchor={row.anchorLine}
-              data-vcs-kind={row.tone ?? undefined}
-              className={
-                'ai-file-preview-diff__line ' +
-                (row.tone ? `ai-file-preview-diff__line--${row.tone}` : '') +
-                (row.virtual ? ' ai-file-preview-diff__line--virtual' : '')
-              }
-            >
-              <span className="ai-file-preview-diff__line-no">
-                {row.virtual ? row.oldLine ?? '' : row.newLine}
-              </span>
-              <span className="ai-file-preview-diff__marker">{row.marker}</span>
-              <code
-                className={`ai-file-preview-diff__text ${row.highlightClass}`}
-                dangerouslySetInnerHTML={{ __html: row.html }}
-              />
-            </div>
-          ))}
+          {highlightedRows.map((row) => {
+            const isTargetLine =
+              !row.virtual &&
+              row.newLine !== null &&
+              targetRange !== null &&
+              row.newLine >= targetRange.start &&
+              row.newLine <= targetRange.end;
+            return (
+              <div
+                key={row.key}
+                data-vcs-line={row.newLine ?? undefined}
+                data-vcs-anchor={row.anchorLine}
+                data-vcs-kind={row.tone ?? undefined}
+                data-target-line={isTargetLine ? 'true' : undefined}
+                className={
+                  'ai-file-preview-diff__line' +
+                  (row.tone ? ` ai-file-preview-diff__line--${row.tone}` : '') +
+                  (row.virtual ? ' ai-file-preview-diff__line--virtual' : '') +
+                  (isTargetLine ? ' ai-file-preview-diff__line--target' : '')
+                }
+              >
+                <span className="ai-file-preview-diff__line-no">
+                  {row.virtual ? row.oldLine ?? '' : row.newLine}
+                </span>
+                <span className="ai-file-preview-diff__marker">{row.marker}</span>
+                <code
+                  className={`ai-file-preview-diff__text ${row.highlightClass}`}
+                  dangerouslySetInnerHTML={{ __html: row.html }}
+                />
+              </div>
+            );
+          })}
         </div>
       </div>
       {markers.length > 0 && (
@@ -452,7 +484,15 @@ function DiffCodePreview({
   );
 }
 
-function MarkdownFilePreview({ file, cwd, previewFile }: { file: LocalFilePreview; cwd?: string; previewFile: typeof previewLocalFile }) {
+function MarkdownFilePreview({
+  file,
+  cwd,
+  onOpenFile,
+}: {
+  file: LocalFilePreview;
+  cwd?: string;
+  onOpenFile: OpenFileFn;
+}) {
   const { zoom, setZoom } = usePreviewZoom(file.path);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [image, setImage] = useState<{ src: string; alt: string } | null>(null);
@@ -466,6 +506,7 @@ function MarkdownFilePreview({ file, cwd, previewFile }: { file: LocalFilePrevie
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [image]);
+  const docDir = file.path ? parentDirectoryPath(file.path) : cwd;
   return <div className="relative flex min-h-0 flex-1 flex-col bg-bg">
     <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
       <FileText size={12} />{file.mime ?? 'text/markdown'} · {formatBytes(file.sizeBytes)}
@@ -478,8 +519,7 @@ function MarkdownFilePreview({ file, cwd, previewFile }: { file: LocalFilePrevie
         event.preventDefault(); event.stopPropagation();
         setImage({ src: target.currentSrc || target.src, alt: target.alt || '图片预览' });
       }}>
-        <Markdown text={file.text ?? ''} cwd={file.path ? parentDirectoryPath(file.path) : cwd}
-          onOpenFile={(ref) => { void previewFile(ref.path, { cwd: file.path ? parentDirectoryPath(file.path) : cwd }); }} />
+        <Markdown text={file.text ?? ''} cwd={docDir} onOpenFile={onOpenFile} />
       </div>
     </div>
     {image && <div role="dialog" aria-label="图片查看" className="absolute inset-0 z-10 flex flex-col bg-bg">
@@ -487,6 +527,12 @@ function MarkdownFilePreview({ file, cwd, previewFile }: { file: LocalFilePrevie
       <ImagePreviewPane src={image.src} alt={image.alt} onDismiss={() => setImage(null)} />
     </div>}
   </div>;
+}
+
+interface NestedPreviewState {
+  ref: FileRef;
+  cwd?: string;
+  jumpKey: number;
 }
 
 export default function FilePreviewDrawer({
@@ -499,6 +545,8 @@ export default function FilePreviewDrawer({
   variant = 'overlay',
   overlayContainerRef,
   active = true,
+  jumpKey,
+  onNavigateFile,
   onOpenChat,
   onClose,
 }: {
@@ -511,6 +559,8 @@ export default function FilePreviewDrawer({
   variant?: FilePreviewDrawerVariant;
   overlayContainerRef?: RefObject<HTMLElement>;
   active?: boolean;
+  jumpKey?: number;
+  onNavigateFile?: (ref: FileRef, cwd?: string) => void;
   onOpenChat?: () => void;
   onClose: () => void;
 }) {
@@ -518,11 +568,12 @@ export default function FilePreviewDrawer({
   const embedded = variant !== 'overlay';
   const main = variant === 'main';
   const browser = variant === 'browser';
-  const workspace = useStore((state) => state.composer.workspace);
   const openMainPreview = useFilePreviewTabs((state) => state.open);
   const [state, setState] = useState<PreviewState>({ status: 'idle' });
   const [diffState, setDiffState] = useState<DiffState>({ status: 'idle' });
   const [isExpanded, setIsExpanded] = useState(false);
+  const [nestedPreview, setNestedPreview] = useState<NestedPreviewState | null>(null);
+  const [manualJumpCount, setManualJumpCount] = useState(0);
   const asideRef = useRef<HTMLElement | null>(null);
   const embeddedPanelRef = useRef<HTMLDivElement | null>(null);
   const { width, onResizeStart } = useResizableWidth({
@@ -534,6 +585,11 @@ export default function FilePreviewDrawer({
   });
   const open = Boolean(refData || customContent);
   const directImageSource = directImagePreviewSource(refData);
+  const refPath = refData?.path ?? null;
+
+  useEffect(() => {
+    setNestedPreview(null);
+  }, [refPath, customContent]);
 
   useEffect(() => {
     if (!refData || customContent || directImageSource || !active || browser) return;
@@ -570,15 +626,16 @@ export default function FilePreviewDrawer({
   }, [embedded, isExpanded]);
 
   useEffect(() => {
-    if (!refData || customContent || directImageSource) {
+    if (!refPath || customContent || directImageSource) {
       setState({ status: 'idle' });
       setIsExpanded(false);
       return;
     }
 
     let disposed = false;
-    setState({ status: 'loading' });
-    void previewFile(refData.path, { cwd })
+    // A main preview is keyed by the resolved file. Keep its reader mounted during a re-read.
+    setState((previous) => main && previous.status === 'ready' ? previous : { status: 'loading' });
+    void previewFile(refPath, { cwd })
       .then((file) => {
         if (!disposed) setState({ status: 'ready', file });
       })
@@ -588,17 +645,17 @@ export default function FilePreviewDrawer({
     return () => {
       disposed = true;
     };
-  }, [customContent, cwd, directImageSource, previewFile, refData]);
+  }, [customContent, cwd, directImageSource, main, previewFile, refPath]);
 
   useEffect(() => {
-    if (!refData || !cwd || customContent || directImageSource || !diffEnabled) {
+    if (!refPath || !cwd || customContent || directImageSource || !diffEnabled) {
       setDiffState({ status: 'idle' });
       return;
     }
 
     let disposed = false;
     setDiffState({ status: 'loading' });
-    void readWorkspaceFileDiffOnDemand({ rootPath: cwd, path: refData.path })
+    void readWorkspaceFileDiffOnDemand({ rootPath: cwd, path: refPath })
       .then((diff) => {
         if (!disposed) setDiffState({ status: 'ready', diff });
       })
@@ -608,10 +665,10 @@ export default function FilePreviewDrawer({
     return () => {
       disposed = true;
     };
-  }, [customContent, cwd, diffEnabled, directImageSource, refData]);
+  }, [customContent, cwd, diffEnabled, directImageSource, refPath]);
 
   useEffect(() => {
-    if (!open || !active) return;
+    if (!open || !active || nestedPreview) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (!embedded && isExpanded) {
@@ -622,10 +679,10 @@ export default function FilePreviewDrawer({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [active, embedded, isExpanded, onClose, open]);
+  }, [active, embedded, isExpanded, nestedPreview, onClose, open]);
 
   useEffect(() => {
-    if (!open || main || browser) return;
+    if (!open || !active || main || browser) return;
     const onPointerDown = (event: PointerEvent) => {
       if (shouldIgnoreOutsidePointer(event.target)) return;
       const target = event.target as Node | null;
@@ -642,13 +699,56 @@ export default function FilePreviewDrawer({
       window.clearTimeout(timer);
       document.removeEventListener('pointerdown', onPointerDown, true);
     };
-  }, [browser, embedded, main, onClose, open]);
+  }, [active, browser, embedded, main, onClose, open]);
 
   const file = state.status === 'ready' ? state.file : null;
   const { zoom: textZoom, setZoom: setTextZoom } = usePreviewZoom(file?.path ?? '');
   const imageUrl = useBase64ObjectUrl(
     file?.kind === 'image' ? file.base64 : null,
     file?.kind === 'image' ? file.mime : null,
+  );
+  const docDir = file?.path ? parentDirectoryPath(file.path) : cwd;
+  const linkedPreviewFile = useMemo<typeof previewLocalFile>(() => {
+    if (!docDir || !cwd || docDir === cwd) return previewFile;
+    return async (targetPath, opts) => {
+      try {
+        return await previewFile(targetPath, opts);
+      } catch (firstError) {
+        if (opts?.cwd && opts.cwd !== cwd) {
+          return await previewFile(targetPath, { ...opts, cwd });
+        }
+        throw firstError;
+      }
+    };
+  }, [cwd, docDir, previewFile]);
+  const handleNestedNavigate = useCallback((nextRef: FileRef, nextCwd?: string) => {
+    setNestedPreview((prev) => ({
+      ref: nextRef,
+      cwd: nextCwd,
+      jumpKey: (prev?.jumpKey ?? 0) + 1,
+    }));
+  }, []);
+  const handleCloseNested = useCallback(() => setNestedPreview(null), []);
+  const handleOpenMarkdownFile = useCallback<OpenFileFn>(
+    (targetRef, intent) => {
+      const linkCwd = docDir || cwd;
+      if (intent?.reveal) {
+        void openLocalPath(targetRef.path, { cwd: linkCwd, reveal: true });
+        return;
+      }
+      if (intent?.openContainingFolder) {
+        const parent = parentDirectoryPath(targetRef.path) || linkCwd;
+        if (!parent) return;
+        void openLocalPath(parent, { cwd: linkCwd });
+        return;
+      }
+      if (onNavigateFile) {
+        onNavigateFile(targetRef, linkCwd);
+        return;
+      }
+      handleNestedNavigate(targetRef, linkCwd);
+    },
+    [cwd, docDir, handleNestedNavigate, onNavigateFile],
   );
   const label = customContent?.label ?? file?.fileName ?? refData?.basename ?? '文件预览';
   const path =
@@ -701,7 +801,6 @@ export default function FilePreviewDrawer({
               type="button"
               onClick={() => {
                 openMainPreview({
-                  scope: filePreviewScope(workspace),
                   ref: refData, cwd, previewFile, diffEnabled, canOpenExternally,
                 });
                 onClose();
@@ -868,12 +967,12 @@ export default function FilePreviewDrawer({
               <Globe2 size={12} />
               {file.mime ?? 'text/html'} · {formatBytes(file.sizeBytes)}
             </div>
-            <HtmlPreviewPane file={file} />
+            <HtmlPreviewPane file={file} openLinksExternally={main} />
           </div>
         )}
 
         {file?.kind === 'text' && textPreviewMode === 'markdown' && (
-          <MarkdownFilePreview file={file} cwd={cwd} previewFile={previewFile} />
+          <MarkdownFilePreview file={file} cwd={cwd} onOpenFile={handleOpenMarkdownFile} />
         )}
 
         {file?.kind === 'text' && textPreviewMode === 'code' && (
@@ -881,6 +980,16 @@ export default function FilePreviewDrawer({
             <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
               <Code2 size={12} />
               {file.mime ?? 'text/plain'} · {formatBytes(file.sizeBytes)}
+              {refData?.startLine && (
+                <button
+                  type="button"
+                  onClick={() => setManualJumpCount((count) => count + 1)}
+                  title={`定位到第 ${refData.startLine}${refData.endLine ? `-${refData.endLine}` : ''} 行`}
+                  className="rounded border border-accent/35 bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent transition-colors hover:bg-accent/20"
+                >
+                  第 {refData.startLine}{refData.endLine ? `-${refData.endLine}` : ''} 行
+                </button>
+              )}
               {diffEnabled && diffState.status === 'loading' && (
                 <span className="flex items-center gap-1"><Loader2 size={10} className="animate-spin" />读取差异中</span>
               )}
@@ -895,11 +1004,15 @@ export default function FilePreviewDrawer({
               </div>
             )}
             <DiffCodePreview
+              filePath={file.path}
               text={file.text ?? ''}
               diff={vcsDiff}
               language={languageFromPath(file.path)}
               zoom={textZoom}
               onZoom={setTextZoom}
+              targetStartLine={refData?.startLine}
+              targetEndLine={refData?.endLine}
+              jumpKey={(jumpKey ?? 0) + manualJumpCount}
             />
           </div>
         )}
@@ -951,10 +1064,26 @@ export default function FilePreviewDrawer({
     </>
   );
 
+  const nestedDrawer = nestedPreview && (
+    <FilePreviewDrawer
+      refData={nestedPreview.ref}
+      cwd={nestedPreview.cwd}
+      previewFile={linkedPreviewFile}
+      canOpenExternally={canOpenExternally}
+      variant="overlay"
+      overlayContainerRef={(embedded ? embeddedPanelRef : asideRef) as RefObject<HTMLElement>}
+      active={active}
+      jumpKey={nestedPreview.jumpKey}
+      onNavigateFile={handleNestedNavigate}
+      onClose={handleCloseNested}
+    />
+  );
+
   if (embedded) {
     return (
       <div ref={embeddedPanelRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
         {panelContent}
+        {nestedDrawer}
       </div>
     );
   }
@@ -970,6 +1099,7 @@ export default function FilePreviewDrawer({
         style={isExpanded ? undefined : { width, maxWidth: overlayContainerRef ? '100%' : undefined }}
       >
         {panelContent}
+        {nestedDrawer}
       </aside>
     </div>
   );

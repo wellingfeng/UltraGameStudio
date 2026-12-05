@@ -3,3 +3,6 @@
 /target/
 /gen/schemas
 .gstack/
+
+# Test fixture marker
+native-transport-started
