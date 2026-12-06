@@ -47,6 +47,32 @@ const cargoOut = cargoSrc.replace(cargoRe, `$1"${version}"`);
 writeFileSync(cargoPath, cargoOut);
 console.log(`bump-version: Cargo.toml -> ${version}`);
 
+// 3b. Cargo.lock — the local `app` package entry mirrors Cargo.toml. Without
+//     this, the first `cargo build`/`test` after a release rewrites the lock
+//     and leaves the working tree dirty.
+const cargoLockPath = join(root, 'app', 'src-tauri', 'Cargo.lock');
+const cargoLockSrc = readFileSync(cargoLockPath, 'utf8');
+const cargoLockRe = /(\[\[package\]\]\r?\nname = "app"\r?\nversion = ")[^"]*(")/;
+if (!cargoLockRe.test(cargoLockSrc)) {
+  console.error('bump-version: Cargo.lock app package block not matched');
+  process.exit(1);
+}
+writeFileSync(cargoLockPath, cargoLockSrc.replace(cargoLockRe, `$1${version}$2`));
+console.log(`bump-version: Cargo.lock -> ${version}`);
+
+// 3c. package-lock.json — keep the root and "" package versions aligned so
+//     `npm ci` stays happy after the bump.
+const pkgLockPath = join(root, 'app', 'package-lock.json');
+try {
+  const pkgLock = JSON.parse(readFileSync(pkgLockPath, 'utf8'));
+  pkgLock.version = version;
+  if (pkgLock.packages && pkgLock.packages['']) pkgLock.packages[''].version = version;
+  writeFileSync(pkgLockPath, JSON.stringify(pkgLock, null, 2) + '\n');
+  console.log(`bump-version: package-lock.json -> ${version}`);
+} catch (error) {
+  console.warn(`bump-version: warning: package-lock.json not updated (${error.message})`);
+}
+
 // 4. version.txt manifest (consumed by app/src/lib/updateCheck.ts)
 //    Multi-platform: each platform gets its own asset URL. Top-level `url`
 //    is kept as a fallback (points to the releases/latest page so legacy

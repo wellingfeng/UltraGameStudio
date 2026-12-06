@@ -55,7 +55,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add app/package.json app/src-tauri/tauri.conf.json app/src-tauri/Cargo.toml app/version.txt
+          git add app/package.json app/package-lock.json app/src-tauri/tauri.conf.json app/src-tauri/Cargo.toml app/src-tauri/Cargo.lock app/version.txt
           git commit -m "chore(release): bump version to ${{ steps.ver.outputs.version }}" || exit 0
           git push origin main
 

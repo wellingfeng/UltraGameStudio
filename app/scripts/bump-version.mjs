@@ -80,6 +80,17 @@ let cargo = readFileSync(cargoPath, 'utf8');
 cargo = cargo.replace(/^version = "[^"]*"/m, `version = "${next}"`);
 writeFileSync(cargoPath, cargo);
 
+// Cargo.lock — the local `app` package entry mirrors Cargo.toml; keep it in
+// sync so the first cargo build after a bump does not dirty the tree.
+const cargoLockPath = join(appDir, 'src-tauri', 'Cargo.lock');
+const cargoLock = readFileSync(cargoLockPath, 'utf8');
+const cargoLockRe = /(\[\[package\]\]\r?\nname = "app"\r?\nversion = ")[^"]*(")/;
+if (!cargoLockRe.test(cargoLock)) {
+  console.error('bump-version: Cargo.lock app package block not matched');
+  process.exit(1);
+}
+writeFileSync(cargoLockPath, cargoLock.replace(cargoLockRe, `$1${next}$2`));
+
 // version.txt manifest
 const manifest = {
   version: next,
