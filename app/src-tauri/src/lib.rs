@@ -25738,9 +25738,13 @@ fn merge_windows_webview2_browser_args(existing: Option<&str>) -> String {
         .collect();
 
     let mut merged_features: Vec<String> = Vec::new();
+    let mut feature_slot: Option<usize> = None;
     let mut kept_tokens: Vec<String> = Vec::with_capacity(tokens.len() + EXTRA_FLAGS.len() + 1);
     for token in tokens.drain(..) {
         if let Some(rest) = token.strip_prefix("--disable-features=") {
+            // Replace the first occurrence in place so re-merging an already
+            // merged value is byte-identical (idempotent).
+            feature_slot.get_or_insert(kept_tokens.len());
             for feature in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 if !merged_features.iter().any(|item| item == feature) {
                     merged_features.push(feature.to_string());
@@ -25755,7 +25759,11 @@ fn merge_windows_webview2_browser_args(existing: Option<&str>) -> String {
             merged_features.push(feature.to_string());
         }
     }
-    kept_tokens.push(format!("--disable-features={}", merged_features.join(",")));
+    let merged_flag = format!("--disable-features={}", merged_features.join(","));
+    match feature_slot {
+        Some(index) => kept_tokens.insert(index, merged_flag),
+        None => kept_tokens.push(merged_flag),
+    }
 
     for &flag in EXTRA_FLAGS {
         if !kept_tokens.iter().any(|item| item == flag) {
