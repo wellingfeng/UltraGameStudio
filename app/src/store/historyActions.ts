@@ -60,7 +60,7 @@ import type { Session, ScheduledTaskConfig, SessionComposerSettings } from './ty
 
 // --- same-dir helpers ---
 import { historyStore } from './history/store';
-import { HISTORY_SCHEMA_VERSION } from './history/types';
+import { HISTORY_SCHEMA_VERSION, type WorkspaceSummary } from './history/types';
 import { workflowSessionKeyId } from './sessionKey';
 
 // --- lib leaf imports ---
@@ -331,7 +331,7 @@ export async function setWorkflowScheduledTaskHistorySession(
   }
 }
 
-async function activateWorkspacePath(path: string): Promise<void> {
+export async function activateWorkspacePath(path: string): Promise<void> {
   const trimmed = normalizeWorkspacePath(path);
   if (!trimmed || !isSupportedWorkspacePath(trimmed)) return;
   const navigationVersion = beginHistoryNavigation();
@@ -449,6 +449,67 @@ async function activateWorkspacePath(path: string): Promise<void> {
 
 let historyInitStarted = false;
 
+// A persisted `meta.composerDraft` is only read back when its session is
+// activated, so a draft that lives in a *non-active* workspace would stay
+// invisible after launch: no pencil badge, no draft-first ordering, until the
+// user clicks that session. The sidebar lists every workspace's recent sessions
+// at once, so backfill the remaining workspaces after the first paint instead of
+// blocking startup on every session file. Reads share the bounded history queue,
+// hence the small batch.
+const COMPOSER_DRAFT_BACKFILL_BATCH = 4;
+
+async function backfillComposerDrafts(
+  workspaces: WorkspaceSummary[],
+  sessionTree: Record<string, Session[]>,
+  skipKeys: ReadonlySet<string>,
+): Promise<void> {
+  for (const workspace of workspaces) {
+    const pending = (sessionTree[workspace.id] ?? []).filter(
+      (session) => !skipKeys.has(workflowSessionKeyId({
+        workspaceId: workspace.id,
+        sessionId: session.id,
+      })),
+    );
+    for (let offset = 0; offset < pending.length; offset += COMPOSER_DRAFT_BACKFILL_BATCH) {
+      const found: Array<[string, string]> = [];
+      await Promise.all(pending
+        .slice(offset, offset + COMPOSER_DRAFT_BACKFILL_BATCH)
+        .map(async (session) => {
+          try {
+            const text = await historyStore.getSessionComposerDraft(
+              workspace.id,
+              session.id,
+            );
+            if (typeof text === 'string' && text.trim().length > 0) {
+              found.push([workflowSessionKeyId({
+                workspaceId: workspace.id,
+                sessionId: session.id,
+              }), text]);
+            }
+          } catch {
+            // A torn/missing record must not abort the rest of the backfill.
+          }
+        }));
+      if (found.length === 0) continue;
+      // Merge incrementally and never overwrite a newer in-memory draft (the
+      // user may already be typing while this runs). The active composer stays
+      // authoritative for its own key.
+      useStore.setState((s) => {
+        const activeKey = workflowSessionKeyId({
+          workspaceId: s.activeWorkspaceId,
+          sessionId: s.activeSessionId,
+        });
+        let composerDrafts = s.composerDrafts;
+        for (const [key, text] of found) {
+          if (key === activeKey || composerDrafts[key] !== undefined) continue;
+          composerDrafts = { ...composerDrafts, [key]: text };
+        }
+        return composerDrafts === s.composerDrafts ? s : { composerDrafts };
+      });
+    }
+  }
+}
+
 async function initHistoryFromDisk(): Promise<void> {
   if (historyInitStarted) return;
   historyInitStarted = true;
@@ -525,19 +586,22 @@ async function initHistoryFromDisk(): Promise<void> {
     // pure time ordering after a restart. Read only the draft field: hydrating
     // every transcript here blocks startup and evicts the useful session cache.
     const draftByKey: Record<string, string> = {};
+    // Every key already resolved here (draft or not) must be skipped by the
+    // cross-workspace backfill below, otherwise startup re-reads this workspace.
+    const hydratedDraftKeys = new Set<string>();
     // The history queue is shared and bounded. Submitting the entire session
     // list at once overflows it on workspaces with many conversations.
     for (let offset = 0; offset < sessions.length; offset += 4) {
       await Promise.all(sessions.slice(offset, offset + 4).map(async (summary) => {
+        const key = workflowSessionKeyId({
+          workspaceId: workspace.id,
+          sessionId: summary.id,
+        });
+        hydratedDraftKeys.add(key);
         if (active && summary.id === active.id) return;
         const text = await historyStore.getSessionComposerDraft(workspace.id, summary.id);
         if (typeof text === 'string' && text.trim().length > 0) {
-          draftByKey[
-            workflowSessionKeyId({
-              workspaceId: workspace.id,
-              sessionId: summary.id,
-            })
-          ] = text;
+          draftByKey[key] = text;
         }
       }));
     }
@@ -607,6 +671,9 @@ async function initHistoryFromDisk(): Promise<void> {
         composerDraft: draftPatch.composerDraft,
       };
     });
+    // The first paint above is already correct for the active workspace; backfill
+    // the other workspaces' drafts without blocking it.
+    void backfillComposerDrafts(workspaces, sessionTree, hydratedDraftKeys);
     void maybeRunCcSwitchAutoImportOnFirstRun();
     await historyStore.patchConfig({
       schemaVersion: HISTORY_SCHEMA_VERSION,

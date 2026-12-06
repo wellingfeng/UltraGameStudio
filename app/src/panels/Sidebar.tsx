@@ -14,7 +14,10 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  GitBranch,
   Layers,
+  List,
+  ListTree,
   Download,
   FolderOpen,
   MoreHorizontal,
@@ -70,6 +73,13 @@ import {
 } from '@/store/useStore';
 import type { ScheduledTaskConfig, Session } from '@/store/types';
 import {
+  MAX_SESSION_TREE_DEPTH,
+  buildSessionForest,
+  flattenSessionForest,
+  pruneSessionForest,
+  type SessionForestNode,
+} from '@/store/sessionForest';
+import {
   DEFAULT_WORKSPACE_ID,
   HISTORY_ROOT_DIR,
   type WorkspaceSummary,
@@ -89,7 +99,7 @@ import {
 } from '@/lib/tauri';
 import { useResizableWidth } from '@/lib/useResizableWidth';
 import { useAutoHideScroll } from '@/hooks/useAutoHideScroll';
-import { t } from '@/lib/i18n';
+import { t, tArgs } from '@/lib/i18n';
 import {
   assetMatchesWorkspace,
   isOutputAsset,
@@ -131,6 +141,20 @@ function formatTime(ts: number): string {
 const WORKFLOW_HISTORY_PAGE_SIZE = 10;
 const WORKSPACE_HEADER_VISIBLE_PATHS = 2;
 const MAX_SESSION_RENAME_LENGTH = 80;
+const SESSION_VIEW_STORAGE_KEY = 'ultragamestudio.sidebarSessionView.v1';
+
+type SessionViewMode = 'tree' | 'flat';
+
+/** Tree is the default; an explicit flat choice survives restarts. */
+function readSessionViewMode(): SessionViewMode {
+  try {
+    return window.localStorage.getItem(SESSION_VIEW_STORAGE_KEY) === 'flat'
+      ? 'flat'
+      : 'tree';
+  } catch {
+    return 'tree';
+  }
+}
 type ProjectScanCacheEntry = {
   path: string;
   scan: ProjectEnvironmentScan | null;
@@ -151,6 +175,7 @@ function sortHistorySessions(
   sessions: Session[],
   workspaceId: string | null,
   liveState: Parameters<typeof sessionLiveStatus>[1],
+  draftSessionKeys: ReadonlySet<string>,
 ): Session[] {
   const liveRanks = new Map(
     sessions.map((session) => [
@@ -158,11 +183,22 @@ function sortHistorySessions(
       sessionLiveStatus({ workspaceId, sessionId: session.id }, liveState) === null ? 1 : 0,
     ]),
   );
+  // A session whose composer still holds unsent text ("editing" in the UI) keeps
+  // the pencil status; it should sit right below live/pinned rows instead of
+  // falling back to its last-message timestamp.
+  const draftRanks = new Map(
+    sessions.map((session) => [
+      session.id,
+      draftSessionKeys.has(workflowSessionKeyId({ workspaceId, sessionId: session.id })) ? 0 : 1,
+    ]),
+  );
   return sessions.filter((session) => !session.scheduledTask).sort((a, b) => {
     const liveDiff = (liveRanks.get(a.id) ?? 1) - (liveRanks.get(b.id) ?? 1);
     if (liveDiff !== 0) return liveDiff;
     const pinDiff = Number(b.pinned === true) - Number(a.pinned === true);
     if (pinDiff !== 0) return pinDiff;
+    const draftDiff = (draftRanks.get(a.id) ?? 1) - (draftRanks.get(b.id) ?? 1);
+    if (draftDiff !== 0) return draftDiff;
     return sessionSortTimestamp(b) - sessionSortTimestamp(a) || a.id.localeCompare(b.id);
   });
 }
@@ -337,12 +373,16 @@ function HistorySessionContent({
   label,
   percent,
   locale,
+  childCount = 0,
+  originLabel,
 }: {
   session: Session;
   status: StatusTone | null;
   label?: string;
   percent?: number | null;
   locale: Locale;
+  childCount?: number;
+  originLabel?: string;
 }) {
   const timestamp = session.updatedAt ?? session.createdAt;
   const time = formatTime(timestamp);
@@ -371,7 +411,25 @@ function HistorySessionContent({
       )}
       <FavoriteMarker favorite={session.favorite === true} locale={locale} />
       <ScheduledTaskMarker scheduledTask={session.scheduledTask} locale={locale} />
+      {originLabel ? (
+        <span
+          className="flex shrink-0 items-center text-accent-2"
+          title={originLabel}
+          aria-label={originLabel}
+          data-topic-origin={session.topicOrigin?.kind}
+        >
+          <GitBranch size={11} strokeWidth={1.8} aria-hidden="true" />
+        </span>
+      ) : null}
       <SessionTitle title={session.title} />
+      {childCount > 0 ? (
+        <span
+          className="shrink-0 rounded bg-panel-2 px-1 text-[11px] leading-4 tabular-nums text-fg-faint"
+          title={t(locale, 'sidebar.topicChildBadge')}
+        >
+          {childCount}
+        </span>
+      ) : null}
       {progress != null ? (
         <span className="ugs-sidebar-session-summary shrink-0 tabular-nums">{progress}%</span>
       ) : null}
@@ -447,6 +505,8 @@ export default function Sidebar({
   const jobSessions = useStore((s) => s.jobSessions);
   const jobSessionProgress = useStore((s) => s.jobSessionProgress);
   const newSession = useStore((s) => s.newSession);
+  const createTopicChildSession = useStore((s) => s.createTopicChildSession);
+  const setSessionTopicParent = useStore((s) => s.setSessionTopicParent);
   const setWorkspace = useStore((s) => s.setWorkspace);
   const selectSession = useStore((s) => s.selectSession);
   const deleteSession = useStore((s) => s.deleteSession);
@@ -478,6 +538,11 @@ export default function Sidebar({
   const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<
     Record<string, boolean>
   >({});
+  const [sessionViewMode, setSessionViewMode] =
+    useState<SessionViewMode>(readSessionViewMode);
+  const [collapsedTopics, setCollapsedTopics] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [flatLimit, setFlatLimit] = useState(WORKFLOW_HISTORY_PAGE_SIZE);
   const [searchQuery, setSearchQuery] = useState('');
   const [fullTextMatches, setFullTextMatches] = useState<{
@@ -612,6 +677,7 @@ export default function Sidebar({
         simple: boolean;
         favorite: boolean;
         scheduledTask?: ScheduledTaskConfig;
+        parentSessionId?: string | null;
       };
   const [menu, setMenu] = useState<MenuState>(null);
   const [scheduleDialog, setScheduleDialog] = useState<{
@@ -692,6 +758,7 @@ export default function Sidebar({
       simple: boolean,
       favorite: boolean,
       scheduledTask?: ScheduledTaskConfig,
+      parentSessionId?: string | null,
     ) => {
       event.preventDefault();
       event.stopPropagation();
@@ -709,6 +776,7 @@ export default function Sidebar({
         simple,
         favorite,
         scheduledTask,
+        parentSessionId,
       });
     },
     [],
@@ -797,6 +865,31 @@ export default function Sidebar({
     setWorkspaceRemoveConfirm(null);
   }, [deleteWorkspaceHistory, locale, workspaceRemoveConfirm]);
 
+  const menuTopicChildCount = useMemo(() => {
+    if (!menu) return 0;
+    const targetWorkspaceId = menu.workspaceId ?? activeWorkspaceId ?? null;
+    const list = targetWorkspaceId
+      ? sessionTree[targetWorkspaceId] ?? []
+      : sessions;
+    const descendants = new Set<string>([menu.sessionId]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const item of list) {
+        if (
+          item.parentSessionId &&
+          descendants.has(item.parentSessionId) &&
+          !descendants.has(item.id)
+        ) {
+          descendants.add(item.id);
+          changed = true;
+        }
+      }
+    }
+    descendants.delete(menu.sessionId);
+    return descendants.size;
+  }, [activeWorkspaceId, menu, sessionTree, sessions]);
+
   const handleDelete = useCallback(() => {
     if (!menu) return;
     const targetSessionId = menu.sessionId;
@@ -823,8 +916,15 @@ export default function Sidebar({
       return;
     }
 
+    // Children are independent records: deleting a topic releases them as new
+    // roots instead of cascading, so one click can never wipe a whole tree.
     const confirmed = window.confirm(
-      t(locale, 'sidebar.deleteConfirm').replace('{title}', targetTitle),
+      menuTopicChildCount > 0
+        ? tArgs(locale, 'sidebar.deleteTopicConfirm', {
+            title: targetTitle,
+            count: menuTopicChildCount,
+          })
+        : t(locale, 'sidebar.deleteConfirm').replace('{title}', targetTitle),
     );
     if (confirmed) {
       deleteSession(targetSessionId, targetWorkspaceMenuId ?? undefined);
@@ -839,7 +939,7 @@ export default function Sidebar({
       }
     }
     setMenu(null);
-  }, [menu, locale, deleteSession, renaming]);
+  }, [menu, locale, menuTopicChildCount, deleteSession, renaming]);
 
   const menuPinned = menu
     ? historySessionForProtection(
@@ -859,6 +959,55 @@ export default function Sidebar({
     );
     setMenu(null);
   }, [menu, menuPinned, activeWorkspaceId, setSessionPinned]);
+
+  const handleCreateChildSession = useCallback(
+    async (session: Session, workspaceId: string | null, depth: number) => {
+      if (!workspaceId) return;
+      if (depth >= MAX_SESSION_TREE_DEPTH) {
+        window.alert(t(locale, 'sidebar.topicDepthLimit'));
+        return;
+      }
+      setSearchQuery('');
+      const childId = await createTopicChildSession(session.id, workspaceId);
+      if (!childId) {
+        window.alert(t(locale, 'sidebar.topicUpdateFailed'));
+        return;
+      }
+      setSurface('chat');
+    },
+    [createTopicChildSession, locale, setSurface],
+  );
+
+  const handlePromoteToTopic = useCallback(async () => {
+    if (!menu?.parentSessionId) return;
+    const workspaceId = menu.workspaceId ?? activeWorkspaceId ?? null;
+    const sessionId = menu.sessionId;
+    setMenu(null);
+    const ok = await setSessionTopicParent(sessionId, workspaceId, null);
+    if (!ok) window.alert(t(locale, 'sidebar.topicUpdateFailed'));
+  }, [activeWorkspaceId, locale, menu, setSessionTopicParent]);
+
+  const toggleTopicCollapsed = useCallback((sessionId: string) => {
+    setCollapsedTopics((prev) => {
+      const next = new Set(prev);
+      if (next.has(sessionId)) next.delete(sessionId);
+      else next.add(sessionId);
+      return next;
+    });
+  }, []);
+
+  const toggleSessionViewMode = useCallback(() => {
+    setSessionViewMode((mode) => (mode === 'tree' ? 'flat' : 'tree'));
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SESSION_VIEW_STORAGE_KEY, sessionViewMode);
+    } catch {
+      // Storage can be unavailable (private mode); the view still works for
+      // this session, it just won't be remembered.
+    }
+  }, [sessionViewMode]);
 
   const handleToggleFavorite = useCallback(() => {
     if (!menu) return;
@@ -1272,8 +1421,8 @@ export default function Sidebar({
 
   const historyFlatSessions = useMemo(
     () =>
-      sortHistorySessions(sessions, null, sidebarLiveState),
-    [sessions, sidebarLiveState],
+      sortHistorySessions(sessions, null, sidebarLiveState, draftSessionKeys),
+    [sessions, sidebarLiveState, draftSessionKeys],
   );
 
   const hasHistory =
@@ -1295,10 +1444,25 @@ export default function Sidebar({
             sessionTree[workspace.id] ?? [],
             workspace.id,
             sidebarLiveState,
+            draftSessionKeys,
           );
+          // Build before filtering: pruning keeps the ancestor chain of a
+          // matching child, which a pre-filtered list could no longer supply.
+          const forest = buildSessionForest(tabSessions);
+          const matchedForest = normalizedQuery
+            ? pruneSessionForest(forest, (session) =>
+                sessionMatchesSearch(
+                  session,
+                  workspace,
+                  normalizedQuery,
+                  resolvedFullTextIds,
+                ),
+              )
+            : forest;
           return {
             workspace,
             tabSessions,
+            forest: matchedForest,
             sessions: normalizedQuery
               ? tabSessions.filter((session) =>
                   sessionMatchesSearch(
@@ -1340,6 +1504,7 @@ export default function Sidebar({
       scopedWorkspaces,
       sessionTree,
       sidebarLiveState,
+      draftSessionKeys,
     ],
   );
 
@@ -1357,6 +1522,271 @@ export default function Sidebar({
         : historyFlatSessions,
     [normalizedQuery, resolvedFullTextIds, historyFlatSessions],
   );
+
+  // Legacy flat history (no workspace buckets) still gets a tree when its
+  // records carry parent ids; pruning behaves exactly like the grouped path.
+  const historyForest = useMemo(
+    () => buildSessionForest(historyFlatSessions),
+    [historyFlatSessions],
+  );
+  const filteredFlatForest = useMemo(
+    () =>
+      normalizedQuery
+        ? pruneSessionForest(historyForest, (session) =>
+            sessionMatchesSearch(
+              session,
+              undefined,
+              normalizedQuery,
+              resolvedFullTextIds,
+            ),
+          )
+        : historyForest,
+    [historyForest, normalizedQuery, resolvedFullTextIds],
+  );
+
+  const isTopicCollapsed = useCallback(
+    (sessionId: string) =>
+      !isSearching && collapsedTopics.has(sessionId),
+    [collapsedTopics, isSearching],
+  );
+
+  /**
+   * One history row, shared by the topic tree, the flat list and the legacy
+   * no-workspace list. `depth` only controls indentation; the status dot and
+   * click target stay identical at every level.
+   */
+  function renderSessionRow({
+    session,
+    workspaceId,
+    depth,
+    siblingSessions,
+    childCount,
+    hasChildren,
+    collapsed,
+    allowDerive,
+  }: {
+    session: Session;
+    workspaceId: string | null;
+    depth: number;
+    siblingSessions: Session[];
+    childCount: number;
+    hasChildren: boolean;
+    collapsed: boolean;
+    allowDerive: boolean;
+  }) {
+    const active =
+      session.id === activeSessionId &&
+      (workspaceId === null || workspaceId === activeWorkspaceId);
+    const sessionKey = { workspaceId, sessionId: session.id };
+    const liveStatus = sessionLiveStatus(sessionKey, sidebarLiveState);
+    const status = historyStatusTone(
+      session,
+      liveStatus,
+      draftSessionKeys.has(workflowSessionKeyId(sessionKey)),
+    );
+    const sessionKeyId = workflowSessionKeyId(sessionKey);
+    const runProgress =
+      runningSessionProgress[sessionKeyId] ??
+      jobSessionProgress[sessionKeyId];
+    const statusLabel = historyStatusLabel(
+      locale,
+      status,
+      runProgress?.percent,
+    );
+    const isRenaming =
+      renaming?.sessionId === session.id &&
+      renaming.workspaceId === workspaceId;
+    const originLabel = session.topicOrigin
+      ? t(
+          locale,
+          session.topicOrigin.kind === 'branch'
+            ? 'sidebar.branchOrigin'
+            : session.topicOrigin.kind === 'digest'
+              ? 'sidebar.digestOrigin'
+              : 'sidebar.forkOrigin',
+        )
+      : undefined;
+    const openContextMenu = (event: React.MouseEvent) =>
+      onSessionContextMenu(
+        event,
+        session.id,
+        workspaceId,
+        session.title,
+        session.isWorkflow,
+        session.simple === true,
+        session.favorite === true,
+        session.scheduledTask,
+        session.parentSessionId ?? null,
+      );
+
+    return (
+      <li key={`${workspaceId ?? 'flat'}:${session.id}`} className="min-w-0">
+        <div
+          className={cn(
+            'group/topic flex min-w-0 items-center',
+            depth > 0 && 'border-l border-border-soft pl-1',
+          )}
+          style={depth > 0 ? { marginLeft: (depth - 1) * 14 } : undefined}
+          data-session-depth={depth}
+        >
+          {hasChildren ? (
+            <button
+              type="button"
+              aria-expanded={!collapsed}
+              aria-label={t(
+                locale,
+                collapsed ? 'sidebar.expandTopic' : 'sidebar.collapseTopic',
+              )}
+              title={t(
+                locale,
+                collapsed ? 'sidebar.expandTopic' : 'sidebar.collapseTopic',
+              )}
+              onClick={(event) => {
+                event.stopPropagation();
+                toggleTopicCollapsed(session.id);
+              }}
+              className="ugs-control ugs-control--icon flex h-6 w-4 shrink-0 items-center justify-center rounded text-fg-faint transition-colors hover:text-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/60"
+            >
+              {collapsed ? (
+                <ChevronRight size={11} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={11} aria-hidden="true" />
+              )}
+            </button>
+          ) : (
+            <span className="h-6 w-4 shrink-0" aria-hidden="true" />
+          )}
+          <div className="relative min-w-0 flex-1">
+            {isRenaming ? (
+              <div
+                onContextMenu={openContextMenu}
+                className={historySessionEditRowClassName(active, status)}
+                style={historySessionLightStyle(sessionKeyId)}
+              >
+                <span className="grid w-full grid-cols-[minmax(0,1fr)_var(--ugs-status-slot-size)] items-center gap-1.5">
+                  <input
+                    autoFocus
+                    aria-label={t(locale, 'sidebar.renameSession')}
+                    value={renameDraft}
+                    disabled={renameSaving}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onChange={(e) => {
+                      setRenameDraft(e.target.value);
+                      setRenameError(null);
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void saveRename(
+                          session,
+                          workspaceId,
+                          siblingSessions,
+                        );
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        cancelRename();
+                      }
+                    }}
+                    className="min-w-0 rounded border border-border bg-panel px-1.5 py-0.5 text-sm text-fg outline-none transition-colors focus:border-accent disabled:cursor-wait disabled:opacity-60"
+                  />
+                  <StatusIndicator label={statusLabel} tone={status} />
+                </span>
+                <span className="flex w-full items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={renameSaving}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void saveRename(session, workspaceId, siblingSessions);
+                    }}
+                    className="rounded border border-accent/40 bg-accent/15 px-2 py-0.5 text-[11px] text-accent transition-colors hover:bg-accent/25 disabled:cursor-wait disabled:opacity-60"
+                  >
+                    {t(locale, 'sidebar.renameSave')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={renameSaving}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      cancelRename();
+                    }}
+                    className="rounded border border-border px-2 py-0.5 text-[11px] text-fg-faint transition-colors hover:border-accent hover:text-accent disabled:cursor-wait disabled:opacity-60"
+                  >
+                    {t(locale, 'sidebar.renameCancel')}
+                  </button>
+                </span>
+                {renameError && (
+                  <span className="text-[11px] leading-snug text-status-error">
+                    {renameError}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                aria-current={active ? 'true' : undefined}
+                onClick={() => {
+                  setSurface('chat');
+                  selectSession(session.id, workspaceId ?? undefined);
+                }}
+                onContextMenu={openContextMenu}
+                className={historySessionRowClassName(active, status)}
+                style={historySessionLightStyle(sessionKeyId)}
+              >
+                <HistorySessionContent
+                  session={session}
+                  status={status}
+                  label={statusLabel}
+                  percent={runProgress?.percent}
+                  locale={locale}
+                  childCount={childCount}
+                  originLabel={originLabel}
+                />
+              </button>
+            )}
+            {allowDerive && !isRenaming ? (
+              <button
+                type="button"
+                aria-label={t(locale, 'sidebar.newChildSession')}
+                title={t(locale, 'sidebar.newChildSession')}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void handleCreateChildSession(session, workspaceId, depth);
+                }}
+                className="ugs-control ugs-control--icon pointer-events-none absolute right-0.5 top-1/2 z-10 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded bg-panel-2 text-fg-dim opacity-0 shadow-sm transition-opacity hover:text-accent focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/topic:pointer-events-auto group-hover/topic:opacity-100"
+              >
+                <Plus size={12} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+        </div>
+      </li>
+    );
+  }
+
+  function renderForestRows(
+    roots: SessionForestNode[],
+    workspaceId: string | null,
+    siblingSessions: Session[],
+  ) {
+    return roots.flatMap((root) =>
+      flattenSessionForest([root], isTopicCollapsed).map((row) =>
+        renderSessionRow({
+          session: row.node.session,
+          workspaceId,
+          depth: row.node.depth,
+          siblingSessions,
+          childCount: row.node.children.length,
+          hasChildren: row.hasChildren,
+          collapsed: row.collapsed,
+          allowDerive: row.node.depth < MAX_SESSION_TREE_DEPTH,
+        }),
+      ),
+    );
+  }
 
   const totalMatchedSessions =
     scopedWorkspaces.length > 0
@@ -1509,8 +1939,8 @@ export default function Sidebar({
       {/* Session history */}
       <div className="flex min-h-0 flex-1 flex-col px-2 pb-3">
         {showHistorySearch && (
-          <div className="px-2 pb-2">
-            <div className="relative">
+          <div className="flex items-center gap-1 px-2 pb-2">
+            <div className="relative min-w-0 flex-1">
               <Search
                 size={13}
                 className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-fg-faint"
@@ -1543,6 +1973,33 @@ export default function Sidebar({
                 </button>
               )}
             </div>
+            <button
+              type="button"
+              aria-label={t(
+                locale,
+                sessionViewMode === 'tree'
+                  ? 'sidebar.switchToFlatView'
+                  : 'sidebar.switchToTreeView',
+              )}
+              title={t(
+                locale,
+                sessionViewMode === 'tree'
+                  ? 'sidebar.switchToFlatView'
+                  : 'sidebar.switchToTreeView',
+              )}
+              aria-pressed={sessionViewMode === 'tree'}
+              onClick={toggleSessionViewMode}
+              className={cn(
+                'ugs-control ugs-control--icon flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-transparent text-fg-faint transition-colors hover:bg-panel-2/60 hover:text-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/60',
+                sessionViewMode === 'tree' && 'bg-panel-2/40 text-fg-dim',
+              )}
+            >
+              {sessionViewMode === 'tree' ? (
+                <ListTree size={15} aria-hidden="true" />
+              ) : (
+                <List size={15} aria-hidden="true" />
+              )}
+            </button>
           </div>
         )}
         <div ref={historyScrollRef} className="min-h-0 flex-1 overflow-y-auto ugs-autohide-scroll">
@@ -1617,22 +2074,27 @@ export default function Sidebar({
             )
           ) : scopedWorkspaces.length > 0 ? (
             <ul className="flex flex-col gap-2">
-              {filteredWorkspaces.map(({ workspace, sessions: list, tabSessions }) => {
+              {filteredWorkspaces.map(({ workspace, sessions: list, tabSessions, forest }) => {
                 const fullList = tabSessions;
                 const currentLimit =
                   workspaceLimits[workspace.id] ?? WORKFLOW_HISTORY_PAGE_SIZE;
                 const workspaceCollapsed =
                   !isSearching && collapsedWorkspaces[workspace.id] === true;
+                // Paging counts topic roots, not every child: a topic must never
+                // be split across the "load more" boundary.
+                const visibleRoots = isSearching
+                  ? forest
+                  : forest.slice(0, currentLimit);
                 const visibleList = isSearching
                   ? list
                   : list.slice(0, currentLimit);
                 const showWorkspaceCollapse =
                   !isSearching &&
                   currentLimit > WORKFLOW_HISTORY_PAGE_SIZE &&
-                  Math.min(currentLimit, list.length) >
+                  Math.min(currentLimit, forest.length) >
                     WORKFLOW_HISTORY_PAGE_SIZE;
                 const showWorkspaceLoadMore =
-                  !isSearching && fullList.length > currentLimit;
+                  !isSearching && forest.length > currentLimit;
                 const workspaceActive = workspace.id === activeWorkspaceId;
                 const isRemoteWorkspace = isRemoteWorkspacePath(workspace.path);
                 const remoteConnectionState = isRemoteWorkspace
@@ -1770,160 +2232,20 @@ export default function Sidebar({
                       </div>
                     ) : (
                       <ul className="flex flex-col gap-0.5">
-                        {visibleList.map((session) => {
-                          const active =
-                            session.id === activeSessionId &&
-                            workspace.id === activeWorkspaceId;
-                          const sessionKey = {
-                            workspaceId: workspace.id,
-                            sessionId: session.id,
-                          };
-                          const liveStatus = sessionLiveStatus(
-                            sessionKey,
-                            sidebarLiveState,
-                          );
-                          const status = historyStatusTone(
-                            session,
-                            liveStatus,
-                            draftSessionKeys.has(
-                              workflowSessionKeyId(sessionKey),
-                            ),
-                          );
-                          const sessionKeyId =
-                            workflowSessionKeyId(sessionKey);
-                          const runProgress =
-                            runningSessionProgress[sessionKeyId] ??
-                            jobSessionProgress[sessionKeyId];
-                          const statusLabel = historyStatusLabel(
-                            locale,
-                            status,
-                            runProgress?.percent,
-                          );
-                          const isRenaming =
-                            renaming?.sessionId === session.id &&
-                            renaming.workspaceId === workspace.id;
-                          return (
-                            <li key={`${workspace.id}:${session.id}`}>
-                              {isRenaming ? (
-                                <div
-                                  onContextMenu={(e) =>
-                                    onSessionContextMenu(
-                                      e,
-                                      session.id,
-                                      workspace.id,
-                                      session.title,
-                                      session.isWorkflow,
-                                      session.simple === true,
-                                      session.favorite === true,
-                                      session.scheduledTask,
-                                    )
-                                  }
-                                  className={historySessionEditRowClassName(
-                                    active,
-                                    status,
-                                  )}
-                                  style={historySessionLightStyle(sessionKeyId)}
-                                >
-                                  <span className="grid w-full grid-cols-[minmax(0,1fr)_var(--ugs-status-slot-size)] items-center gap-1.5">
-                                    <input
-                                      autoFocus
-                                      aria-label={t(locale, 'sidebar.renameSession')}
-                                      value={renameDraft}
-                                      disabled={renameSaving}
-                                      onFocus={(e) => e.currentTarget.select()}
-                                      onChange={(e) => {
-                                        setRenameDraft(e.target.value);
-                                        setRenameError(null);
-                                      }}
-                                      onClick={(e) => e.stopPropagation()}
-                                      onKeyDown={(e) => {
-                                        e.stopPropagation();
-                                        if (e.key === 'Enter') {
-                                          e.preventDefault();
-                                          void saveRename(
-                                            session,
-                                            workspace.id,
-                                            fullList,
-                                          );
-                                        }
-                                        if (e.key === 'Escape') {
-                                          e.preventDefault();
-                                          cancelRename();
-                                        }
-                                      }}
-                                      className="min-w-0 rounded border border-border bg-panel px-1.5 py-0.5 text-sm text-fg outline-none transition-colors focus:border-accent disabled:cursor-wait disabled:opacity-60"
-                                    />
-                                    <StatusIndicator
-                                      label={statusLabel}
-                                      tone={status}
-                                    />
-                                  </span>
-                                  <span className="flex w-full items-center gap-1">
-                                    <button
-                                      type="button"
-                                      disabled={renameSaving}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void saveRename(
-                                          session,
-                                          workspace.id,
-                                          fullList,
-                                        );
-                                      }}
-                                      className="rounded border border-accent/40 bg-accent/15 px-2 py-0.5 text-[11px] text-accent transition-colors hover:bg-accent/25 disabled:cursor-wait disabled:opacity-60"
-                                    >
-                                      {t(locale, 'sidebar.renameSave')}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={renameSaving}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        cancelRename();
-                                      }}
-                                      className="rounded border border-border px-2 py-0.5 text-[11px] text-fg-faint transition-colors hover:border-accent hover:text-accent disabled:cursor-wait disabled:opacity-60"
-                                    >
-                                      {t(locale, 'sidebar.renameCancel')}
-                                    </button>
-                                  </span>
-                                  {renameError && (
-                                    <span className="text-[11px] leading-snug text-status-error">
-                                      {renameError}
-                                    </span>
-                                  )}
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  aria-current={active ? 'true' : undefined}
-                                  onClick={() => { setSurface('chat'); selectSession(session.id, workspace.id); }}
-                                  onContextMenu={(e) =>
-                                    onSessionContextMenu(
-                                      e,
-                                      session.id,
-                                      workspace.id,
-                                      session.title,
-                                      session.isWorkflow,
-                                      session.simple === true,
-                                      session.favorite === true,
-                                      session.scheduledTask,
-                                    )
-                                  }
-                                  className={historySessionRowClassName(active, status)}
-                                  style={historySessionLightStyle(sessionKeyId)}
-                                >
-                                  <HistorySessionContent
-                                    session={session}
-                                    status={status}
-                                    label={statusLabel}
-                                    percent={runProgress?.percent}
-                                    locale={locale}
-                                  />
-                                </button>
-                              )}
-                            </li>
-                          );
-                        })}
+                        {sessionViewMode === 'tree'
+                          ? renderForestRows(visibleRoots, workspace.id, fullList)
+                          : visibleList.map((session) =>
+                              renderSessionRow({
+                                session,
+                                workspaceId: workspace.id,
+                                depth: 0,
+                                siblingSessions: fullList,
+                                childCount: 0,
+                                hasChildren: false,
+                                collapsed: false,
+                                allowDerive: false,
+                              }),
+                            )}
                         {(showWorkspaceCollapse ||
                           showWorkspaceLoadMore) && (
                             <li className="flex gap-1 px-2 py-1">
@@ -1955,140 +2277,28 @@ export default function Sidebar({
             </ul>
           ) : (
             <ul className="flex flex-col gap-0.5">
-              {filteredFlatSessions
-                .slice(0, isSearching ? filteredFlatSessions.length : flatLimit)
-                .map((session) => {
-                  const active = session.id === activeSessionId;
-                  const sessionKey = { workspaceId: null, sessionId: session.id };
-                  const liveStatus = sessionLiveStatus(
-                    sessionKey,
-                    sidebarLiveState,
-                  );
-                  const status = historyStatusTone(
-                    session,
-                    liveStatus,
-                    draftSessionKeys.has(workflowSessionKeyId(sessionKey)),
-                  );
-                  const sessionKeyId = workflowSessionKeyId(sessionKey);
-                  const runProgress =
-                    runningSessionProgress[sessionKeyId] ??
-                    jobSessionProgress[sessionKeyId];
-                  const statusLabel = historyStatusLabel(
-                    locale,
-                    status,
-                    runProgress?.percent,
-                  );
-                  const isRenaming =
-                    renaming?.sessionId === session.id &&
-                    renaming.workspaceId === null;
-                  return (
-                    <li key={`flat:${session.id}`}>
-                    {isRenaming ? (
-                      <div
-                        onContextMenu={(e) =>
-                          onSessionContextMenu(
-                            e,
-                            session.id,
-                            null,
-                            session.title,
-                            session.isWorkflow,
-                            session.simple === true,
-                            session.favorite === true,
-                            session.scheduledTask,
-                          )
-                        }
-                        className={historySessionEditRowClassName(active, status)}
-                        style={historySessionLightStyle(sessionKeyId)}
-                      >
-                        <span className="grid w-full grid-cols-[minmax(0,1fr)_var(--ugs-status-slot-size)] items-center gap-1.5">
-                          <input
-                            autoFocus
-                            aria-label={t(locale, 'sidebar.renameSession')}
-                            value={renameDraft}
-                            disabled={renameSaving}
-                            onFocus={(e) => e.currentTarget.select()}
-                            onChange={(e) => {
-                              setRenameDraft(e.target.value);
-                              setRenameError(null);
-                            }}
-                            onClick={(e) => e.stopPropagation()}
-                            onKeyDown={(e) => {
-                              e.stopPropagation();
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                void saveRename(session, null, sessions);
-                              }
-                              if (e.key === 'Escape') {
-                                e.preventDefault();
-                                cancelRename();
-                              }
-                            }}
-                            className="min-w-0 rounded border border-border bg-panel px-1.5 py-0.5 text-sm text-fg outline-none transition-colors focus:border-accent disabled:cursor-wait disabled:opacity-60"
-                          />
-                          <StatusIndicator label={statusLabel} tone={status} />
-                        </span>
-                        <span className="flex w-full items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={renameSaving}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void saveRename(session, null, sessions);
-                            }}
-                            className="rounded border border-accent/40 bg-accent/15 px-2 py-0.5 text-[11px] text-accent transition-colors hover:bg-accent/25 disabled:cursor-wait disabled:opacity-60"
-                          >
-                            {t(locale, 'sidebar.renameSave')}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={renameSaving}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              cancelRename();
-                            }}
-                            className="rounded border border-border px-2 py-0.5 text-[11px] text-fg-faint transition-colors hover:border-accent hover:text-accent disabled:cursor-wait disabled:opacity-60"
-                          >
-                            {t(locale, 'sidebar.renameCancel')}
-                          </button>
-                        </span>
-                        {renameError && (
-                          <span className="text-[11px] leading-snug text-status-error">
-                            {renameError}
-                          </span>
-                        )}
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        aria-current={active ? 'true' : undefined}
-                        onClick={() => { setSurface('chat'); selectSession(session.id); }}
-                        onContextMenu={(e) =>
-                          onSessionContextMenu(
-                            e,
-                            session.id,
-                            null,
-                            session.title,
-                            session.isWorkflow,
-                            session.simple === true,
-                            session.favorite === true,
-                            session.scheduledTask,
-                          )
-                        }
-                        className={historySessionRowClassName(active, status)}
-                        style={historySessionLightStyle(sessionKeyId)}
-                      >
-                        <HistorySessionContent
-                          session={session}
-                          status={status}
-                          label={statusLabel}
-                          percent={runProgress?.percent}
-                          locale={locale}
-                        />
-                      </button>
+              {sessionViewMode === 'tree'
+                ? renderForestRows(
+                    isSearching
+                      ? filteredFlatForest
+                      : filteredFlatForest.slice(0, flatLimit),
+                    null,
+                    sessions,
+                  )
+                : filteredFlatSessions
+                    .slice(0, isSearching ? filteredFlatSessions.length : flatLimit)
+                    .map((session) =>
+                      renderSessionRow({
+                        session,
+                        workspaceId: null,
+                        depth: 0,
+                        siblingSessions: sessions,
+                        childCount: 0,
+                        hasChildren: false,
+                        collapsed: false,
+                        allowDerive: false,
+                      }),
                     )}
-                    </li>
-                  );
-                })}
               {(showFlatCollapse || showFlatLoadMore) && (
                 <li className="flex gap-1 px-2 py-1">
                   {showFlatCollapse && (
@@ -2171,6 +2381,7 @@ export default function Sidebar({
           isFavorite={menu.favorite}
           canSchedule={menu.favorite}
           canRename={true}
+          canPromote={Boolean(menu.parentSessionId)}
           deleteDisabledReason={deleteProtectionLabel(
             locale,
             menuDeleteProtectionReason,
@@ -2178,6 +2389,7 @@ export default function Sidebar({
           onToggleFavorite={handleToggleFavorite}
           onSchedule={handleOpenSchedule}
           onRename={handleStartRename}
+          onPromote={handlePromoteToTopic}
           onDelete={handleDelete}
           onClose={() => setMenu(null)}
         />
@@ -2445,10 +2657,12 @@ function SessionContextMenu({
   isFavorite,
   canSchedule,
   canRename,
+  canPromote,
   deleteDisabledReason,
   onToggleFavorite,
   onSchedule,
   onRename,
+  onPromote,
   onDelete,
   onClose,
 }: {
@@ -2465,10 +2679,12 @@ function SessionContextMenu({
   isFavorite: boolean;
   canSchedule: boolean;
   canRename: boolean;
+  canPromote: boolean;
   deleteDisabledReason: string | null;
   onToggleFavorite: () => void;
   onSchedule: () => void;
   onRename: () => void;
+  onPromote: () => void;
   onDelete: () => void;
   onClose: () => void;
 }) {
@@ -2624,6 +2840,16 @@ function SessionContextMenu({
           >
             <Pencil size={13} className="text-fg-faint" />
             <span>{t(locale, 'sidebar.renameSession')}</span>
+          </button>
+        )}
+        {canPromote && (
+          <button
+            type="button"
+            onClick={onPromote}
+            className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg"
+          >
+            <GitBranch size={13} className="text-fg-faint" />
+            <span>{t(locale, 'sidebar.promoteToTopic')}</span>
           </button>
         )}
         <button

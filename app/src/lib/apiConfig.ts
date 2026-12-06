@@ -78,6 +78,17 @@ export function usesGeminiGoogleAccount(provider: {
   return provider.kind === 'gemini' && !provider.apiKey?.trim() && !provider.baseUrl?.trim();
 }
 
+/**
+ * Grok 渠道在 API key 留空时走 `grok login` 的 OAuth 会话（Premium 订阅），
+ * 与 Gemini 的 Google 账号渠道同构：需要 UI 提供登录入口。
+ */
+export function usesGrokAccount(provider: {
+  kind?: string;
+  apiKey?: string;
+}): boolean {
+  return provider.kind === 'grok' && !provider.apiKey?.trim();
+}
+
 /** One locally stored provider configuration. */
 export interface Provider {
   /** Stable local id (uuid). */

@@ -658,6 +658,32 @@ describe('model gateway compatibility', () => {
     expect(route.model).toBeUndefined();
   });
 
+  it('passes an explicit claude model id through the system-default CLI route', () => {
+    const workflow = buildWorkflow([]);
+    workflow.meta.gateway = {
+      defaults: {
+        adapter: 'claude-code',
+        modelClass: 'default',
+        systemDefault: true,
+        modelOverride: 'claude-sonnet-4-6',
+      },
+    };
+    expect(resolveGatewayRoute(workflow).model).toBe('claude-sonnet-4-6');
+  });
+
+  it('does not pass a relay plan label as --model on the system-default route', () => {
+    const workflow = buildWorkflow([]);
+    workflow.meta.gateway = {
+      defaults: {
+        adapter: 'claude-code',
+        modelClass: 'default',
+        systemDefault: true,
+        modelOverride: 'kimi-for-coding',
+      },
+    };
+    expect(resolveGatewayRoute(workflow).model).toBeUndefined();
+  });
+
   it('does not resolve stale unconfigured free-channel selections', () => {
     const workflow = buildWorkflow([]);
     workflow.meta.gateway = {

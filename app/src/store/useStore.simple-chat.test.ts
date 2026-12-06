@@ -229,8 +229,9 @@ async function selectKnownCli(
 async function waitFor(
   condition: () => boolean | Promise<boolean>,
   description: string,
+  timeoutMs = 1000,
 ): Promise<void> {
-  const deadline = Date.now() + 1000;
+  const deadline = Date.now() + timeoutMs;
   while (!(await condition())) {
     if (Date.now() > deadline) {
       throw new Error(
@@ -1597,7 +1598,12 @@ describe('simple-workflow chat mode', () => {
       ? await historyStore.getSession(workspace.id, branchSessionId)
       : null;
 
-    expect(state.sessions[0]?.title).toBe('分支：原始会话');
+    expect(state.sessions[0]?.title).toBe('原始会话 · 子会话');
+    expect(state.sessions[0]?.parentSessionId).toBe(sourceRecord.id);
+    expect(state.sessions[0]?.topicOrigin).toEqual({
+      kind: 'branch',
+      messageId: 'm_ai_2',
+    });
     expect(state.messages.map((message) => message.id)).toEqual([
       'm_user_1',
       'm_ai_1',
@@ -7751,5 +7757,194 @@ describe('simple-workflow chat mode', () => {
     expect(proseIdx).toBeGreaterThanOrEqual(0);
     expect(useStore.getState().messages.indexOf(firstRound!)).toBeLessThan(useStore.getState().messages.indexOf(assistant!));
     expect(round2Idx).toBeLessThan(proseIdx);
+  });
+});
+
+describe('子会话派发协议', () => {
+  it('把 UGS_SPAWN 派发成真实子会话，父会话保持前台且不自己执行', async () => {
+    window.localStorage.clear();
+    await historyStore.ready();
+    const workspace = await historyStore.resolveWorkspaceByPath('');
+    resetStore(simpleBlueprint('父会话'));
+    useStore.setState({
+      historyReady: true,
+      activeWorkspaceId: workspace.id,
+      workspaces: [workspace],
+      sessions: [],
+      sessionTree: { [workspace.id]: [] },
+      locale: 'zh-CN',
+    });
+    useStore.getState().newSession();
+    await waitFor(() => !!useStore.getState().activeSessionId, 'parent session');
+    const parentId = useStore.getState().activeSessionId as string;
+    mockDirectRoute();
+    const systems: string[] = [];
+    gatewayMocks.completeGatewayText.mockImplementation(async (request) => {
+      systems.push(String(request.system));
+      const text = String(request.userContent);
+      if (text.includes('开子会话')) {
+        return '好的，拆分后派发。\n<<UGS_SPAWN>>\n{"title":"整理子任务","prompt":"执行子任务"}\n<<UGS_SPAWN_END>>';
+      }
+      return '子任务完成。';
+    });
+
+    useStore.getState().sendPrompt('请开子会话整理文件');
+
+    await waitFor(
+      () => useStore.getState().sessions.some((s) => s.parentSessionId === parentId),
+      'child session in the topic tree',
+    );
+    const child = useStore
+      .getState()
+      .sessions.find((s) => s.parentSessionId === parentId);
+    expect(child?.title).toBe('整理子任务');
+    // Background dispatch must not steal the visible conversation.
+    expect(useStore.getState().activeSessionId).toBe(parentId);
+
+    await waitFor(
+      async () => {
+        const record = await historyStore.getSession(workspace.id, child!.id);
+        return record?.messages.some(
+          (m) => m.role === 'assistant' && m.text.includes('子任务完成'),
+        ) === true;
+      },
+      'child session reply persisted',
+    );
+
+    const parentReply = useStore
+      .getState()
+      .messages.find((m) => m.role === 'assistant');
+    expect(parentReply?.text).toContain('已派发子会话');
+    expect(parentReply?.text).not.toContain('UGS_SPAWN');
+    // The user explicitly asked for a child session, so the parent turn must
+    // carry the hard "dispatch only, do not self-execute" override.
+    expect(systems.some((system) => system.includes('本轮强制派发'))).toBe(true);
+  });
+
+  it('为每个子会话指定不同运行时，并在全部结束后自动汇总回主会话', async () => {
+    window.localStorage.clear();
+    await historyStore.ready();
+    const workspace = await historyStore.resolveWorkspaceByPath('');
+    resetStore(simpleBlueprint('父会话'));
+    useStore.setState({
+      historyReady: true,
+      activeWorkspaceId: workspace.id,
+      workspaces: [workspace],
+      sessions: [],
+      sessionTree: { [workspace.id]: [] },
+      locale: 'zh-CN',
+    });
+    useStore.getState().newSession();
+    await waitFor(() => !!useStore.getState().activeSessionId, 'parent session');
+    const parentId = useStore.getState().activeSessionId as string;
+    mockDirectRoute();
+    gatewayMocks.completeGatewayText.mockImplementation(async (request) => {
+      const text = String(request.userContent);
+      if (text.includes('开三个子会话')) {
+        return '已拆分。\n<<UGS_SPAWN>>\n{"tasks":[' +
+          '{"title":"Claude 审查","prompt":"请用 Claude 审查计划，并给出结论","agent":"claude code"},' +
+          '{"title":"Codex 审查","prompt":"请用 Codex 审查计划，并给出结论","agent":"codex","model":"gpt-5.1-codex"},' +
+          '{"title":"Gemini 审查","prompt":"请用 Gemini 审查计划，并给出结论","agent":"gemini"}' +
+          ']}\n<<UGS_SPAWN_END>>';
+      }
+      if (text.includes('Claude 审查')) return 'Claude 结论：计划整体可行，但缺少回滚步骤。';
+      if (text.includes('Codex 审查')) return 'Codex 结论：发现两个并发写入风险，建议加锁。';
+      if (text.includes('Gemini 审查')) return 'Gemini 结论：验收标准需要更明确。';
+      return '子任务完成。';
+    });
+
+    useStore.getState().sendPrompt('开三个子会话，分别用 claude code、codex、gemini 审查计划');
+
+    await waitFor(
+      () =>
+        useStore.getState().sessions.filter((s) => s.parentSessionId === parentId).length === 3,
+      'three child sessions',
+      5000,
+    );
+    const children = useStore
+      .getState()
+      .sessions.filter((s) => s.parentSessionId === parentId);
+    const byTitle = new Map(children.map((child) => [child.title, child]));
+    expect([...byTitle.keys()].sort()).toEqual(['Claude 审查', 'Codex 审查', 'Gemini 审查']);
+
+    const selectionFor = (title: string) => {
+      const child = byTitle.get(title)!;
+      return useStore.getState().composerBySession[
+        `${workspace.id}::${child.id}`
+      ]?.gatewaySelection;
+    };
+    expect(selectionFor('Claude 审查')).toMatchObject({
+      adapter: 'claude-code',
+      systemDefault: true,
+    });
+    expect(selectionFor('Codex 审查')).toMatchObject({
+      adapter: 'codex',
+      systemDefault: true,
+      modelOverride: 'gpt-5.1-codex',
+    });
+    expect(selectionFor('Gemini 审查')).toMatchObject({
+      adapter: 'gemini',
+      systemDefault: true,
+    });
+
+    // The digest lands only after the parent turn is idle, so give the retry
+    // path room instead of the usual 1s.
+    await waitFor(
+      () =>
+        useStore
+          .getState()
+          .messages.some((message) => message.text.includes('【子会话汇总】')),
+      'spawn digest in the parent session',
+      15_000,
+    );
+    const digest = useStore
+      .getState()
+      .messages.filter((message) => message.text.includes('【子会话汇总】'))
+      .at(-1)!;
+    expect(digest.role).toBe('assistant');
+    expect(digest.text).toContain('3 个子会话已全部结束');
+    expect(digest.text).toContain('Claude 结论：计划整体可行');
+    expect(digest.text).toContain('Codex 结论：发现两个并发写入风险');
+    expect(digest.text).toContain('Gemini 结论：验收标准需要更明确');
+    expect(digest.text).toContain('Claude Code');
+    expect(digest.text).toContain('gpt-5.1-codex');
+    // The digest is a real conversation message, not a transient bubble: it
+    // must be on disk as well.
+    const parentRecord = await historyStore.getSession(workspace.id, parentId);
+    expect(parentRecord?.messages.some((message) => message.text.includes('【子会话汇总】'))).toBe(true);
+  });
+
+  it('拒绝不认识的运行时，不创建子会话', async () => {
+    window.localStorage.clear();
+    await historyStore.ready();
+    const workspace = await historyStore.resolveWorkspaceByPath('');
+    resetStore(simpleBlueprint('父会话'));
+    useStore.setState({
+      historyReady: true,
+      activeWorkspaceId: workspace.id,
+      workspaces: [workspace],
+      sessions: [],
+      sessionTree: { [workspace.id]: [] },
+      locale: 'zh-CN',
+    });
+    useStore.getState().newSession();
+    await waitFor(() => !!useStore.getState().activeSessionId, 'parent session');
+    const parentId = useStore.getState().activeSessionId as string;
+    mockDirectRoute();
+    gatewayMocks.completeGatewayText.mockImplementation(async (request) => {
+      const text = String(request.userContent);
+      if (text.includes('开子会话')) {
+        return '<<UGS_SPAWN>>\n{"title":"奇怪运行时","prompt":"做事","agent":"unknown-cli"}\n<<UGS_SPAWN_END>>';
+      }
+      return '完成';
+    });
+
+    useStore.getState().sendPrompt('开子会话做点事');
+    await waitFor(
+      () => useStore.getState().messages.some((message) => message.text.includes('不支持的运行时')),
+      'unsupported runtime report',
+      5000,
+    );
+    expect(useStore.getState().sessions.filter((s) => s.parentSessionId === parentId)).toHaveLength(0);
   });
 });

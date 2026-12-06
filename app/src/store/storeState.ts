@@ -342,6 +342,17 @@ export interface StoreState {
   continueSessionWithHandoff: () => Promise<{ thinkingLevel?: string }>;
   selectSession: (sessionId: string, workspaceId?: string) => void;
   deleteSession: (sessionId: string, workspaceId?: string) => void;
+  /** Create an empty child under a topic root and open it. */
+  createTopicChildSession: (
+    parentSessionId: string,
+    workspaceId: string,
+  ) => Promise<string | null>;
+  /** Re-parent a session, or promote it to a root with `null`. */
+  setSessionTopicParent: (
+    sessionId: string,
+    workspaceId: string | null,
+    parentSessionId: string | null,
+  ) => Promise<boolean>;
   deleteWorkspaceHistory: (workspaceId: string) => void;
   renameWorkflowSession: (
     sessionId: string,

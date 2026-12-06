@@ -971,9 +971,10 @@ function cliFallbackRoute(
     modelLabel === 'default'
       ? undefined
       : adapter === 'claude-code'
-      ? // Tier alias (sonnet/opus/haiku) -> let the CLI map it; any other
-        // modelClass (a custom label) -> omit --model and use the relay default.
-        CLI_TIER_ALIASES.has(modelLabel)
+      ? // A real claude model id (or a bare tier alias) is safe to pass as
+        // `--model`; relay/plan labels are not, so those keep using the CLI's
+        // own default instead of leaking a bogus flag.
+        looksLikeClaudeModelId(modelLabel)
         ? modelLabel
         : undefined
       : modelLabel;

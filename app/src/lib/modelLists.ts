@@ -1,4 +1,9 @@
-import { GEMINI_API_BASE_URL, usesGeminiGoogleAccount, type Provider } from '@/lib/apiConfig';
+import {
+  GEMINI_API_BASE_URL,
+  usesGeminiGoogleAccount,
+  usesGrokAccount,
+  type Provider,
+} from '@/lib/apiConfig';
 import {
   FREE_CHANNELS,
   FREE_CHANNEL_AUTO_ID,
@@ -8,7 +13,13 @@ import {
   getFreeChannelModelOverride,
   type FreeChannel,
 } from '@/lib/freeChannels';
-import { listGeminiAccountCatalog, listLocalModels, listRemoteModels, tauriAvailable } from '@/lib/tauri';
+import {
+  listGeminiAccountCatalog,
+  listGrokAccountModels,
+  listLocalModels,
+  listRemoteModels,
+  tauriAvailable,
+} from '@/lib/tauri';
 import { readSettingsRaw, writeSettingsRaw } from '@/lib/generationSettingsStore';
 
 const MODEL_LIST_CACHE_STORAGE = 'ugs_model_list_cache_v1';
@@ -385,6 +396,7 @@ function modelListUrls(
 
 export function providerModelCacheKey(provider: ProviderModelSource): string {
   if (usesGeminiGoogleAccount(provider)) return GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY;
+  if (usesGrokAccount(provider)) return GROK_ACCOUNT_MODEL_CACHE_KEY;
   return [
     'provider',
     provider.kind,
@@ -394,6 +406,9 @@ export function providerModelCacheKey(provider: ProviderModelSource): string {
 
 /** Google 账号（Antigravity CLI）渠道的模型列表缓存键。 */
 export const GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY = 'provider:gemini:google-account';
+
+/** Grok 账号（`grok login` OAuth）渠道的模型列表缓存键。 */
+export const GROK_ACCOUNT_MODEL_CACHE_KEY = 'provider:grok:account';
 
 export function freeChannelModelCacheKey(channelId: string): string {
   return `free:${channelId}`;
@@ -533,9 +548,10 @@ export async function refreshProviderModels(
     ...(cached?.models ?? []),
   ]);
   const googleAccount = usesGeminiGoogleAccount(provider);
+  const grokAccount = usesGrokAccount(provider);
   const baseUrl = providerDefaultBaseUrl(provider);
   const urls = modelListUrls(baseUrl, providerTransport(provider));
-  if (!googleAccount && urls.length === 0) {
+  if (!googleAccount && !grokAccount && urls.length === 0) {
     return { models: fallback, source: 'catalog' };
   }
 
@@ -550,16 +566,18 @@ export async function refreshProviderModels(
           );
           return catalog.map((entry) => entry.id);
         })
-      : (await listRemoteModels({
-          urls,
-          apiKey: provider.apiKey,
-          transport: providerTransport(provider),
-        })).models;
+      : grokAccount
+        ? await listGrokAccountModels()
+        : (await listRemoteModels({
+            urls,
+            apiKey: provider.apiKey,
+            transport: providerTransport(provider),
+          })).models;
     const availableModels = uniqueModels(fetched);
     const models = uniqueModels([
       ...availableModels,
       ...(provider.models ?? []),
-      ...(googleAccount ? [] : cached?.models ?? []),
+      ...(googleAccount || grokAccount ? [] : cached?.models ?? []),
     ]);
     if (availableModels.length > 0) {
       const nextCached = saveCachedModels(cacheKey, models);

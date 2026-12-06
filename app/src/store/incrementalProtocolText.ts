@@ -8,7 +8,7 @@ const residueLine = /^(?:count|function_calls|tool_calls|<\/?(?:function_calls|t
 function safeSealEnd(text: string): number {
   let end = text.lastIndexOf('\n', text.length - 2) + 1;
   const partialAsk = text.lastIndexOf('<<');
-  if (partialAsk >= 0 && /^\s*(?:U|UG|UGS|UGS_|UGS_A|UGS_AS|UGS_ASK)?\s*>*$/.test(text.slice(partialAsk + 2))) {
+  if (partialAsk >= 0 && /^\s*(?:U|UG|UGS|UGS_[A-Z_]*)?\s*>*$/.test(text.slice(partialAsk + 2))) {
     end = Math.min(end, text.lastIndexOf('\n', partialAsk - 1) + 1);
   }
   const tokens = /<<UGS_TOOL>>|(?:^|\n)(?:```|~~~)|<think(?:ing)?>|(?:^|\n)[ \t]*<invoke\b/gi;
@@ -94,7 +94,7 @@ export class IncrementalProtocolText {
       this.compactXmlWhitespace = true;
       this.sealed = this.sealed.replace(/\n{3,}/g, '\n\n');
     }
-    const cut = /<<\s*UGS_ASK\s*>+|<<UGS_MEMORY>>|<<UGS_RECALL>>|<<UGS_GEN>>/.exec(converted);
+    const cut = /<<\s*UGS_ASK\s*>+|<<\s*UGS_SPAWN\s*>+|<<UGS_MEMORY>>|<<UGS_RECALL>>|<<UGS_GEN>>/.exec(converted);
     if (cut) {
       this.sealed = (this.sealed + liveProse(converted.slice(0, cut.index), false)).trimEnd();
       this.tail = '';

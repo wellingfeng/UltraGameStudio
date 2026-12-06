@@ -180,10 +180,32 @@ export interface MessageUsage {
   estimated: boolean;
 }
 
+/**
+ * Why a session hangs under a parent session. `fork` = an empty child created
+ * from the topic row, `branch` = a child forked from one assistant reply,
+ * `digest` = a summary card that aggregates its siblings. Purely descriptive:
+ * tree placement always comes from {@link Session.parentSessionId}.
+ */
+export type SessionTopicOriginKind = 'fork' | 'branch' | 'digest';
+
+export interface SessionTopicOrigin {
+  kind: SessionTopicOriginKind;
+  /** Assistant message the child was forked from (branch origin only). */
+  messageId?: string;
+}
+
 export interface Session {
   id: string;
   /** Workspace bucket that owns this session once history persistence is active. */
   workspaceId?: string;
+  /**
+   * Parent session id. Absent/null means this session is a topic root. The
+   * sidebar derives the topic tree from this single edge; it is never a second
+   * ownership dimension (workspaceId stays the only owner).
+   */
+  parentSessionId?: string | null;
+  /** Display-only provenance badge; does not affect placement. */
+  topicOrigin?: SessionTopicOrigin;
   title: string;
   createdAt: number;
   /** Last message / workflow update time; falls back to createdAt for old seeds. */

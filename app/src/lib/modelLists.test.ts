@@ -20,12 +20,14 @@ import {
 
 const tauriMocks = vi.hoisted(() => ({
   listGeminiAccountCatalog: vi.fn(),
+  listGrokAccountModels: vi.fn(),
   listLocalModels: vi.fn(),
   listRemoteModels: vi.fn(),
 }));
 
 vi.mock('@/lib/tauri', () => ({
   listGeminiAccountCatalog: tauriMocks.listGeminiAccountCatalog,
+  listGrokAccountModels: tauriMocks.listGrokAccountModels,
   listLocalModels: tauriMocks.listLocalModels,
   listRemoteModels: tauriMocks.listRemoteModels,
   tauriAvailable: () => false,
@@ -34,6 +36,7 @@ vi.mock('@/lib/tauri', () => ({
 afterEach(() => {
   window.localStorage.clear();
   tauriMocks.listGeminiAccountCatalog.mockReset();
+  tauriMocks.listGrokAccountModels.mockReset();
   tauriMocks.listLocalModels.mockReset();
   tauriMocks.listRemoteModels.mockReset();
 });
@@ -134,6 +137,19 @@ describe('manual model cache', () => {
     // 结构化目录的官方展示名登记在标签表里，供分组下拉使用。
     expect(cachedModelLabels(providerModelCacheKey(account)).get('claude-opus-5-5-high'))
       .toBe('Claude Opus 5.5 (High)');
+  });
+
+  it('fetches grok account models through the CLI instead of the remote API', async () => {
+    const account = { kind: 'grok' as const, apiKey: '', baseUrl: '' };
+    tauriMocks.listGrokAccountModels.mockResolvedValue(['grok-4.6', 'grok-4.5']);
+    tauriMocks.listRemoteModels.mockResolvedValue({ models: ['ignored-model'] });
+
+    const result = await refreshProviderModels(account);
+
+    expect(result.models).toEqual(['grok-4.6', 'grok-4.5']);
+    expect(tauriMocks.listRemoteModels).not.toHaveBeenCalled();
+    expect(providerModelCacheKey(account)).toBe('provider:grok:account');
+    expect(providerModelOptions(account)).toEqual(['grok-4.6', 'grok-4.5']);
   });
 
   it('keeps manual provider models when remote fetch succeeds', async () => {

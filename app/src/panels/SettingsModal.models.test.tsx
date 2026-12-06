@@ -30,6 +30,10 @@ const tauriEventMocks = vi.hoisted(() => ({
 const tauriMocks = vi.hoisted(() => ({
   isTauri: vi.fn(() => true),
   openGeminiAccountLogin: vi.fn<(onProgress: (percent: number) => void) => Promise<void>>(),
+  openGrokAccountLogin: vi.fn<() => Promise<void>>(),
+  getGrokAccountStatus: vi.fn<
+    () => Promise<{ loggedIn: boolean; email: string | null; expiresAt: string | null }>
+  >(),
   openExternal: vi.fn<(_url: string) => Promise<void>>(),
 }));
 
@@ -43,6 +47,8 @@ vi.mock('@/lib/tauri', async (importOriginal) => {
     ...actual,
     isTauri: tauriMocks.isTauri,
     openGeminiAccountLogin: tauriMocks.openGeminiAccountLogin,
+    openGrokAccountLogin: tauriMocks.openGrokAccountLogin,
+    getGrokAccountStatus: tauriMocks.getGrokAccountStatus,
     openExternal: tauriMocks.openExternal,
   };
 });
@@ -225,6 +231,13 @@ afterEach(() => {
   vi.restoreAllMocks();
   tauriMocks.isTauri.mockReturnValue(true);
   tauriMocks.openGeminiAccountLogin.mockReset();
+  tauriMocks.openGrokAccountLogin.mockReset();
+  tauriMocks.getGrokAccountStatus.mockReset();
+  tauriMocks.getGrokAccountStatus.mockResolvedValue({
+    loggedIn: false,
+    email: null,
+    expiresAt: null,
+  });
   tauriMocks.openExternal.mockReset();
 });
 
@@ -262,6 +275,37 @@ describe('SettingsModal programming model selection', () => {
       await clickButtonByText(view.container, '登录 Google 账号');
       expect(view.container.textContent).toContain('请在终端和浏览器完成登录');
       expect(tauriMocks.openExternal).toHaveBeenCalledTimes(1);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  it('offers xAI sign-in for a grok channel without an API key', async () => {
+    const provider: Provider = {
+      id: 'grok-account',
+      kind: 'grok',
+      name: 'Grok Premium',
+      apiKey: '',
+      baseUrl: '',
+      transport: 'cli',
+      model: 'grok-4.6',
+    };
+    window.localStorage.setItem(PROVIDERS_STORAGE, JSON.stringify([provider]));
+    tauriMocks.getGrokAccountStatus.mockResolvedValue({
+      loggedIn: true,
+      email: 'fengwei0220@gmail.com',
+      expiresAt: null,
+    });
+    tauriMocks.openGrokAccountLogin.mockResolvedValue(undefined);
+
+    const view = await renderSettingsModal();
+    try {
+      await clickButtonByText(view.container, '编程渠道');
+      expect(view.container.textContent).toContain('Grok Premium');
+      await clickButtonByText(view.container, '登录 xAI 账号');
+      expect(tauriMocks.openGrokAccountLogin).toHaveBeenCalledTimes(1);
+      // 打开登录窗口后立即检测到既有凭据，应显示账号邮箱而不是继续提示登录。
+      expect(view.container.textContent).toContain('已登录 fengwei0220@gmail.com');
     } finally {
       await view.cleanup();
     }

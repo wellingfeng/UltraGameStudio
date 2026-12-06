@@ -99,7 +99,12 @@ import {
   getExplicitActiveGatewaySelection,
   setActiveGatewaySelection,
 } from '@/lib/gatewayConfig';
-import { getCliRuntimeSnapshot } from '@/lib/cliConfig';
+import {
+  getCliRuntimeSnapshot,
+  isCliAdapterAvailable,
+  primeCliRuntime,
+  resolveCliInvocation,
+} from '@/lib/cliConfig';
 import { readPersistedSkillSourceSession } from '@/lib/skills';
 import { stripEphemeralToolEvents } from '@/store/history/ephemeralToolEvents';
 import { beginSkillLearningTurn, performSkillReviewAction, requestExplicitSkillLearning, resumeSkillLearningReview, isSkillReviewLive } from '@/lib/skillLearningDesktop';
@@ -251,6 +256,7 @@ import {
   setWorkflowScheduledTaskHistorySession,
   ensureSessionStartupWorkspace as ensureSessionStartupWorkspaceSlice,
   setWorkspace as setWorkspaceSlice,
+  activateWorkspacePath,
   addWorkspaceFolder as addWorkspaceFolderSlice,
   removeWorkspaceFolder as removeWorkspaceFolderSlice,
   removeWorkspace as removeWorkspaceSlice,
@@ -297,6 +303,16 @@ import {
   parseRecall,
   stripRecall,
 } from '@/core/recallProtocol';
+import {
+  SPAWN_FORCED_INSTRUCTION,
+  SPAWN_INSTRUCTION,
+  SPAWN_INSTRUCTION_COMPACT,
+  parseSpawns,
+  normalizeSpawnAdapter,
+  stripSpawns,
+  userExplicitlyRequestedSpawn,
+  type SpawnRequest,
+} from '@/core/spawnProtocol';
 import {
   genInstruction,
   parseGenRequests,
@@ -415,6 +431,12 @@ import {
   titleFromText,
 } from './history/store';
 import { scheduleComposerDraftPersist } from './composerDraftPersistence';
+import {
+  MAX_SESSION_TREE_DEPTH,
+  sessionSubtreeHeight,
+  sessionTreeDepth,
+  wouldCreateSessionCycle,
+} from './sessionForest';
 import { generateSessionTitle } from './sessionTitleNaming';
 import {
   DEFAULT_WORKSPACE_ID,
@@ -434,6 +456,7 @@ import type {
   Session,
   SessionComposerSettings,
   SessionRunStatus,
+  SessionTopicOrigin,
   ScheduledTaskConfig,
   ScheduledTaskWeekday,
 } from './types';
@@ -1532,11 +1555,22 @@ function randomSessionId(): string {
   return `s_${Math.random().toString(16).slice(2)}_${Date.now().toString(16)}`;
 }
 
-function makeSession(locale: Locale = DEFAULT_LOCALE): Session {
+function makeSession(
+  locale: Locale = DEFAULT_LOCALE,
+  options: {
+    title?: string;
+    parentSessionId?: string;
+    topicOrigin?: SessionTopicOrigin;
+  } = {},
+): Session {
   const ts = Date.now();
   return {
     id: shortId('s'),
-    title: untitledSessionTitle(locale),
+    title: options.title ?? untitledSessionTitle(locale),
+    ...(options.parentSessionId
+      ? { parentSessionId: options.parentSessionId }
+      : {}),
+    ...(options.topicOrigin ? { topicOrigin: options.topicOrigin } : {}),
     createdAt: ts,
     updatedAt: ts,
     // New sessions default to chat-type; the first workflow touch flips this on.
@@ -2214,13 +2248,35 @@ const pendingSessionRunStatuses = new Map<string, PendingSessionRunStatus>();
 // while it drains them. A counter keeps overlapping quit callers scoped.
 let quitPersistenceDepth = 0;
 
+export function normalizeParentSessionId(
+  value: string | null | undefined,
+): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value : undefined;
+}
+
+export function normalizeTopicOrigin(
+  value: SessionTopicOrigin | null | undefined,
+): SessionTopicOrigin | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const kind = (value as { kind?: unknown }).kind;
+  if (kind !== 'fork' && kind !== 'branch' && kind !== 'digest') return undefined;
+  const messageId = (value as { messageId?: unknown }).messageId;
+  return typeof messageId === 'string' && messageId.length > 0
+    ? { kind, messageId }
+    : { kind };
+}
+
 export function sessionFromSummary(summary: SessionSummary): Session {
   const pending = pendingSessionRunStatuses.get(runKey(summary.workspaceId, summary.id));
   const runStatus = historySessionRunStatus(pending ? pending.status : summary.runStatus);
   const scheduledTask = normalizeScheduledTask(summary.scheduledTask);
+  const topicOrigin = normalizeTopicOrigin(summary.topicOrigin);
+  const parentSessionId = normalizeParentSessionId(summary.parentSessionId);
   return {
     id: summary.id,
     workspaceId: summary.workspaceId,
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(topicOrigin ? { topicOrigin } : {}),
     title: summary.title,
     createdAt: summary.createdAt,
     updatedAt: summary.updatedAt,
@@ -2242,9 +2298,13 @@ export function summaryFromRecord(record: SessionRecord): SessionSummary {
   const last = record.messages[record.messages.length - 1]?.text?.trim();
   const runStatus = record.meta?.runStatus;
   const scheduledTask = normalizeScheduledTask(record.meta?.scheduledTask);
+  const parentSessionId = normalizeParentSessionId(record.meta?.parentSessionId);
+  const topicOrigin = normalizeTopicOrigin(record.meta?.topicOrigin);
   return {
     id: record.id,
     workspaceId: record.workspaceId,
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(topicOrigin ? { topicOrigin } : {}),
     title: record.title,
     isWorkflow: record.isWorkflow,
     createdAt: record.createdAt,
@@ -3453,8 +3513,7 @@ function branchSessionTitle(
       ? sourceTitle
       : messages.find((message) => message.role === 'user' && message.text.trim())
           ?.text;
-  const prefix = locale === 'en-US' ? 'Branch: ' : '分支：';
-  return titleFromText(`${prefix}${source?.trim() || fallback}`, fallback);
+  return topicChildTitle(source?.trim() || fallback, locale);
 }
 
 async function branchChatSessionFromMessage(messageId: string): Promise<void> {
@@ -3463,6 +3522,20 @@ async function branchChatSessionFromMessage(messageId: string): Promise<void> {
   if (branchMessages.length === 0) return;
 
   const sourceSession = sessionForKey(state, activeWorkflowSessionKey(state));
+  const workspaceId = state.activeWorkspaceId;
+  const sourceSessions = workspaceId
+    ? sessionsForWorkspaceState(state, workspaceId)
+    : state.sessions;
+  // A session at the deepest level cannot own children; the fork still works,
+  // it just lands as a new topic root instead of an invisible fourth level.
+  const parentSessionId =
+    sourceSession &&
+    sessionTreeDepth(sourceSessions, sourceSession.id) < MAX_SESSION_TREE_DEPTH
+      ? sourceSession.id
+      : undefined;
+  const topicOrigin: SessionTopicOrigin | undefined = parentSessionId
+    ? { kind: 'branch', messageId }
+    : undefined;
   const title = branchSessionTitle(
     sourceSession?.title ?? state.workflow.meta?.name,
     branchMessages,
@@ -3476,7 +3549,6 @@ async function branchChatSessionFromMessage(messageId: string): Promise<void> {
     composer: state.composer,
     gatewaySelection,
   };
-  const workspaceId = state.activeWorkspaceId;
 
   if (!state.historyReady || !workspaceId) {
     const createdAt = Date.now();
@@ -3485,6 +3557,8 @@ async function branchChatSessionFromMessage(messageId: string): Promise<void> {
       .find((message) => message.text.trim());
     const session: Session = {
       id: shortId('s'),
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(topicOrigin ? { topicOrigin } : {}),
       title,
       createdAt,
       updatedAt: createdAt,
@@ -3545,6 +3619,9 @@ async function branchChatSessionFromMessage(messageId: string): Promise<void> {
     isWorkflow: false,
     messages: branchMessages,
     title,
+    ...(parentSessionId
+      ? { meta: { parentSessionId, topicOrigin } }
+      : {}),
   });
   const sessionKey = { workspaceId, sessionId: record.id };
   useStore.setState((s) => {
@@ -3562,11 +3639,34 @@ async function branchChatSessionFromMessage(messageId: string): Promise<void> {
   await activateHistorySession(record.id, workspaceId);
 }
 
-async function createNewChatSession(): Promise<string> {
+interface NewChatSessionOptions {
+  title?: string;
+  /** Topic parent; written on create so no second patch can fail halfway. */
+  parentSessionId?: string;
+  topicOrigin?: SessionTopicOrigin;
+  /**
+   * Create the session without switching the visible conversation to it. Used
+   * when the model dispatches work to a child session: the child must appear in
+   * the Sidebar tree and start running, while the parent stays on screen.
+   */
+  background?: boolean;
+}
+
+async function createNewChatSession(
+  options: NewChatSessionOptions = {},
+): Promise<string> {
   const state = useStore.getState();
   let workspaceId = state.activeWorkspaceId;
-  const title = untitledSessionTitle(state.locale);
+  const title = options.title ?? untitledSessionTitle(state.locale);
   const workflow = chatWorkflow(title, state.locale);
+
+  // A background child needs a real workspace + history record: sendPrompt
+  // scopes its cwd and persistence through workspaceId, and the Sidebar tree
+  // is rebuilt from the history index. Without either, refuse instead of
+  // silently creating a detached session nobody can find.
+  if (options.background && (!state.historyReady || !workspaceId)) {
+    throw new Error('历史记录尚未就绪，无法在后台创建子会话');
+  }
 
   // No workspace selected yet: fall back to a default workspace folder so the
   // new session has a real cwd instead of being a detached local-only session.
@@ -3610,7 +3710,11 @@ async function createNewChatSession(): Promise<string> {
   }
 
   if (!state.historyReady || !workspaceId) {
-    const session = makeSession(state.locale);
+    const session = makeSession(state.locale, {
+      title,
+      parentSessionId: options.parentSessionId,
+      topicOrigin: options.topicOrigin,
+    });
     useStore.setState((s) => {
       const sessionKey = {
         workspaceId: s.activeWorkspaceId ?? null,
@@ -3650,6 +3754,10 @@ async function createNewChatSession(): Promise<string> {
     id: sessionId,
     workspaceId,
     title,
+    ...(options.parentSessionId
+      ? { parentSessionId: options.parentSessionId }
+      : {}),
+    ...(options.topicOrigin ? { topicOrigin: options.topicOrigin } : {}),
     createdAt: now,
     updatedAt: now,
     isWorkflow: false,
@@ -3666,6 +3774,14 @@ async function createNewChatSession(): Promise<string> {
   const persistenceKey = runKey(workspaceId, sessionId);
   const sessionPersisted = historyStore.createSession({
     workspaceId, id: sessionId, isWorkflow: false, messages: [], title,
+    ...(options.parentSessionId
+      ? {
+          meta: {
+            parentSessionId: options.parentSessionId,
+            topicOrigin: options.topicOrigin ?? { kind: 'fork' as const },
+          },
+        }
+      : {}),
   }).then(() => {});
   pendingSessionCreations.set(persistenceKey, sessionPersisted);
   void sessionPersisted.catch(() => {});
@@ -3679,12 +3795,22 @@ async function createNewChatSession(): Promise<string> {
       fallbackComposer,
     );
     saveComposerSoon({
-      composer: composerPatch.composer,
+      // A background child must not overwrite the parent's active composer.
+      composer: options.background ? s.composer : composerPatch.composer,
       composerBySession: composerPatch.composerBySession,
       workspaceHistory: s.workspaceHistory,
     });
     const existing = s.sessionTree[workspaceId] ?? s.sessions;
     const sessions = [session, ...existing.filter((it) => it.id !== sessionId)];
+    const placement = {
+      sessions,
+      sessionTree: { ...s.sessionTree, [workspaceId]: sessions },
+    };
+    // A dispatched child is created *behind* the parent: publish its row and
+    // composer snapshot, but never steal activeSessionId / messages / workflow.
+    if (options.background) {
+      return { ...placement, composerBySession: composerPatch.composerBySession };
+    }
     return {
       workflow: composerPatch.workflow,
       composer: composerPatch.composer,
@@ -3692,8 +3818,7 @@ async function createNewChatSession(): Promise<string> {
       selectedNodeId: null,
       dirty: false,
       ...emptyRunProgress(),
-      sessions,
-      sessionTree: { ...s.sessionTree, [workspaceId]: sessions },
+      ...placement,
       activeSessionId: sessionId,
       selectedWorkspaceId: s.selectedWorkspaceId ?? workspaceId,
       messages: [],
@@ -3727,6 +3852,514 @@ async function createNewChatSession(): Promise<string> {
     }
   })();
   return sessionId;
+}
+
+function topicChildTitle(parentTitle: string | undefined, locale: Locale): string {
+  // Reserve room for the suffix: titleFromText caps the whole title at 36
+  // characters, so a long parent title must not swallow " · 子会话".
+  const base = (parentTitle?.trim() || untitledSessionTitle(locale)).slice(0, 24);
+  return titleFromText(
+    `${base} · ${t(locale, 'sidebar.topicChildSuffix')}`,
+    base,
+  );
+}
+
+/**
+ * Attach a session to a topic parent (or promote it back to a root with
+ * `parentSessionId = null`). The guard rejects self-parenting, cycles,
+ * cross-workspace targets and trees deeper than three levels.
+ *
+ * The record is written first; the in-memory list only changes after the write
+ * succeeds, so a rejected history write cannot leave the sidebar showing a tree
+ * that will disappear on reload.
+ */
+async function setSessionTopicParent(
+  sessionId: string,
+  workspaceId: string | null,
+  parentSessionId: string | null,
+  topicOrigin?: SessionTopicOrigin,
+): Promise<boolean> {
+  const state = useStore.getState();
+  const targetWorkspaceId = workspaceId ?? state.activeWorkspaceId;
+  if (!targetWorkspaceId) return false;
+
+  const sessions = sessionsForWorkspaceState(state, targetWorkspaceId);
+  const session = sessions.find((item) => item.id === sessionId);
+  if (!session) return false;
+
+  const normalizedParent = normalizeParentSessionId(parentSessionId);
+  if (normalizedParent) {
+    if (normalizedParent === sessionId) return false;
+    if (!sessions.some((item) => item.id === normalizedParent)) return false;
+    if (wouldCreateSessionCycle(sessions, sessionId, normalizedParent)) {
+      return false;
+    }
+    const depth =
+      sessionTreeDepth(sessions, normalizedParent) +
+      1 +
+      sessionSubtreeHeight(sessions, sessionId);
+    if (depth > MAX_SESSION_TREE_DEPTH) return false;
+  }
+
+  const nextOrigin = normalizedParent
+    ? normalizeTopicOrigin(topicOrigin) ?? { kind: 'fork' as const }
+    : undefined;
+  try {
+    await historyStore.updateSession(targetWorkspaceId, sessionId, {
+      meta: {
+        parentSessionId: normalizedParent ?? null,
+        topicOrigin: nextOrigin ?? null,
+      },
+      preserveUpdatedAt: true,
+    });
+  } catch (error) {
+    console.warn('[session-topic] failed to persist parent', error);
+    return false;
+  }
+
+  useStore.setState((s) => {
+    const update = (item: Session): Session =>
+      item.id === sessionId
+        ? { ...item, parentSessionId: normalizedParent ?? null, topicOrigin: nextOrigin }
+        : item;
+    const tree = s.sessionTree[targetWorkspaceId];
+    return {
+      sessions:
+        s.activeWorkspaceId === targetWorkspaceId
+          ? s.sessions.map(update)
+          : s.sessions,
+      sessionTree: tree
+        ? { ...s.sessionTree, [targetWorkspaceId]: tree.map(update) }
+        : s.sessionTree,
+    };
+  });
+  return true;
+}
+
+/**
+ * Create an empty child under a topic root and open it. Depth is checked
+ * before touching history; switching into another workspace waits for that
+ * workspace to become active so the child lands in the parent's bucket.
+ */
+async function createTopicChildSession(
+  parentSessionId: string,
+  workspaceId: string,
+): Promise<string | null> {
+  const state = useStore.getState();
+  const sessions = sessionsForWorkspaceState(state, workspaceId);
+  const parent = sessions.find((item) => item.id === parentSessionId);
+  if (!parent) return null;
+  if (sessionTreeDepth(sessions, parentSessionId) >= MAX_SESSION_TREE_DEPTH) {
+    console.warn('[session-topic] depth limit reached', parentSessionId);
+    return null;
+  }
+
+  if (state.activeWorkspaceId !== workspaceId) {
+    const workspace = state.workspaces.find((item) => item.id === workspaceId);
+    if (!workspace?.path) return null;
+    await activateWorkspacePath(workspace.path);
+    if (useStore.getState().activeWorkspaceId !== workspaceId) return null;
+  }
+
+  return createNewChatSession({
+    title: topicChildTitle(parent.title, state.locale),
+    parentSessionId,
+    topicOrigin: { kind: 'fork' },
+  });
+}
+
+/** One model reply may dispatch a handful of children; more is almost always a loop. */
+const MAX_SPAWNED_CHILDREN_PER_TURN = 4;
+/** Keep a single child prompt bounded so a runaway reply can't blow the store. */
+const MAX_SPAWN_PROMPT_CHARS = 24_000;
+/** One child's digest excerpt. Long enough for a verdict, short enough to stay readable. */
+const MAX_SPAWN_RESULT_CHARS = 1_500;
+/** Whole digest cap; past this the message is more log than summary. */
+const MAX_SPAWN_DIGEST_CHARS = 12_000;
+/** How long to wait for a still-running parent turn before retrying the digest write. */
+const SPAWN_DIGEST_RETRY_MS = 2_000;
+const SPAWN_DIGEST_MAX_ATTEMPTS = 900; // ~30 minutes
+
+type SpawnOutcome =
+  | { ok: true; sessionId: string; title: string }
+  | { ok: false; error: string };
+
+type SpawnTerminal = 'completed' | 'cancelled' | 'failed';
+
+interface SpawnChild {
+  sessionId: string;
+  title: string;
+  /** Human-readable runtime + model label, echoed in the digest. */
+  route: string;
+  terminal?: SpawnTerminal;
+}
+
+interface SpawnBatch {
+  parentSessionId: string;
+  workspaceId: string;
+  children: SpawnChild[];
+  pending: number;
+  finalized: boolean;
+  /** Invalidates callbacks from a previous test/app lifetime. */
+  generation: number;
+}
+
+/** Live batches only; they die with the process and never touch persisted state. */
+const spawnBatches = new Set<SpawnBatch>();
+let spawnBatchGeneration = 0;
+
+/** Label used in the parent bubble and the digest. */
+function spawnSelectionLabel(selection: GatewaySelection): string {
+  const model =
+    selection.modelOverride?.trim() ||
+    (selection.modelClass && selection.modelClass !== 'default'
+      ? selection.modelClass
+      : '');
+  return `${runtimeAdapterLabel(selection.adapter)}${model ? ` · ${model}` : ' · 默认模型'}`;
+}
+
+/**
+ * Turn a spawn request's optional `agent` / `model` into a concrete selection.
+ * Explicit `agent` means "run that CLI with the machine's own login", so the
+ * parent's provider/channel must NOT leak into it; no `agent` means inherit the
+ * parent and only optionally override the model.
+ */
+function spawnGatewaySelection(
+  parent: GatewaySelection,
+  request: SpawnRequest,
+): { selection: GatewaySelection; error?: string } {
+  const adapter = normalizeSpawnAdapter(request.agent);
+  if (adapter === null) {
+    return {
+      selection: parent,
+      error: `不支持的运行时「${request.agent}」；可用：claude-code、codex、gemini、kimi、deepseek-harness、zcode、grok`,
+    };
+  }
+  if (adapter) {
+    return {
+      selection: normalizeGatewaySelection({
+        adapter,
+        modelClass: 'default',
+        systemDefault: true,
+        ...(request.model ? { modelOverride: request.model } : {}),
+        ...(request.thinking ? { thinkingLevel: request.thinking } : {}),
+      }),
+    };
+  }
+  const base = normalizeGatewaySelection(parent);
+  if (!request.model && !request.thinking) return { selection: base };
+  return {
+    selection: normalizeGatewaySelection({
+      ...base,
+      ...(request.model ? { modelOverride: request.model } : {}),
+      ...(request.thinking ? { thinkingLevel: request.thinking } : {}),
+    }),
+  };
+}
+
+/**
+ * Seed the child's per-session composer BEFORE `sendPrompt` reads it. The
+ * external-session path resolves the child's gateway from this map, so the
+ * selection also survives reloads and later user turns in that child.
+ */
+function rememberSpawnedSessionComposer(
+  workspaceId: string,
+  sessionId: string,
+  selection: GatewaySelection,
+): void {
+  const state = useStore.getState();
+  const key = workflowSessionKeyId({ workspaceId, sessionId });
+  const parentKey = activeWorkflowSessionKey(state);
+  const composer =
+    state.composerBySession[workflowSessionKeyId(parentKey)]?.composer ?? state.composer;
+  const composerBySession: Record<string, SessionComposerSettings> = {
+    ...state.composerBySession,
+    [key]: { composer, gatewaySelection: selection },
+  };
+  useStore.setState({ composerBySession });
+  saveComposerSoon({
+    composer: state.composer,
+    composerBySession,
+    workspaceHistory: state.workspaceHistory,
+  });
+}
+
+function createSpawnBatch(parentSessionId: string, workspaceId: string): SpawnBatch {
+  const batch: SpawnBatch = {
+    parentSessionId,
+    workspaceId,
+    children: [],
+    pending: 0,
+    finalized: false,
+    generation: spawnBatchGeneration,
+  };
+  spawnBatches.add(batch);
+  return batch;
+}
+
+function settleSpawnChild(
+  batch: SpawnBatch,
+  child: SpawnChild,
+  terminal: SpawnTerminal,
+): void {
+  if (child.terminal) return;
+  child.terminal = terminal;
+  batch.pending -= 1;
+  if (batch.pending > 0 || batch.finalized) return;
+  batch.finalized = true;
+  spawnBatches.delete(batch);
+  void finalizeSpawnBatch(batch);
+}
+
+/** Drop a child that never started; an all-failed batch must not emit a digest. */
+function abandonSpawnChild(batch: SpawnBatch, child: SpawnChild): void {
+  const index = batch.children.indexOf(child);
+  if (index >= 0) batch.children.splice(index, 1);
+  batch.pending = Math.max(0, batch.pending - 1);
+  if (batch.pending === 0 && !batch.finalized) {
+    batch.finalized = true;
+    spawnBatches.delete(batch);
+  }
+}
+
+function cleanSpawnResultText(text: string): string {
+  return stripCliProgressMarkers(text)
+    .replace(/^⏱[^\n]*(?:\n|$)/gm, '')
+    .replace(/^⚙ (?:路由|模型)：[^\n]*(?:\n|$)/gm, '')
+    .replace(/^⟳[^\n]*(?:\n|$)/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+async function readSpawnChildResult(
+  workspaceId: string,
+  child: SpawnChild,
+): Promise<string> {
+  try {
+    const record = await historyStore.getSession(workspaceId, child.sessionId);
+    const messages = record?.messages ?? [];
+    // Prefer the last substantive assistant message: a child often ends with a
+    // one-line "完成。" after the actual verdict, which would make the digest
+    // useless.
+    const assistants = messages.filter(
+      (message) =>
+        message.role === 'assistant' && !message.localOnly && message.text.trim(),
+    );
+    const substantive = [...assistants]
+      .reverse()
+      .find((message) => cleanSpawnResultText(message.text).length >= 40);
+    const chosen = substantive ?? assistants.at(-1);
+    const cleaned = cleanSpawnResultText(chosen?.text ?? '');
+    if (!cleaned) return '';
+    return cleaned.length > MAX_SPAWN_RESULT_CHARS
+      ? `${cleaned.slice(0, MAX_SPAWN_RESULT_CHARS)}…`
+      : cleaned;
+  } catch (error) {
+    console.warn('[session-spawn] failed to read child result', error);
+    return '';
+  }
+}
+
+function truncateSpawnDigest(text: string): string {
+  return text.length > MAX_SPAWN_DIGEST_CHARS
+    ? `${text.slice(0, MAX_SPAWN_DIGEST_CHARS)}\n…（汇总过长，已截断；完整结论见各子会话。）`
+    : text;
+}
+
+/**
+ * Wait until the parent turn is fully idle before writing. Appending while the
+ * parent's `runChatTurn` still owns its message snapshot would be overwritten by
+ * that turn's final persist, losing the digest.
+ */
+function parentSessionBusy(
+  state: ReturnType<typeof useStore.getState>,
+  batch: SpawnBatch,
+): boolean {
+  const key = { workspaceId: batch.workspaceId, sessionId: batch.parentSessionId };
+  return (
+    hasSessionKey(state.chattingSessions, key) ||
+    hasSessionKey(state.jobSessions, key) ||
+    hasSessionKey(state.waitingInputSessions, key) ||
+    (state.activeWorkspaceId === batch.workspaceId &&
+      state.activeSessionId === batch.parentSessionId &&
+      state.mode === 'running')
+  );
+}
+
+async function finalizeSpawnBatch(batch: SpawnBatch): Promise<void> {
+  if (batch.generation !== spawnBatchGeneration) return;
+  if (batch.children.length === 0) return;
+  try {
+    await historyStore.flush();
+  } catch {
+    // A flush failure must not discard the digest; the reads below may still work.
+  }
+  const results = await Promise.all(
+    batch.children.map(async (child) => ({
+      child,
+      text: await readSpawnChildResult(batch.workspaceId, child),
+    })),
+  );
+  const completed = results.filter((item) => item.child.terminal === 'completed').length;
+  const unfinished = results.length - completed;
+  const lines = [
+    `【子会话汇总】本次派发的 ${results.length} 个子会话已全部结束（${completed} 完成${unfinished ? ` / ${unfinished} 未完成` : ''}）。`,
+  ];
+  results.forEach((item, index) => {
+    const icon =
+      item.child.terminal === 'completed'
+        ? '✓'
+        : item.child.terminal === 'cancelled'
+          ? '⏹'
+          : '✗';
+    lines.push('');
+    lines.push(`${index + 1}. ${icon} ${item.child.title}（${item.child.route}）`);
+    if (item.text) lines.push(item.text);
+    else if (item.child.terminal === 'cancelled') lines.push('（已取消，没有最终结论。）');
+    else lines.push('（没有读到最终结论，请打开该子会话查看过程。）');
+  });
+  const note: Message = {
+    id: shortId('m'),
+    role: 'assistant',
+    createdAt: Date.now(),
+    text: truncateSpawnDigest(lines.join('\n')),
+  };
+  void deliverSpawnDigest(batch, note, 0);
+}
+
+async function deliverSpawnDigest(
+  batch: SpawnBatch,
+  note: Message,
+  attempt: number,
+): Promise<void> {
+  if (batch.generation !== spawnBatchGeneration) return;
+  const state = useStore.getState();
+  if (parentSessionBusy(state, batch)) {
+    if (attempt >= SPAWN_DIGEST_MAX_ATTEMPTS) {
+      console.warn('[session-spawn] parent stayed busy; digest not written', batch.parentSessionId);
+      return;
+    }
+    setTimeout(
+      () => void deliverSpawnDigest(batch, note, attempt + 1),
+      SPAWN_DIGEST_RETRY_MS,
+    );
+    return;
+  }
+  try {
+    const record = await historyStore.getSession(batch.workspaceId, batch.parentSessionId);
+    if (!record) return;
+    await historyStore.appendMessage(batch.workspaceId, batch.parentSessionId, note);
+  } catch (error) {
+    console.warn('[session-spawn] failed to persist digest', error);
+    return;
+  }
+  useStore.setState((current) =>
+    current.activeWorkspaceId === batch.workspaceId &&
+    current.activeSessionId === batch.parentSessionId
+      ? { messages: [...current.messages, note] }
+      : current,
+  );
+}
+
+/**
+ * Create a child session in the background and immediately start it with the
+ * dispatched prompt. This is the store half of the `<<UGS_SPAWN>>` protocol:
+ * the parent turn stays the visible conversation, the child shows up in the
+ * topic tree and runs its own turn.
+ *
+ * Differences from {@link createTopicChildSession}:
+ * - never switches the visible session (`background: true`);
+ * - starts the child instead of leaving it empty;
+ * - optionally pins the child to another runtime CLI / model;
+ * - returns a structured failure so the parent bubble can say WHY dispatch
+ *   failed instead of claiming a child exists.
+ */
+async function spawnTopicChildSession(
+  batch: SpawnBatch | null,
+  parentSessionId: string,
+  workspaceId: string,
+  request: SpawnRequest,
+): Promise<SpawnOutcome> {
+  const state = useStore.getState();
+  const sessions = sessionsForWorkspaceState(state, workspaceId);
+  const parent = sessions.find((item) => item.id === parentSessionId);
+  if (!parent) return { ok: false, error: '父会话不存在或已被删除' };
+  if (sessionTreeDepth(sessions, parentSessionId) >= MAX_SESSION_TREE_DEPTH) {
+    return { ok: false, error: `话题树最多 ${MAX_SESSION_TREE_DEPTH} 层，当前会话不能再派发子会话` };
+  }
+  if (state.activeWorkspaceId !== workspaceId) {
+    return { ok: false, error: '父会话所在工作区当前未激活，无法创建子会话' };
+  }
+  const prompt = request.prompt.trim().slice(0, MAX_SPAWN_PROMPT_CHARS);
+  if (!prompt) return { ok: false, error: '子会话任务说明为空' };
+  const parentSelection =
+    state.composerBySession[workflowSessionKeyId({ workspaceId, sessionId: parentSessionId })]
+      ?.gatewaySelection ??
+    workflowDefaultGatewaySelection(state.workflow, state.composer.model);
+  const selection = spawnGatewaySelection(parentSelection, request);
+  if (selection.error) return { ok: false, error: selection.error };
+  if (request.agent && isTauri()) {
+    const runtime = await primeCliRuntime().catch(() => null);
+    if (runtime && !isCliAdapterAvailable(selection.selection.adapter, runtime)) {
+      // The cached scan can be stale (CLI installed after app start). Re-resolve
+      // once through the same path the turn will use before refusing.
+      const invocation = await resolveCliInvocation(selection.selection.adapter).catch(
+        () => null,
+      );
+      if (!invocation || invocation.status !== 'ready') {
+        return {
+          ok: false,
+          error: `本机未检测到 ${runtimeAdapterLabel(selection.selection.adapter)} CLI；请先在「设置 > CLI」中配置，或去掉 agent 字段使用主会话渠道`,
+        };
+      }
+    }
+  }
+  const title = request.title?.trim() || topicChildTitle(parent.title, state.locale);
+  const route = spawnSelectionLabel(selection.selection);
+
+  let sessionId: string;
+  try {
+    sessionId = await createNewChatSession({
+      title,
+      parentSessionId,
+      topicOrigin: { kind: 'fork' },
+      background: true,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  // The selection MUST be in place before sendPrompt resolves the child route.
+  rememberSpawnedSessionComposer(workspaceId, sessionId, selection.selection);
+  const child: SpawnChild | null = batch
+    ? { sessionId, title, route }
+    : null;
+  if (batch && child) {
+    batch.children.push(child);
+    batch.pending += 1;
+  }
+
+  const started = useStore.getState().sendPrompt(prompt, {
+    externalSession: { workspaceId, sessionId, messages: [] },
+    onChatTerminal: (terminal) => {
+      if (batch && child) settleSpawnChild(batch, child, terminal);
+    },
+  });
+  if (!started) {
+    if (batch && child) abandonSpawnChild(batch, child);
+    return { ok: false, error: '子会话已创建但未能启动（当前渠道可能不可用）' };
+  }
+  return { ok: true, sessionId, title };
+}
+
+/** Render the parent-bubble report for one spawn request outcome. */
+function spawnOutcomeLine(outcome: SpawnOutcome, label: string): string {
+  return outcome.ok
+    ? `✓ 已派发子会话「${label}」→ 见左侧话题树，子会话已开始执行。`
+    : `✗ 子会话「${label}」派发失败：${outcome.error}。`;
 }
 
 const pendingSessionHandoffs = new Set<string>();
@@ -5338,6 +5971,12 @@ export const useStore = create<StoreState>((set, get) => ({
     void deleteHistorySession(sessionId, workspaceId);
   },
 
+  createTopicChildSession: (parentSessionId, workspaceId) =>
+    createTopicChildSession(parentSessionId, workspaceId),
+
+  setSessionTopicParent: (sessionId, workspaceId, parentSessionId) =>
+    setSessionTopicParent(sessionId, workspaceId, parentSessionId),
+
   deleteWorkspaceHistory: (workspaceId) => {
     void deleteHistoryWorkspace(workspaceId);
   },
@@ -6934,6 +7573,11 @@ ${previousReply.slice(0, 4000)}
           detectRequestedGenKinds(turnText),
         );
         const genInstructionBlock = genKinds.length ? genInstruction(genKinds) : '';
+        // When the user's own message says "开子会话/子代理", make dispatch a
+        // hard constraint instead of an optional capability. Without this the
+        // model tends to narrate "我开了一个子会话" and then run the work in the
+        // parent — the exact regression this protocol exists to fix.
+        const spawnForced = userExplicitlyRequestedSpawn(turnText);
         const chatSystem = [
           SIMPLE_CHAT_SYSTEM,
           languageAdaptationPrompt(state.locale),
@@ -6946,6 +7590,11 @@ ${previousReply.slice(0, 4000)}
           gameExpertBlock,
           simpleAssetCapabilityBlock,
           genInstructionBlock,
+          // Model-driven child sessions. Unlike asset generation this is not
+          // gated on a slash command: any chat turn may decompose long or
+          // parallel work and hand it to a child session.
+          ch.sessionId ? SPAWN_INSTRUCTION : '',
+          ch.sessionId && spawnForced ? SPAWN_FORCED_INSTRUCTION : '',
           projectEngineGuidance,
           knowledgeContext,
           useCli ? projectMcpGuidance : '',
@@ -6979,6 +7628,9 @@ ${previousReply.slice(0, 4000)}
           // 正好只在需要自动生成的回合占用 argv 预算。
           simpleAssetCapabilityBlock,
           genInstructionBlock,
+          // Argv budget: compact spawn instruction only.
+          ch.sessionId ? SPAWN_INSTRUCTION_COMPACT : '',
+          ch.sessionId && spawnForced ? SPAWN_FORCED_INSTRUCTION : '',
         ].join('');
         // ZCode（zcode）与 dsh 一样把整轮任务作为单个 argv 值（`--prompt`）
         // 传给 CLI（无 stdin），命令行长度的风险同样存在（直连 node 后上限
@@ -7306,11 +7958,13 @@ ${previousReply.slice(0, 4000)}
               // the CLI's terminal result, which would re-inject the raw
               // <<UGS_MEMORY>>/<<UGS_RECALL>>/<<UGS_GEN>>/<<UGS_ASK>> JSON into
               // the bubble.
-              latestCliLive = stripGenRequests(
-                stripRecall(
-                  stripMemoryWrites(
-                    stripInteraction(
-                      legacyXmlToolsToSentinels(live, { streamingTail: true }),
+              latestCliLive = stripSpawns(
+                stripGenRequests(
+                  stripRecall(
+                    stripMemoryWrites(
+                      stripInteraction(
+                        legacyXmlToolsToSentinels(live, { streamingTail: true }),
+                      ),
                     ),
                   ),
                 ),
@@ -7513,6 +8167,64 @@ ${previousReply.slice(0, 4000)}
                 continue;
               }
             }
+            // Model-driven child sessions (`<<UGS_SPAWN>>`). A spawn block is a
+            // HANDOFF: create the children under this session, start each with
+            // its own prompt, report the dispatch, and end the parent turn. It
+            // must run before the interaction fallback so the block is never
+            // mistaken for prose or turned into a clickable question.
+            const spawnRequests = parseSpawns(answer);
+            if (spawnRequests.length) {
+              const capped = spawnRequests.slice(0, MAX_SPAWNED_CHILDREN_PER_TURN);
+              // NEVER keep the protocol JSON in the bubble, even if every
+              // dispatch ends up failing.
+              const spawnPreface = retainRound(
+                stripSpawns(answer),
+                `已拆解任务，正在派发 ${capped.length} 个子会话…`,
+              );
+              const parentSessionId = ch.sessionId;
+              const parentWorkspaceId = ch.workspaceId;
+              // One batch per parent turn: the digest is written only after
+              // EVERY child in this dispatch reaches a terminal state.
+              const batch =
+                parentSessionId && parentWorkspaceId
+                  ? createSpawnBatch(parentSessionId, parentWorkspaceId)
+                  : null;
+              const report: string[] = [];
+              for (const request of capped) {
+                const label = request.title?.trim() || '子会话';
+                setActive(
+                  withAiTiming(
+                    routedBody(
+                      routeLine,
+                      `${spawnPreface}\n\n⟳ 正在创建并启动「${label}」…`,
+                    ),
+                  ),
+                  true,
+                );
+                if (!parentSessionId || !parentWorkspaceId) {
+                  report.push(
+                    '✗ 当前会话缺少工作区/会话身份，无法派发子会话；请先保存到工作区再试。',
+                  );
+                  break;
+                }
+                const outcome = await spawnTopicChildSession(
+                  batch,
+                  parentSessionId,
+                  parentWorkspaceId,
+                  request,
+                );
+                report.push(spawnOutcomeLine(outcome, label));
+              }
+              if (batch && batch.children.length === 0) spawnBatches.delete(batch);
+              if (spawnRequests.length > capped.length) {
+                report.push(
+                  `（本轮派发请求超过 ${MAX_SPAWNED_CHILDREN_PER_TURN} 个，其余已忽略；如需更多请再发起。）`,
+                );
+              }
+              if (report.length === 0) report.push('✗ 没有可派发的子会话。');
+              finalAnswer = [spawnPreface, ...report].filter(Boolean).join('\n\n');
+              break;
+            }
             let req = parseInteraction(answer);
             if (!req) {
               // Protocol fallback: the model asked a question as plain text
@@ -7577,6 +8289,9 @@ ${previousReply.slice(0, 4000)}
           // JSON never shows, even when generation wasn't authorized this turn
           // (no matching mode) or the round budget ran out before executing it.
           finalAnswer = stripGenRequests(finalAnswer);
+          // A spawn block that survived (round budget exhausted, dispatch
+          // aborted) must never leak its JSON into the final bubble either.
+          finalAnswer = stripSpawns(finalAnswer);
           // Long-term memory: strip every <<UGS_MEMORY>> block from the visible
           // prose UNCONDITIONALLY. Hiding protocol JSON must never depend on the
           // write switch — otherwise disabling "写入记忆" leaks the raw block
@@ -8669,6 +9384,8 @@ function clearPendingChatTurns(sessionKey: string): void {
  * serialize through it. Call from afterEach to keep tests isolated.
  */
 export function __resetSimpleChatRuntimeForTests(): void {
+  spawnBatchGeneration += 1;
+  spawnBatches.clear();
   pendingSessionRunStatuses.clear();
   chatTurnQueues.clear();
   chatTurnQueueEntries.clear();

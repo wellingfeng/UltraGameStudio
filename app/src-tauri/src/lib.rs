@@ -17,6 +17,7 @@ mod cache_cleanup;
 mod cc_switch_import;
 mod cli_runtime;
 mod gemini_account;
+mod grok_account;
 mod provider_usage;
 mod claude_usage;
 mod dsh_log;
@@ -15666,6 +15667,11 @@ fn env_has_value(env_vars: &HashMap<String, String>, key: &str) -> bool {
 
 const GOOGLE_GEMINI_API_ORIGIN: &str = "https://generativelanguage.googleapis.com";
 
+/// grok CLI talks to the xAI chat proxy with its OAuth session. Behind a
+/// system (WinINET) proxy it cannot connect at all — reqwest ignores the OS
+/// settings — and the turn hangs until the TCP connect timeout.
+const GROK_CLI_CHAT_PROXY_ORIGIN: &str = "https://cli-chat-proxy.grok.com";
+
 fn is_google_gemini_api(base_url: &str) -> bool {
     url::Url::parse(base_url).is_ok_and(|url| {
         url.origin().ascii_serialization() == GOOGLE_GEMINI_API_ORIGIN
@@ -19279,7 +19285,10 @@ async fn ai_cli_runtime(
                 .map_err(|e| format!("写入 grok 提示文件失败: {e}"))?;
             temp_files.push(TempFileGuard::new(prompt_path.clone()));
 
-            args.push("-p".into());
+            // grok ≥ 1.0.13: `-p/--single` and `--prompt-file` are mutually
+            // exclusive (clap error: "the argument '--single [<PROMPT>]' cannot
+            // be used with '--prompt-file <PATH>'"). The prompt already travels
+            // in the sidecar file, so `-p` must never be pushed here.
             args.push("--output-format".into());
             args.push("streaming-messages-json".into());
 
@@ -19662,6 +19671,10 @@ async fn ai_cli_runtime(
                 gemini_account::configure(&mut cmd, env)?;
             } else if google_gemini_channel {
                 configure_google_gemini_cli(&mut cmd, env);
+            } else if is_grok {
+                // OAuth (grok login) means no XAI_API_KEY to configure, but the
+                // spawn still needs an egress proxy when the machine has one.
+                configure_cli_https_proxy(&mut cmd, env, GROK_CLI_CHAT_PROXY_ORIGIN);
             }
         }
         if let Some(key) = codex_channel_key.as_deref() {
@@ -25558,6 +25571,32 @@ requires_openai_auth = true\n";
     }
 
     #[test]
+    fn grok_cli_inherits_system_proxy_and_keeps_explicit_one() {
+        // No explicit proxy: the host must hand grok the system proxy, otherwise
+        // the OAuth turn cannot reach cli-chat-proxy.grok.com and hangs.
+        let env = HashMap::new();
+        let mut cmd = Command::new("grok");
+        configure_cli_https_proxy(&mut cmd, &env, GROK_CLI_CHAT_PROXY_ORIGIN);
+        let has_system_proxy = hyper_util::client::proxy::matcher::Matcher::from_system()
+            .intercept(&GROK_CLI_CHAT_PROXY_ORIGIN.parse().unwrap())
+            .is_some();
+        if has_system_proxy {
+            let effective: HashMap<_, _> = cmd.get_envs().collect();
+            assert!(effective.contains_key(std::ffi::OsStr::new("HTTPS_PROXY")));
+        }
+
+        // An explicit proxy in the spawn env is never overridden.
+        let env = HashMap::from([(
+            "HTTPS_PROXY".to_string(),
+            "http://127.0.0.1:8000".to_string(),
+        )]);
+        let mut cmd = Command::new("grok");
+        configure_cli_https_proxy(&mut cmd, &env, GROK_CLI_CHAT_PROXY_ORIGIN);
+        let effective: HashMap<_, _> = cmd.get_envs().collect();
+        assert!(!effective.contains_key(std::ffi::OsStr::new("HTTPS_PROXY")));
+    }
+
+    #[test]
     fn normalizes_spawn_env_free_proxy_channel_models() {
         let mut env = HashMap::new();
         env.insert(
@@ -25933,6 +25972,9 @@ pub fn run() {
             gemini_account::list_gemini_account_models,
             gemini_account::list_gemini_account_catalog,
             gemini_account::open_gemini_account_login,
+            grok_account::open_grok_account_login,
+            grok_account::grok_account_status,
+            grok_account::list_grok_account_models,
             provider_usage::fetch_provider_usage,
             list_codex_models,
             list_zcode_models,

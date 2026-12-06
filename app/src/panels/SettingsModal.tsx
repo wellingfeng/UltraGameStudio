@@ -94,6 +94,7 @@ import {
   getProviderRuntimeInfo,
   GEMINI_API_BASE_URL,
   usesGeminiGoogleAccount,
+  usesGrokAccount,
   importDefaultChannelsConfig,
   isProviderBaseUrlValid,
   listProviders,
@@ -106,17 +107,20 @@ import { flushSecureStorage } from '@/lib/secureStorage';
 import { registerQuitFlushTask } from '@/lib/quitFlush';
 import { importCcSwitchProviders } from '@/lib/ccSwitchAutoImport';
 import {
+  getGrokAccountStatus,
   isTauri,
   installSkillFromText,
   installSkillFromUrl,
   localModelStatus,
   openExternal,
   openGeminiAccountLogin,
+  openGrokAccountLogin,
   runAutosaveNow,
   runManualCacheCleanup,
   setupComfyui,
   skillInstallTargets,
   type ComfyUiSetupModel,
+  type GrokAccountStatus,
   type LocalModelRuntimeStatus,
   type SkillInstallTarget,
   uninstallSkill,
@@ -3714,6 +3718,132 @@ function GeminiAccountLogin({ locale }: { locale: Locale }) {
   );
 }
 
+/**
+ * Grok 渠道的 xAI 账号（OAuth）登录。与 Google 账号登录同构：按钮拉起
+ * `grok login --oauth`，授权落地后 `~/.grok/auth.json` 出现，这里轮询到即
+ * 自动刷新账号模型目录。
+ */
+function GrokAccountLogin({ locale }: { locale: Locale }) {
+  const [pending, setPending] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [status, setStatus] = useState<{ text: string; error?: boolean } | null>(null);
+  const [account, setAccount] = useState<GrokAccountStatus | null>(null);
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    if (isTauri()) {
+      void getGrokAccountStatus()
+        .then((next) => {
+          if (aliveRef.current) setAccount(next);
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const syncModels = () => {
+    void refreshProviderModels({ kind: 'grok', apiKey: '', baseUrl: '' })
+      .then(() => {
+        window.dispatchEvent(new Event('ugs:model-list-changed'));
+      })
+      .catch(() => undefined);
+  };
+
+  const openLogin = async () => {
+    setPending(true);
+    setStatus(null);
+    try {
+      await openGrokAccountLogin();
+      setStatus({ text: t(locale, 'settings.models.grokLoginOpened') });
+      // 登录在独立控制台里完成，前端收不到完成事件；先立即查一次，之后按
+      // 固定间隔轮询，检测到凭据后刷新模型目录。
+      void (async () => {
+        for (let attempt = 0; attempt < 20 && aliveRef.current; attempt += 1) {
+          if (attempt > 0) {
+            await new Promise((resolve) => setTimeout(resolve, 3000));
+          }
+          const next = await getGrokAccountStatus().catch(() => null);
+          if (!aliveRef.current || !next) continue;
+          setAccount(next);
+          if (next.loggedIn) {
+            setStatus({ text: t(locale, 'settings.models.grokLoginDetected') });
+            syncModels();
+            return;
+          }
+        }
+      })();
+    } catch (err) {
+      setStatus({ text: describeError(err), error: true });
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const checkNow = async () => {
+    setChecking(true);
+    try {
+      const next = await getGrokAccountStatus();
+      setAccount(next);
+      if (next.loggedIn) {
+        setStatus(null);
+        syncModels();
+      } else {
+        setStatus({ text: t(locale, 'settings.models.grokLoginMissing') });
+      }
+    } catch (err) {
+      setStatus({ text: describeError(err), error: true });
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const buttonLabel = pending
+    ? t(locale, 'settings.models.grokLoginPending')
+    : t(locale, 'settings.models.grokLogin');
+
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          disabled={pending || !isTauri()}
+          onClick={() => void openLogin()}
+          className="rounded border border-border bg-panel px-2 py-1 text-xs text-fg-dim hover:border-accent hover:text-fg disabled:opacity-50"
+        >
+          {buttonLabel}
+        </button>
+        <button
+          type="button"
+          disabled={checking || !isTauri()}
+          onClick={() => void checkNow()}
+          className="rounded border border-border bg-panel px-2 py-1 text-xs text-fg-dim hover:border-accent hover:text-fg disabled:opacity-50"
+        >
+          {t(locale, 'settings.models.grokLoginRefresh')}
+        </button>
+        {account?.loggedIn && (
+          <span className="text-[11px] text-fg-faint">
+            {t(locale, 'settings.models.grokAccountSignedIn').replace(
+              '{email}',
+              account.email ?? 'xAI',
+            )}
+          </span>
+        )}
+      </div>
+      <p className="text-[11px] leading-relaxed text-fg-faint">
+        {t(locale, 'settings.models.grokAccountHelp')}
+      </p>
+      {status && (
+        <p role="status" className={cn('text-[11px]', status.error ? 'text-status-error' : 'text-fg-faint')}>
+          {status.text}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function DefaultChannelRow({
   provider,
   providers,
@@ -3777,6 +3907,7 @@ function DefaultChannelRow({
     model: modelValue.trim() || undefined,
   };
   const googleAccount = usesGeminiGoogleAccount(draftProvider);
+  const grokAccount = usesGrokAccount(draftProvider);
   const effectiveTransport =
     draftProvider.transport ?? defaultDraftTransport(draftProvider.kind);
   const draftRuntime = getProviderRuntimeInfo(draftProvider, {
@@ -3977,7 +4108,9 @@ function DefaultChannelRow({
           state={draftRuntime.status}
           label={googleAccount
             ? t(locale, 'settings.models.geminiAccount')
-            : providerStatusLabel(draftRuntime.status, locale)}
+            : grokAccount
+              ? t(locale, 'settings.models.grokAccount')
+              : providerStatusLabel(draftRuntime.status, locale)}
         />
         {provider.kind === 'gemini' && !googleAccount && (
           <span className="text-[11px] text-fg-faint">{t(locale, 'settings.models.geminiApi')}</span>
@@ -4040,6 +4173,7 @@ function DefaultChannelRow({
       </div>
 
       {googleAccount && <GeminiAccountLogin locale={locale} />}
+      {grokAccount && <GrokAccountLogin locale={locale} />}
       <div className="grid gap-3 lg:grid-cols-2">
         <label className="block space-y-1">
           <span className="text-[11px] font-medium text-fg-dim">
@@ -4808,12 +4942,15 @@ function ProviderEditor({
               value={
                 googleAccount
                   ? t(locale, 'settings.models.geminiAccount')
-                  : runtime.hasApiKey
-                    ? t(locale, 'settings.models.authConfigured')
-                    : t(locale, 'settings.models.authMissing')
+                  : usesGrokAccount(editor.draft)
+                    ? t(locale, 'settings.models.grokAccount')
+                    : runtime.hasApiKey
+                      ? t(locale, 'settings.models.authConfigured')
+                      : t(locale, 'settings.models.authMissing')
               }
             />
             {googleAccount && <GeminiAccountLogin locale={locale} />}
+            {usesGrokAccount(editor.draft) && <GrokAccountLogin locale={locale} />}
             <ReadonlyField
               label={t(locale, 'settings.models.availability')}
               value={

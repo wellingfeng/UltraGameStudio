@@ -929,7 +929,7 @@ describe('Sidebar workflow rename', () => {
     } finally { await view.cleanup(); }
   });
 
-  it.each([true, false])('keeps live sessions above idle ones and pinned sessions above other idle ones (grouped=%s)', async (grouped) => {
+  it.each([true, false])('keeps live sessions above pinned, pinned above drafts and drafts above idle (grouped=%s)', async (grouped) => {
     resetSidebarStore();
     const pinned = { ...SESSION, id: 's_pin', title: '旧置顶', pinned: true, lastUserMessageAt: 1 };
     const running = { ...SESSION, id: 's_run', title: '运行会话', lastUserMessageAt: 2 };
@@ -942,18 +942,18 @@ describe('Sidebar workflow rename', () => {
     mockState.workspaces = grouped ? [{ ...WORKSPACE, sessionCount: 6 }] : [];
     mockState.runningSessions = [{ workspaceId: grouped ? WORKSPACE.id : null, sessionId: running.id }];
     mockState.aiEditingSessions = [{ workspaceId: grouped ? WORKSPACE.id : null, sessionId: editing.id }];
-    mockState.composerDrafts = { [`${grouped ? WORKSPACE.id : '__none__'}::${draft.id}`]: '草稿' };
+    mockState.composerDrafts = { [`${grouped ? WORKSPACE.id : ''}::${draft.id}`]: '草稿' };
     const view = await renderSidebar();
     try {
       const titles = mockState.sessions.map((session) => session.title);
       expect(sessionTitleOrder(view.container, titles)).toEqual([
-        editing.title, running.title, pinned.title, recent.title, draft.title, unread.title,
+        editing.title, running.title, pinned.title, draft.title, recent.title, unread.title,
       ]);
       mockState.sessions = mockState.sessions.map((session) => ({ ...session, pinned: false }));
       mockState.sessionTree = { [WORKSPACE.id]: mockState.sessions };
       await view.rerender();
       expect(sessionTitleOrder(view.container, titles)).toEqual([
-        editing.title, running.title, recent.title, draft.title, unread.title, pinned.title,
+        editing.title, running.title, draft.title, recent.title, unread.title, pinned.title,
       ]);
     } finally { await view.cleanup(); }
   });
@@ -2055,7 +2055,7 @@ describe('Sidebar live session ordering', () => {
     }
   });
 
-  it('does not promote sessions with an unsent composer draft', async () => {
+  it('promotes sessions with an unsent composer draft above idle ones', async () => {
     resetSidebarStore();
     const draftSession = {
       ...SESSION,
@@ -2085,13 +2085,16 @@ describe('Sidebar live session ordering', () => {
     const view = await renderSidebar();
 
     try {
-      expect(sessionTitleOrder(view.container, titles)).toEqual(titles);
+      expect(sessionTitleOrder(view.container, titles)).toEqual([
+        draftSession.title,
+        recentSession.title,
+      ]);
     } finally {
       await view.cleanup();
     }
   });
 
-  it('does not promote the active session when its composer has text', async () => {
+  it('promotes the active session when its composer has text', async () => {
     resetSidebarStore();
     const activeDraftSession = {
       ...SESSION,
@@ -2120,7 +2123,10 @@ describe('Sidebar live session ordering', () => {
     const view = await renderSidebar();
 
     try {
-      expect(sessionTitleOrder(view.container, titles)).toEqual(titles);
+      expect(sessionTitleOrder(view.container, titles)).toEqual([
+        activeDraftSession.title,
+        recentSession.title,
+      ]);
     } finally {
       await view.cleanup();
     }

@@ -368,10 +368,12 @@ pub fn resolve_command_path(command: &str) -> Option<PathBuf> {
 
     #[cfg(windows)]
     {
-        let mut variants = vec![command.to_string()];
-        if raw.extension().is_none() {
-            variants.extend(pathext_variants(command));
-        }
+        // An npm global install ships an extensionless POSIX shim next to the
+        // `.cmd`/`.ps1` launchers. Windows cannot execute that file
+        // (CreateProcess: "%1 is not a valid Win32 application"), so the
+        // PATHEXT launchers must win; the bare name stays as a last resort.
+        let mut variants = pathext_variants(command);
+        variants.push(command.to_string());
         if let Some(found) = search_path(&variants) {
             return Some(found);
         }

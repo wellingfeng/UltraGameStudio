@@ -657,6 +657,32 @@ export async function openGeminiAccountLogin(onProgress: (percent: number) => vo
   }
 }
 
+/** Grok 渠道的 xAI 账号（OAuth）状态，来自 `~/.grok/auth.json`。 */
+export interface GrokAccountStatus {
+  loggedIn: boolean;
+  email: string | null;
+  expiresAt: string | null;
+}
+
+export async function getGrokAccountStatus(): Promise<GrokAccountStatus> {
+  if (!tauriAvailable()) throw new Error('NO_BACKEND');
+  return (await getInvoke())<GrokAccountStatus>('grok_account_status');
+}
+
+/**
+ * 拉起 `grok login --oauth` 的浏览器授权窗口。命令只等待窗口创建成功，
+ * 授权是否完成由 `getGrokAccountStatus` 轮询确认。
+ */
+export async function openGrokAccountLogin(): Promise<void> {
+  if (!tauriAvailable()) throw new Error('NO_BACKEND');
+  await (await getInvoke())<void>('open_grok_account_login');
+}
+
+export async function listGrokAccountModels(): Promise<string[]> {
+  if (!tauriAvailable()) throw new Error('NO_BACKEND');
+  return (await getInvoke())<string[]>('list_grok_account_models');
+}
+
 export async function listCodexModels(cliCommand?: string): Promise<CodexCatalogModel[]> {
   if (!tauriAvailable()) throw new Error('NO_BACKEND');
   const invoke = await getInvoke();

@@ -133,7 +133,7 @@ it('keeps groups stable on session open/run and moves an explicitly selected wor
   expect(order(container)).toEqual(['乙', '甲']);
 });
 
-it('ignores background summaries, unread status and draft changes but prioritizes live sessions', async () => {
+it('ignores background summaries and unread status, prioritizes live sessions, and promotes unsent drafts', async () => {
   const container = await setup();
   const channel: AiEditChannel = {
     key: 'order-channel', sessionKey: `${workspaceId}::${b.id}`, workspaceId, sessionId: b.id,
@@ -144,10 +144,19 @@ it('ignores background summaries, unread status and draft changes but prioritize
   await act(async () => updateAiEditSessionSummary(channel));
   expect(order(container)).toEqual(['甲', '乙']);
   await act(async () => useStore.setState((state) => ({
-    chattingSessions: [{ workspaceId, sessionId: b.id }],
-    composerDrafts: { [`${workspaceId}::${b.id}`]: '未发送草稿' },
+    chattingSessions: [],
     sessionTree: { [workspaceId]: state.sessionTree[workspaceId].map((s) => s.id === b.id ? { ...s, runStatus: 'success', unreadCompletion: true } : s) },
   })));
+  // Unread completion alone never reorders the list.
+  expect(order(container)).toEqual(['甲', '乙']);
+  // An unsent composer draft is "editing" and moves above idle sessions.
+  await act(async () => useStore.setState({
+    composerDrafts: { [`${workspaceId}::${b.id}`]: '未发送草稿' },
+  }));
+  expect(order(container)).toEqual(['乙', '甲']);
+  await act(async () => useStore.setState({
+    chattingSessions: [{ workspaceId, sessionId: b.id }],
+  }));
   expect(order(container)).toEqual(['乙', '甲']);
 });
 

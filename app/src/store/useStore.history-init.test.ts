@@ -183,6 +183,53 @@ describe('history initialization', () => {
     expect(state.composerDraft).toBe('');
   });
 
+  it('rehydrates persisted drafts that live in a non-active workspace', async () => {
+    const { useStore } = await import('./useStore');
+    const { historyStore } = await import('./history/store');
+    const { workflowSessionKeyId } = await import('./sessionKey');
+
+    await historyStore.ready();
+    const activeWorkspace = await historyStore.resolveWorkspaceByPath('E:/draft-backfill-active');
+    const backgroundWorkspace = await historyStore.resolveWorkspaceByPath('E:/draft-backfill-background');
+
+    const active = await historyStore.createSession({
+      workspaceId: activeWorkspace.id,
+      isWorkflow: false,
+      messages: [{ id: 'u1', role: 'user', text: '当前工作区', createdAt: 1 }],
+      title: '当前工作区会话',
+    });
+    // The sidebar lists every workspace, so this draft must show its pencil
+    // badge/ordering at launch even though the workspace is not active.
+    const background = await historyStore.createSession({
+      workspaceId: backgroundWorkspace.id,
+      isWorkflow: false,
+      messages: [{ id: 'u2', role: 'user', text: '其他工作区', createdAt: 2 }],
+      title: '其他工作区会话',
+    });
+    await historyStore.updateSession(backgroundWorkspace.id, background.id, {
+      meta: { composerDraft: '别的项目里没发出的草稿' },
+      preserveUpdatedAt: true,
+    });
+
+    await historyStore.patchConfig({
+      lastActiveWorkspaceId: activeWorkspace.id,
+      lastActiveSessionId: active.id,
+    });
+
+    useStore.getState().initHistory();
+    await waitFor(() => useStore.getState().historyReady, 'history init ready');
+
+    const draftKey = workflowSessionKeyId({
+      workspaceId: backgroundWorkspace.id,
+      sessionId: background.id,
+    });
+    await vi.waitFor(
+      () => expect(useStore.getState().composerDrafts[draftKey]).toBe('别的项目里没发出的草稿'),
+      { timeout: 5000 },
+    );
+    expect(useStore.getState().activeWorkspaceId).toBe(activeWorkspace.id);
+  });
+
   it('loads more sessions than the bounded history queue without rejecting draft reads', async () => {
     const { useStore } = await import('./useStore');
     const { historyStore } = await import('./history/store');

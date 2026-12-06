@@ -574,6 +574,10 @@ function sessionSummary(record: SessionRecord): SessionSummary {
     ...(sessionHasContextCompression(record.messages, record.meta) ? { contextCompressed: true } : {}),
     ...(record.meta?.favorite === true ? { favorite: true } : {}),
     ...(record.meta?.pinned === true ? { pinned: true } : {}),
+    ...(typeof record.meta?.parentSessionId === 'string' && record.meta.parentSessionId
+      ? { parentSessionId: record.meta.parentSessionId }
+      : {}),
+    ...(record.meta?.topicOrigin ? { topicOrigin: record.meta.topicOrigin } : {}),
     ...(record.meta?.scheduledTask
       ? { scheduledTask: record.meta.scheduledTask }
       : {}),

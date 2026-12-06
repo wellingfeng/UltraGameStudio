@@ -12,6 +12,7 @@ import type {
   CanvasViewport,
   Message,
   ScheduledTaskConfig,
+  SessionTopicOrigin,
 } from '@/store/types';
 import { HISTORY_ERROR_CODES } from './constants';
 
@@ -276,6 +277,10 @@ export interface SessionMeta extends HistoryMetadata {
   favorite?: boolean;
   pinned?: boolean;
   scheduledTask?: ScheduledTaskConfig | null;
+  /** Parent session id; null means the session is a topic root. */
+  parentSessionId?: string | null;
+  /** Why this session hangs under its parent; display only. */
+  topicOrigin?: SessionTopicOrigin | null;
   canvasViewport?: CanvasViewport | null;
   runStatus?: 'idle' | 'running' | 'success' | 'error' | 'interrupted';
   /** True when the last successful run has not been viewed yet. */
@@ -364,6 +369,10 @@ export type SessionSummary = Pick<
   /** Derived from meta.favorite for lightweight favorite-tab rendering. */
   favorite?: boolean;
   pinned?: boolean;
+  /** Parent session id for sidebar topic-tree rendering. */
+  parentSessionId?: string | null;
+  /** Fork provenance for the sidebar child badge. */
+  topicOrigin?: SessionTopicOrigin | null;
   /** Derived from meta.scheduledTask for lightweight schedule rendering. */
   scheduledTask?: ScheduledTaskConfig;
   /** Internal migration marker for session activity fields. */

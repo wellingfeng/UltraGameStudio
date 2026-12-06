@@ -166,7 +166,11 @@ function searchPath(command: string): string | null {
   if (!pathVar) return null;
   const variants =
     IS_WINDOWS && !/\.[a-z0-9]+$/i.test(command)
-      ? [command, ...pathextVariants(command)]
+      ? // An npm global install ships an extensionless POSIX shim next to the
+        // `.cmd`/`.ps1` launchers. Windows cannot execute that file (Node:
+        // ENOENT, CreateProcess: %1 is not a valid Win32 application), so the
+        // PATHEXT launchers must win; the bare name stays as a last resort.
+        [...pathextVariants(command), command]
       : [command];
   for (const dir of pathVar.split(delimiter)) {
     if (!dir) continue;
