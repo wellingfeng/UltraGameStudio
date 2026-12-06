@@ -9657,6 +9657,7 @@ interface PendingAiEditPersist {
 
 const pendingAiEditPersists = new Map<string, PendingAiEditPersist>();
 const aiEditPersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const aiEditPersistDeadlines = new Map<string, number>();
 const inFlightAiEditPersists = new Set<Promise<void>>();
 const aiEditPersistPayloads = new Map<Promise<void>, PendingAiEditPersist>();
 
@@ -9710,6 +9711,7 @@ function flushAiEditPersistKey(key: string, onQuit = false): Promise<void> | und
     clearTimeout(timer);
     aiEditPersistTimers.delete(key);
   }
+  aiEditPersistDeadlines.delete(key);
   const pending = pendingAiEditPersists.get(key);
   if (!pending) return;
   pendingAiEditPersists.delete(key);
@@ -9865,15 +9867,24 @@ function scheduleAiEditPersist(
   if (quitPersistenceDepth) {
     if (timer) clearTimeout(timer);
     aiEditPersistTimers.delete(key);
+    aiEditPersistDeadlines.delete(key);
     return;
   }
   // Stream events are frequent: keep the first deadline instead of postponing
-  // it forever. Explicit final writes still expedite a pending checkpoint.
-  if (timer && patch.streamCheckpoint) return;
+  // it forever. If a background WebView throttled the timer past its deadline,
+  // flush synchronously on the incoming checkpoint instead of starving disk.
+  if (timer && patch.streamCheckpoint) {
+    const deadline = aiEditPersistDeadlines.get(key);
+    if (deadline !== undefined && Date.now() >= deadline) {
+      flushAiEditPersistKey(key);
+    }
+    return;
+  }
   if (timer) clearTimeout(timer);
   const nextTimer = setTimeout(() => flushAiEditPersistKey(key), delayMs);
   unrefTimer(nextTimer);
   aiEditPersistTimers.set(key, nextTimer);
+  aiEditPersistDeadlines.set(key, Date.now() + delayMs);
 }
 
 function aiEditOwnedMessages(ch: AiEditChannel): Message[] {

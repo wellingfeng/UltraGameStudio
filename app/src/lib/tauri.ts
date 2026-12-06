@@ -926,12 +926,16 @@ interface ProgressBatcher {
   flush(): void;
 }
 
+const STREAM_PROGRESS_MAX_PENDING_CHARS = 16 * 1024;
+
 function createProgressBatcher(
   onProgress: (text: string) => void,
   delayMs = STREAM_PROGRESS_FLUSH_MS,
 ): ProgressBatcher {
   let pending = '';
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let queuedAt = 0;
+  const maxStallMs = Math.max(delayMs * 4, 250);
 
   const clearTimer = () => {
     if (timer === undefined) return;
@@ -941,6 +945,7 @@ function createProgressBatcher(
 
   const flush = () => {
     clearTimer();
+    queuedAt = 0;
     if (!pending) return;
     const text = pending;
     pending = '';
@@ -950,7 +955,15 @@ function createProgressBatcher(
   return {
     push(text) {
       if (!text) return;
+      if (!pending) queuedAt = Date.now();
       pending += text;
+      if (
+        pending.length >= STREAM_PROGRESS_MAX_PENDING_CHARS ||
+        (timer !== undefined && Date.now() - queuedAt >= maxStallMs)
+      ) {
+        flush();
+        return;
+      }
       if (timer === undefined) {
         timer = setTimeout(flush, delayMs);
         (timer as { unref?: () => void }).unref?.();

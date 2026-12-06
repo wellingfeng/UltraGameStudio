@@ -28,13 +28,16 @@ it('only official DeepSeek channels are eligible for quota display', () => {
   const providers = [
     provider({ id: 'official', baseUrl: 'https://api.deepseek.com' }),
     provider({ id: 'official-no-base', baseUrl: '' }),
+    provider({ id: 'official-anthropic', baseUrl: 'https://api.deepseek.com/anthropic' }),
     provider({ id: 'kuro', baseUrl: 'https://ai-gateway.kurogames.com' }),
     provider({ id: 'relay', baseUrl: 'https://node-hk.sssaiapi.com/api' }),
     provider({ id: 'claude', kind: 'anthropic', baseUrl: '' }),
     provider({ id: 'kimi', kind: 'kimi', baseUrl: 'https://api.kimi.com/coding/' }),
   ];
   const channels = officialUsageChannels(providers);
-  expect(channels.map((channel) => channel.id)).toEqual(['official', 'official-no-base', 'kimi']);
+  expect(channels.map((channel) => channel.id)).toEqual([
+    'official', 'official-no-base', 'official-anthropic', 'kimi',
+  ]);
   expect(channels[0]).toMatchObject({ kind: 'deepseek-harness', apiKey: 'sk-test' });
 });
 

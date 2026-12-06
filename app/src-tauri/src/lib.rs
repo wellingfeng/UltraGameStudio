@@ -25659,6 +25659,28 @@ requires_openai_auth = true\n";
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn merge_windows_webview2_browser_args_disables_occlusion_and_background_throttling() {
+        let fresh = merge_windows_webview2_browser_args(None);
+        assert!(fresh.contains("CalculateNativeWinOcclusion"));
+        assert!(fresh.contains("IntensiveWakeUpThrottling"));
+        assert!(fresh.contains("--disable-background-timer-throttling"));
+        assert!(fresh.contains("--disable-backgrounding-occluded-windows"));
+        assert!(fresh.contains("--disable-renderer-backgrounding"));
+
+        let merged = merge_windows_webview2_browser_args(Some(
+            "--proxy-server=http://127.0.0.1:7890 --disable-features=CustomFeature,CalculateNativeWinOcclusion",
+        ));
+        assert_eq!(merged.matches("--disable-features=").count(), 1);
+        assert!(merged.contains("--proxy-server=http://127.0.0.1:7890"));
+        assert!(merged.contains("CustomFeature"));
+        assert!(merged.contains("IntensiveWakeUpThrottling"));
+        assert!(merged.contains("--disable-background-timer-throttling"));
+
+        // Idempotent when applied twice.
+        assert_eq!(merge_windows_webview2_browser_args(Some(&merged)), merged);
+    }
 }
 
 #[cfg(windows)]
@@ -25695,30 +25717,70 @@ fn disable_main_webview_f5_refresh(window: &tauri::WebviewWindow) -> tauri::Resu
     })
 }
 
+#[cfg(any(windows, test))]
+fn merge_windows_webview2_browser_args(existing: Option<&str>) -> String {
+    const DISABLED_FEATURES: &[&str] = &[
+        "msWebOOUI",
+        "msPdfOOUI",
+        "CalculateNativeWinOcclusion",
+        "IntensiveWakeUpThrottling",
+    ];
+    const EXTRA_FLAGS: &[&str] = &[
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+    ];
+
+    let mut tokens: Vec<String> = existing
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(ToString::to_string)
+        .collect();
+
+    let mut merged_features: Vec<String> = Vec::new();
+    let mut kept_tokens: Vec<String> = Vec::with_capacity(tokens.len() + EXTRA_FLAGS.len() + 1);
+    for token in tokens.drain(..) {
+        if let Some(rest) = token.strip_prefix("--disable-features=") {
+            for feature in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !merged_features.iter().any(|item| item == feature) {
+                    merged_features.push(feature.to_string());
+                }
+            }
+        } else {
+            kept_tokens.push(token);
+        }
+    }
+    for &feature in DISABLED_FEATURES {
+        if !merged_features.iter().any(|item| item == feature) {
+            merged_features.push(feature.to_string());
+        }
+    }
+    kept_tokens.push(format!("--disable-features={}", merged_features.join(",")));
+
+    for &flag in EXTRA_FLAGS {
+        if !kept_tokens.iter().any(|item| item == flag) {
+            kept_tokens.push(flag.to_string());
+        }
+    }
+
+    kept_tokens.join(" ")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Windows/WebView2: disable native window occlusion detection. WebView2
-    // pauses page rendering/compositing when it thinks the window is fully
-    // occluded — but that heuristic misfires under long-running streamed
-    // updates (the chat SSE stream + frequent requestAnimationFrame repaints)
-    // and when the window sits behind others, freezing the last frame while
-    // React state keeps updating underneath. The window only "unfreezes" once
-    // it regains focus and WebView2 receives an occlusion-state change. Turning
-    // the heuristic off trades a small background power optimisation for a UI
-    // that never stalls mid-stream. Must be set before WebView2 is created.
+    // Windows/WebView2: disable native window occlusion detection and
+    // background throttling/suspension. When another maximized window (e.g.
+    // Chrome during browser automation) covers UGS, WebView2 otherwise
+    // throttles timers and suspends the renderer after ~5 minutes, freezing
+    // streamed chat updates and delaying IPC completion until refocus.
+    // Must be set before WebView2 is created.
     #[cfg(windows)]
     {
         const WEBVIEW2_ARGS_VAR: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
-        const DISABLE_OCCLUSION: &str =
-            "--disable-features=msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion";
-        match std::env::var(WEBVIEW2_ARGS_VAR) {
-            Ok(existing) if !existing.is_empty() => {
-                if !existing.contains("CalculateNativeWinOcclusion") {
-                    std::env::set_var(WEBVIEW2_ARGS_VAR, format!("{existing} {DISABLE_OCCLUSION}"));
-                }
-            }
-            _ => std::env::set_var(WEBVIEW2_ARGS_VAR, DISABLE_OCCLUSION),
-        }
+        let merged = merge_windows_webview2_browser_args(
+            std::env::var(WEBVIEW2_ARGS_VAR).ok().as_deref(),
+        );
+        std::env::set_var(WEBVIEW2_ARGS_VAR, merged);
     }
 
     let builder =

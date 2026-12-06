@@ -458,13 +458,24 @@ fn fetch_gemini_usage_blocking() -> Option<ProviderUsageEntry> {
 
 /* ---------- DeepSeek 官方余额 ---------- */
 
+/// Balance lives at the API origin, not under the protocol path: official
+/// channels may be saved as `https://api.deepseek.com` or with the
+/// Anthropic-compatible `/anthropic` suffix that the chat gateway uses.
 fn deepseek_balance_url(base_url: Option<&str>) -> String {
     let base = base_url
         .map(str::trim)
         .filter(|base| !base.is_empty())
-        .unwrap_or("https://api.deepseek.com")
-        .trim_end_matches('/');
-    format!("{base}{DEEPSEEK_BALANCE_PATH}")
+        .unwrap_or("https://api.deepseek.com");
+    match reqwest::Url::parse(base) {
+        Ok(url) if is_deepseek_host(url.host_str()) => {
+            format!("{}{DEEPSEEK_BALANCE_PATH}", url.origin().ascii_serialization())
+        }
+        _ => format!("{}{DEEPSEEK_BALANCE_PATH}", base.trim_end_matches('/')),
+    }
+}
+
+fn is_deepseek_host(host: Option<&str>) -> bool {
+    host.is_some_and(|host| host.eq_ignore_ascii_case("api.deepseek.com"))
 }
 
 async fn fetch_deepseek_balance(
@@ -646,10 +657,15 @@ fn kimi_usages_url(base_url: &str) -> Option<String> {
     if !["api.kimi.com", "api.kimi.ai"].contains(&host.as_str()) {
         return None;
     }
-    if !url.path().starts_with("/coding") {
+    let path = url.path().trim_end_matches('/');
+    if !path.starts_with("/coding") {
         return None;
     }
-    Some(format!("{base}/v1/usages"))
+    let origin = url.origin().ascii_serialization();
+    // Some Kimi Code presets already include the `/v1` segment; appending the
+    // full `/v1/usages` would then hit `/v1/v1/usages` and 404.
+    let suffix = if path.ends_with("/v1") { "/usages" } else { "/v1/usages" };
+    Some(format!("{origin}{path}{suffix}"))
 }
 
 fn is_official_kimi(channel: &UsageChannelInput) -> bool {
@@ -826,8 +842,11 @@ fn is_official_deepseek(channel: &UsageChannelInput) -> bool {
     if base.is_empty() {
         return true;
     }
-    base.trim_end_matches('/')
-        .eq_ignore_ascii_case("https://api.deepseek.com")
+    // Host-only match: the channel may legitimately carry the `/anthropic`
+    // path (Anthropic-compatible gateway) and still be the official account.
+    reqwest::Url::parse(base)
+        .ok()
+        .is_some_and(|url| is_deepseek_host(url.host_str()))
 }
 
 #[tauri::command]
@@ -947,11 +966,23 @@ mod tests {
             deepseek_balance_url(Some("https://api.deepseek.com/")),
             "https://api.deepseek.com/user/balance"
         );
+        // Anthropic-compatible channel path still resolves to the account balance.
+        assert_eq!(
+            deepseek_balance_url(Some("https://api.deepseek.com/anthropic")),
+            "https://api.deepseek.com/user/balance"
+        );
         let official = UsageChannelInput {
             id: "p".into(),
             kind: "deepseek-harness".into(),
             name: "MyDeepSeek".into(),
             base_url: Some("https://api.deepseek.com".into()),
+            api_key: None,
+        };
+        let official_anthropic = UsageChannelInput {
+            id: "pa".into(),
+            kind: "deepseek-harness".into(),
+            name: "DeepSeekHarness".into(),
+            base_url: Some("https://api.deepseek.com/anthropic".into()),
             api_key: None,
         };
         let relay = UsageChannelInput {
@@ -969,6 +1000,7 @@ mod tests {
             api_key: None,
         };
         assert!(is_official_deepseek(&official));
+        assert!(is_official_deepseek(&official_anthropic));
         assert!(!is_official_deepseek(&relay));
         assert!(!is_official_deepseek(&other_kind));
     }
@@ -1028,6 +1060,20 @@ mod tests {
             kimi_usages_url("https://api.kimi.ai/coding/"),
             Some("https://api.kimi.ai/coding/v1/usages".to_owned())
         );
+        // A preset that already carries `/v1` must not become `/v1/v1/usages`.
+        assert_eq!(
+            kimi_usages_url("https://api.kimi.com/coding/v1"),
+            Some("https://api.kimi.com/coding/v1/usages".to_owned())
+        );
+        assert_eq!(
+            kimi_usages_url("https://api.kimi.com/coding/v1/"),
+            Some("https://api.kimi.com/coding/v1/usages".to_owned())
+        );
+        assert_eq!(
+            kimi_usages_url("https://api.kimi.com/coding/"),
+            Some("https://api.kimi.com/coding/v1/usages".to_owned())
+        );
+        assert_eq!(kimi_usages_url("https://api.kimi.com/v1"), None);
     }
 
     #[test]

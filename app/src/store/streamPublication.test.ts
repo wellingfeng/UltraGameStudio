@@ -46,4 +46,24 @@ describe('bounded stream publications', () => {
     expect(latest).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('drains synchronously when a background-throttled timer exceeds the stall bound', () => {
+    vi.useFakeTimers();
+    let clock = 1_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const queue = new StreamPublicationQueue();
+    const owner = {};
+    const first = vi.fn();
+    const second = vi.fn();
+
+    queue.schedule(owner, first);
+    expect(first).not.toHaveBeenCalled();
+
+    // Simulate Chromium throttling setTimeout past 200ms without firing it.
+    clock += 250;
+    queue.schedule(owner, second);
+    expect(second).toHaveBeenCalledOnce();
+    expect(first).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

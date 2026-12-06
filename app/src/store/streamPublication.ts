@@ -1,12 +1,23 @@
+const STREAM_PUBLICATION_DELAY_MS = 40;
+const STREAM_PUBLICATION_MAX_STALL_MS = 200;
+
 // Only replaceable UI publications are coalesced. Producers retain every raw
 // delta/tool event before scheduling; terminal paths flush before teardown.
 export class StreamPublicationQueue {
   private pending = new Map<object, () => void>();
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private scheduledAt = 0;
 
   schedule(owner: object, publish: () => void): void {
     this.pending.set(owner, publish);
-    this.timer ??= setTimeout(() => this.drain(), 40);
+    if (this.timer !== undefined) {
+      if (Date.now() - this.scheduledAt >= STREAM_PUBLICATION_MAX_STALL_MS) {
+        this.drain();
+      }
+      return;
+    }
+    this.scheduledAt = Date.now();
+    this.timer = setTimeout(() => this.drain(), STREAM_PUBLICATION_DELAY_MS);
   }
 
   flush(owner: object): void {
@@ -16,11 +27,16 @@ export class StreamPublicationQueue {
     if (!this.pending.size && this.timer !== undefined) {
       clearTimeout(this.timer);
       this.timer = undefined;
+      this.scheduledAt = 0;
     }
   }
 
   private drain(): void {
-    this.timer = undefined;
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.scheduledAt = 0;
     const started = performance.now();
     try {
       for (const owner of [...this.pending.keys()]) {
@@ -29,7 +45,10 @@ export class StreamPublicationQueue {
       }
     } finally {
       // Timers are intentional: background WebViews may suspend rAF entirely.
-      if (this.pending.size) this.timer ??= setTimeout(() => this.drain(), 40);
+      if (this.pending.size && this.timer === undefined) {
+        this.scheduledAt = Date.now();
+        this.timer = setTimeout(() => this.drain(), STREAM_PUBLICATION_DELAY_MS);
+      }
     }
   }
 }
