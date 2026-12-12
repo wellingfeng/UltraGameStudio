@@ -79,6 +79,7 @@ export function adapterDefaultCommand(adapter: RuntimeAdapterId): string {
   if (adapter === 'deepseek-harness') return 'dsh';
   if (adapter === 'zcode') return 'zcode';
   if (adapter === 'grok') return 'grok';
+  if (adapter === 'minimax') return 'mcode';
   return 'claude';
 }
 
@@ -760,12 +761,14 @@ function normalizeLegacyAdapter(value: unknown): LegacyCliSource['adapter'] | un
     value === 'kimi' ||
     value === 'deepseek-harness' ||
     value === 'zcode' ||
-    value === 'grok'
+    value === 'grok' ||
+    value === 'minimax'
   ) {
     return value;
   }
   if (value === 'claude') return 'claude-code';
   if (value === 'dsh') return 'deepseek-harness';
+  if (value === 'mcode' || value === 'minimax-code') return 'minimax';
   return undefined;
 }
 
@@ -1075,6 +1078,13 @@ function inferLegacyKnownCliFromToken(
       ...(looksLikeLegacyPath(compact) ? { pathHint: compact } : {}),
     };
   }
+  if (stem === 'mcode' || stem === 'minimax') {
+    return {
+      adapter: 'minimax',
+      command: 'mcode',
+      ...(looksLikeLegacyPath(compact) ? { pathHint: compact } : {}),
+    };
+  }
   return null;
 }
 
@@ -1352,12 +1362,14 @@ function normalizeAdapter(value: unknown): RuntimeAdapterId {
     value === 'claude-code' ||
     value === 'deepseek-harness' ||
     value === 'zcode' ||
-    value === 'grok'
+    value === 'grok' ||
+    value === 'minimax'
   ) {
     return value;
   }
   if (value === 'claude') return 'claude-code';
   if (value === 'dsh') return 'deepseek-harness';
+  if (value === 'mcode' || value === 'minimax-code') return 'minimax';
   return 'claude-code';
 }
 
@@ -1371,6 +1383,7 @@ function inferAdapterFromPath(path: string): RuntimeAdapterId {
   }
   if (lower.includes('zcode')) return 'zcode';
   if (lower.includes('grok')) return 'grok';
+  if (lower.includes('mcode') || lower.includes('minimax')) return 'minimax';
   return 'claude-code';
 }
 

@@ -26,6 +26,7 @@ mod gemini_kuro_proxy;
 mod floating_browser;
 mod history;
 mod kimi_log;
+mod mcode_stream;
 mod message_platforms;
 mod native_background;
 mod native_assets;
@@ -133,10 +134,16 @@ fn focus_main_window(app: AppHandle) {
 }
 
 /// 前端完成退出前冲刷（密钥兜底落盘 + keychain flush）后调用，放行退出。
+/// 退出收尾一律 best-effort：清理失败只记日志，必须保证进程退出，不能把
+/// 错误弹回前端（否则用户会反复看到退出失败的提醒）。
 #[tauri::command]
 async fn ugs_quit_flush_done(app: AppHandle) -> Result<(), String> {
-    message_platforms::shutdown().await?;
-    tauri::async_runtime::spawn_blocking(project_run::shutdown).await.map_err(|error| error.to_string())?;
+    if let Err(error) = message_platforms::shutdown().await {
+        eprintln!("[quitFlush] message platform shutdown failed during quit: {error}");
+    }
+    if let Err(error) = tauri::async_runtime::spawn_blocking(project_run::shutdown).await {
+        eprintln!("[quitFlush] project run shutdown failed during quit: {error}");
+    }
     app.exit(0);
     Ok(())
 }
@@ -2299,6 +2306,7 @@ fn command_source_label(source: &str) -> (&'static str, &'static str) {
         "deepseek-harness" => ("DeepSeek Harness", "DeepSeek Harness"),
         "zcode" => ("ZCode / GLM", "ZCode / GLM"),
         "grok" => ("Grok", "Grok"),
+        "minimax" => ("MiniMax Code", "MiniMax Code"),
         "agent" => ("Agent", "Agent"),
         _ => ("CLI", "CLI"),
     }
@@ -3523,6 +3531,7 @@ fn translate_agent_label(agent: &str) -> String {
         "deepseek-harness" => "DeepSeek Harness".to_string(),
         "zcode" => "ZCode / GLM".to_string(),
         "grok" => "Grok".to_string(),
+        "minimax" => "MiniMax Code".to_string(),
         other => other.to_string(),
     }
 }
@@ -14521,6 +14530,12 @@ const CLI_UPDATE_SPECS: &[CliUpdateSpec] = &[
         npm_package: "@xai-official/grok",
         installable: true,
     },
+    CliUpdateSpec {
+        adapter: "minimax",
+        label: "MiniMax Code",
+        npm_package: "@minimax-ai/code",
+        installable: true,
+    },
 ];
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -14908,7 +14923,7 @@ fn cli_update_command(spec: &CliUpdateSpec, exe: Option<&str>) -> Result<Command
             })?;
             codex_update_command(spec, exe)
         }
-        "gemini" | "kimi" | "deepseek-harness" | "zcode" | "grok" => {
+        "gemini" | "kimi" | "deepseek-harness" | "zcode" | "grok" | "minimax" => {
             // `npm install -g <pkg>@latest` installs when missing and updates
             // when present, so one command covers both. Prefer the owning
             // package manager of the detected shim (bun for ~/.bun/bin), else
@@ -14921,6 +14936,11 @@ fn cli_update_command(spec: &CliUpdateSpec, exe: Option<&str>) -> Result<Command
             c.arg("install")
                 .arg("-g")
                 .arg(format!("{}@latest", spec.npm_package));
+            // Official MiniMax install also allows the package's native
+            // better-sqlite3 build. Other npm CLIs keep the plain install.
+            if spec.adapter == "minimax" {
+                c.arg("--allow-scripts=@minimax-ai/code,better-sqlite3");
+            }
             Ok(c)
         }
         other => Err(format!("未知的 CLI: {other}")),
@@ -15863,8 +15883,14 @@ fn should_run_claude_bare_with_disable(
 }
 
 fn claude_gateway_settings_json(env_vars: &HashMap<String, String>) -> Option<serde_json::Value> {
+    let fast_mode = env_value(env_vars, "UGS_FAST_MODE") == Some("1");
     if !has_anthropic_gateway_env(env_vars) {
-        return None;
+        if !fast_mode {
+            return None;
+        }
+        let mut root = serde_json::Map::new();
+        root.insert("fastMode".to_string(), serde_json::Value::Bool(true));
+        return Some(serde_json::Value::Object(root));
     }
 
     let api_key =
@@ -15924,6 +15950,9 @@ fn claude_gateway_settings_json(env_vars: &HashMap<String, String>) -> Option<se
         );
     }
     root.insert("env".to_string(), serde_json::Value::Object(settings_env));
+    if fast_mode {
+        root.insert("fastMode".to_string(), serde_json::Value::Bool(true));
+    }
     Some(serde_json::Value::Object(root))
 }
 
@@ -18758,6 +18787,7 @@ async fn ai_cli_runtime(
         let is_dsh = protocol == "deepseek-harness";
         let is_zcode = protocol == "zcode";
         let is_grok = protocol == "grok";
+        let is_minimax = protocol == "minimax";
         let cli_usage = Arc::new(Mutex::new(None::<serde_json::Value>));
         // Kuro's Gemini models expect native generation. The per-run proxy keeps
         // CLI utility calls on the selected model and reports gateway usage.
@@ -18850,6 +18880,9 @@ async fn ai_cli_runtime(
         // The full turn prompt (workspace note + prompt + language directive)
         // for the app-server writer thread; the one-shot path keeps it in argv.
         let mut zcode_task: Option<String> = None;
+        // MiniMax Code reads `{"prompt":...}` from stdin. Built in the
+        // is_minimax branch (workspace note + prompt + language directive).
+        let mut minimax_prompt: Option<String> = None;
         // kimi-code's npm shim runs `node <pkg>/dist/main.mjs`. Direct-node
         // launches load the prompt from a sidecar file so neither cmd.exe's
         // ~8191-char cap nor CreateProcess's ~32767-char cap includes the task.
@@ -18865,6 +18898,13 @@ async fn ai_cli_runtime(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
+        // 快速模式。前端只在模型与渠道都支持时才下发。Codex 用
+        // `service_tier = "fast"`；Claude Code 无头运行写进临时 settings 的
+        // `fastMode`（见 `claude_gateway_settings_json`）。
+        let fast_mode = env_vars
+            .as_ref()
+            .and_then(|vars| env_value(vars, "UGS_FAST_MODE"))
+            == Some("1");
         let handoff_turn = env_vars.as_ref()
             .and_then(|vars| env_value(vars, "UGS_HANDOFF_TURN")) == Some("1");
         // 完整思考计划（前端 `thinkingLevels` 解析好的族判定结果）。dsh 侧用它
@@ -18896,6 +18936,15 @@ async fn ai_cli_runtime(
                         "model_reasoning_effort={}",
                         toml_literal_string(level)
                     ));
+                }
+                if fast_mode {
+                    args.push("-c".into());
+                    args.push(format!(
+                        "service_tier={}",
+                        toml_literal_string("fast")
+                    ));
+                    args.push("-c".into());
+                    args.push("features.fast_mode=true".into());
                 }
                 args.push("app-server".into());
                 args.push("--stdio".into());
@@ -18934,6 +18983,15 @@ async fn ai_cli_runtime(
                         "model_reasoning_effort={}",
                         toml_literal_string(level)
                     ));
+                }
+                if fast_mode {
+                    args.push("-c".into());
+                    args.push(format!(
+                        "service_tier={}",
+                        toml_literal_string("fast")
+                    ));
+                    args.push("-c".into());
+                    args.push("features.fast_mode=true".into());
                 }
                 if let Some(dir) = cwd.as_deref().map(str::trim).filter(|dir| !dir.is_empty()) {
                     if Path::new(dir).is_dir() {
@@ -19431,6 +19489,40 @@ async fn ai_cli_runtime(
                     workdir = Some(p.to_path_buf());
                 }
             }
+        } else if is_minimax {
+            // mcode (`@minimax-ai/code`) headless: `mcode exec` with stream-json
+            // on stdout and one JSON prompt on stdin. The Windows npm shim is a
+            // .cmd (~8 KB argv), so the prompt never rides argv. `--model` is
+            // only `provider/model[#variant]`; a bare id is omitted and the
+            // CLI keeps the model from `mcode login`.
+            let mut task = String::new();
+            if inject_extra_workspace_note {
+                task.push_str(&extra_workspace_note);
+                if !task.is_empty() {
+                    task.push_str("\n\n");
+                }
+            }
+            task.push_str(&prompt);
+            if !language_directive.is_empty() {
+                task.push_str("\n\n");
+                task.push_str(&language_directive);
+            }
+            minimax_prompt = Some(task);
+            let model_arg = model
+                .as_deref()
+                .filter(|m| cli_runtime::should_pass_model(&adapter, m));
+            let cwd_arg = cwd.as_deref().map(str::trim).filter(|dir| {
+                !dir.is_empty() && std::path::Path::new(dir).is_dir()
+            });
+            if let Some(dir) = cwd_arg {
+                workdir = Some(std::path::PathBuf::from(dir));
+            }
+            args.extend(mcode_stream::exec_args(
+                cwd_arg,
+                model_arg,
+                thinking_level.as_deref(),
+                permission.as_deref(),
+            ));
         } else {
             // The prompt is fed via stdin (not a positional arg) so large
             // aggregation prompts can't hit the OS command-line length limit
@@ -20113,6 +20205,14 @@ async fn ai_cli_runtime(
                     );
                 }
             })
+        } else if is_minimax {
+            let body = mcode_stream::stdin_body(minimax_prompt.as_deref().unwrap_or(&prompt));
+            std::thread::spawn(move || {
+                let _slot = stdin_slot;
+                if let Some(mut stdin) = stdin_pipe {
+                    let _ = stdin.write_all(body.as_bytes());
+                }
+            })
         } else if is_dsh || is_zcode || is_kimi || is_grok {
             // dsh reads the task from argv (see the args branch above), not
             // stdin; zcode and kimi likewise take their prompt as a `--prompt`
@@ -20150,6 +20250,7 @@ async fn ai_cli_runtime(
         let parse_codex = is_codex;
         let parse_gemini = is_gemini;
         let parse_kimi = is_kimi;
+        let parse_minimax = is_minimax;
         let parse_dsh = is_dsh;
         // zcode has two stdout shapes: the historical `--json` one-shot (raw
         // envelope parsed at EOF) and the new `app-server` NDJSON protocol
@@ -20288,6 +20389,7 @@ async fn ai_cli_runtime(
             let _slot = stdout_slot;
             let mut result = String::new();
             let mut acc = String::new();
+            let mut mcode_parser = mcode_stream::McodeParser::default();
             // Token-level partial deltas (`stream_event` content_block_delta) are
             // shown live only and deliberately NOT pushed into `acc` — the
             // authoritative text comes from complete `assistant` / terminal
@@ -20636,6 +20738,59 @@ async fn ai_cli_runtime(
                                     received_content_reader.store(true, Ordering::Relaxed);
                                 }
                             }
+                        }
+                        continue;
+                    }
+                    if parse_minimax {
+                        let value: serde_json::Value = match serde_json::from_str(&line) {
+                            Ok(value) => value,
+                            Err(_) => continue,
+                        };
+                        let step = mcode_parser.push(&value);
+                        if !step.progress.is_empty() {
+                            progress.push(&step.progress);
+                            // The one-shot "requesting model" line is live-only.
+                            // Thinking and answer text must stay in `acc`, or the
+                            // final answer replaces them.
+                            if step.progress != "⏳ 正在请求模型…\n" {
+                                acc.push_str(&step.progress);
+                                received_content_reader.store(true, Ordering::Relaxed);
+                                touch_activity(&meaningful_activity_reader);
+                            }
+                        }
+                        if let Some(tool) = step.tool.as_ref() {
+                            received_content_reader.store(true, Ordering::Relaxed);
+                            emitted_tool_use_reader.store(true, Ordering::Relaxed);
+                            touch_activity(&meaningful_activity_reader);
+                            progress.emit_now(&encode_tool_patch(tool));
+                        }
+                        if let Some(usage) = step.usage.as_ref() {
+                            publish_cli_usage(&app2, &run2, &cli_usage_reader, usage);
+                        }
+                        if let Some(output) = step.output.as_ref() {
+                            let needle = output.trim();
+                            if !needle.is_empty() && !acc.contains(needle) {
+                                if acc.trim().is_empty() {
+                                    result = output.clone();
+                                } else {
+                                    if !acc.ends_with('\n') {
+                                        acc.push('\n');
+                                    }
+                                    acc.push_str(output);
+                                }
+                            }
+                            received_content_reader.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(error) = step.error {
+                            if let Ok(mut slot) = claude_stream_error_reader.lock() {
+                                if slot.is_none() {
+                                    *slot = Some(error);
+                                }
+                            }
+                        }
+                        if step.finished {
+                            progress.flush();
+                            stream_result_seen_reader.store(true, Ordering::Relaxed);
                         }
                         continue;
                     }
@@ -22395,6 +22550,21 @@ mod tests {
     }
 
     #[test]
+    fn cli_update_command_installs_minimax_with_native_scripts() {
+        let minimax = CLI_UPDATE_SPECS
+            .iter()
+            .find(|spec| spec.adapter == "minimax")
+            .unwrap();
+        let cmd = cli_update_command(minimax, None).unwrap();
+        assert!(command_arg_strings(&cmd).ends_with(&[
+            "install".to_string(),
+            "-g".to_string(),
+            "@minimax-ai/code@latest".to_string(),
+            "--allow-scripts=@minimax-ai/code,better-sqlite3".to_string(),
+        ]));
+    }
+
+    #[test]
     fn cli_update_command_rejects_missing_native_installer_cli() {
         // claude/codex have no npm one-click provision path; a missing CLI must
         // still be reported as an error rather than silently installing.
@@ -23548,6 +23718,7 @@ mod tests {
             "gemini",
             "kimi",
             "grok",
+            "minimax",
             "deepseek-harness",
         ] {
             assert_eq!(
@@ -24875,6 +25046,23 @@ requires_openai_auth = true\n";
         );
 
         assert!(claude_gateway_settings_json(&env).is_none());
+    }
+
+    #[test]
+    fn claude_fast_mode_settings_apply_without_a_gateway() {
+        let mut env = HashMap::new();
+        env.insert("UGS_FAST_MODE".to_string(), "1".to_string());
+        let settings = claude_gateway_settings_json(&env).unwrap();
+        assert_eq!(settings.get("fastMode").and_then(|value| value.as_bool()), Some(true));
+
+        env.insert("ANTHROPIC_API_KEY".to_string(), "local-token".to_string());
+        env.insert("ANTHROPIC_BASE_URL".to_string(), "https://api.anthropic.com".to_string());
+        let settings = claude_gateway_settings_json(&env).unwrap();
+        assert_eq!(settings.get("fastMode").and_then(|value| value.as_bool()), Some(true));
+        assert_eq!(
+            settings.pointer("/env/ANTHROPIC_API_KEY").and_then(|value| value.as_str()),
+            Some("local-token")
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@ import { ExternalLink, FileText, Globe2, X } from 'lucide-react';
 import { displayFileRefPath } from './lib/filePath';
 import {
   browserTabLabel,
+  previewTabStripIds,
   useFilePreviewTabs,
   type BrowserPreviewTab,
   type FilePreviewTab,
@@ -64,6 +65,7 @@ interface ActiveTabDrag {
   active: boolean;
   willDetach: boolean;
   dockingTarget: boolean;
+  reorderIndex: number | null;
   lastHoverPollAt: number;
   captureElement: HTMLElement | null;
 }
@@ -75,6 +77,8 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
   const close = useFilePreviewTabs((state) => state.close);
   const browserTabs = useFilePreviewTabs((state) => state.browserTabs);
   const closeBrowser = useFilePreviewTabs((state) => state.closeBrowser);
+  const tabOrder = useFilePreviewTabs((state) => state.tabOrder) ?? [];
+  const reorder = useFilePreviewTabs((state) => state.reorder);
   const listRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<ActiveTabDrag | null>(null);
   const suppressClickIdRef = useRef<string | null>(null);
@@ -86,8 +90,24 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
     y: number;
     willDetach: boolean;
     dockingTarget: boolean;
+    reorderIndex: number | null;
   } | null>(null);
   const desktop = tauriAvailable();
+  const stripIds = previewTabStripIds({ tabs, browserTabs, tabOrder });
+
+  const computeReorderIndex = useCallback((clientX: number): number | null => {
+    const strip = listRef.current;
+    if (!strip) return null;
+    const tabElements = Array.from(strip.querySelectorAll<HTMLElement>('.ugs-preview-file-tab'));
+    if (tabElements.length <= 1) return null;
+    for (let index = 0; index < tabElements.length; index += 1) {
+      const rect = tabElements[index].getBoundingClientRect();
+      if (clientX < rect.left + rect.width * 0.5) {
+        return index;
+      }
+    }
+    return tabElements.length - 1;
+  }, []);
 
   useEffect(() => {
     listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
@@ -211,13 +231,14 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
       current.clientX = event.clientX;
       current.clientY = event.clientY;
       const prevWillDetach = current.willDetach;
-      current.willDetach = shouldDetachPreviewTabDrag(
+      current.willDetach = desktop && shouldDetachPreviewTabDrag(
         current.startY,
         event.clientX,
         event.clientY,
         window.innerWidth,
         window.innerHeight,
       );
+      current.reorderIndex = current.willDetach ? null : computeReorderIndex(event.clientX);
       if (current.willDetach && desktop) {
         const now = Date.now();
         if (now - current.lastHoverPollAt >= DOCK_HOVER_POLL_MS) {
@@ -248,6 +269,7 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
         y: Math.min(Math.max(event.clientY, 12), Math.max(12, window.innerHeight - 12)),
         willDetach: current.willDetach,
         dockingTarget: current.dockingTarget,
+        reorderIndex: current.reorderIndex,
       });
     };
 
@@ -255,6 +277,7 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
       const current = dragRef.current;
       if (!current || event.pointerId !== current.pointerId) return;
       const shouldDetach =
+        desktop &&
         current.active &&
         shouldDetachPreviewTabDrag(
           current.startY,
@@ -263,6 +286,7 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
           window.innerWidth,
           window.innerHeight,
         );
+      const reorderIndex = current.active && !shouldDetach ? computeReorderIndex(event.clientX) : null;
       const wasActive = current.active;
       const target = current.target;
       clearDrag();
@@ -280,6 +304,8 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
         } else {
           void detachBrowserTab(target.tab, true);
         }
+      } else if (reorderIndex !== null) {
+        reorder(target.tab.id, reorderIndex);
       }
     };
 
@@ -305,10 +331,10 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
       window.removeEventListener('pointercancel', onPointerCancel);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [clearDrag, desktop, detachBrowserTab, detachFileTab]);
+  }, [clearDrag, computeReorderIndex, desktop, detachBrowserTab, detachFileTab, reorder]);
 
   const startTabDrag = (event: ReactPointerEvent<HTMLElement>, target: DragTarget) => {
-    if (!desktop || event.button !== 0) return;
+    if (event.button !== 0) return;
     dragRef.current = {
       target,
       pointerId: event.pointerId,
@@ -319,6 +345,7 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
       active: false,
       willDetach: false,
       dockingTarget: false,
+      reorderIndex: null,
       lastHoverPollAt: 0,
       captureElement: event.currentTarget,
     };
@@ -326,6 +353,7 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
 
   return <>
     <div ref={listRef} className="ugs-preview-tabs" role="tablist" aria-label="会话与文件预览"
+      data-tauri-drag-region="false"
       data-file-preview-ignore-outside-pointer="true"
       onDoubleClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
@@ -351,57 +379,67 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
         }}>
         {children}
       </div>
-      {tabs.map((tab) => {
-        const pathTitle = displayFileRefPath(tab.ref, tab.cwd);
-        const dragging = dragVisual?.id === tab.id;
-        return <div key={tab.id} className="ugs-preview-file-tab" data-active={tab.id === activeId} data-dragging={dragging || undefined}>
-          <button type="button" role="tab" aria-selected={tab.id === activeId} tabIndex={tab.id === activeId ? 0 : -1}
-            title={pathTitle}
-            onPointerDown={(event) => startTabDrag(event, { kind: 'file', tab, label: tab.ref.basename })}
-            onClick={() => {
-              if (suppressClickIdRef.current === tab.id) {
-                suppressClickIdRef.current = null;
-                return;
-              }
-              select(tab.id);
-            }}>
-            <FileText size={13} aria-hidden="true" /><span>{tab.ref.basename}</span>
-          </button>
-          {desktop && (
-            <button type="button" className="ugs-preview-tab-detach" aria-label={`在独立窗口打开：${tab.ref.basename}`}
-              title="在独立窗口打开" onClick={() => { void detachFileTab(tab, false); }}>
-              <ExternalLink size={11} />
+      {stripIds.map((id, index) => {
+        const fileTab = tabs.find((tab) => tab.id === id);
+        const browserTab = fileTab ? undefined : browserTabs.find((tab) => tab.id === id);
+        if (!fileTab && !browserTab) return null;
+        const dragging = dragVisual?.id === id;
+        const dropTarget = Boolean(
+          dragVisual &&
+          !dragVisual.willDetach &&
+          dragVisual.reorderIndex === index &&
+          dragVisual.id !== id,
+        );
+        if (fileTab) {
+          const pathTitle = displayFileRefPath(fileTab.ref, fileTab.cwd);
+          return <div key={fileTab.id} className="ugs-preview-file-tab" data-active={fileTab.id === activeId}
+            data-dragging={dragging || undefined} data-drop-target={dropTarget || undefined}>
+            <button type="button" role="tab" aria-selected={fileTab.id === activeId} tabIndex={fileTab.id === activeId ? 0 : -1}
+              title={pathTitle}
+              onPointerDown={(event) => startTabDrag(event, { kind: 'file', tab: fileTab, label: fileTab.ref.basename })}
+              onClick={() => {
+                if (suppressClickIdRef.current === fileTab.id) {
+                  suppressClickIdRef.current = null;
+                  return;
+                }
+                select(fileTab.id);
+              }}>
+              <FileText size={13} aria-hidden="true" /><span>{fileTab.ref.basename}</span>
             </button>
-          )}
-          <button type="button" className="ugs-preview-tab-close" aria-label={`关闭预览：${tab.ref.basename}`}
-            title="关闭预览" onClick={() => close(tab.id)}><X size={12} /></button>
-        </div>;
-      })}
-      {browserTabs.filter((tab) => tab.expanded).map((tab) => {
-        const label = browserTabLabel(tab);
-        const dragging = dragVisual?.id === tab.id;
-        return <div key={tab.id} className="ugs-preview-file-tab" data-active={activeId === tab.id} data-dragging={dragging || undefined}>
-          <button type="button" role="tab" aria-label={label} aria-selected={activeId === tab.id}
-            tabIndex={activeId === tab.id ? 0 : -1}
+            {desktop && (
+              <button type="button" className="ugs-preview-tab-detach" aria-label={`在独立窗口打开：${fileTab.ref.basename}`}
+                title="在独立窗口打开" onClick={() => { void detachFileTab(fileTab, false); }}>
+                <ExternalLink size={11} />
+              </button>
+            )}
+            <button type="button" className="ugs-preview-tab-close" aria-label={`关闭预览：${fileTab.ref.basename}`}
+              title="关闭预览" onClick={() => close(fileTab.id)}><X size={12} /></button>
+          </div>;
+        }
+        const label = browserTabLabel(browserTab!);
+        return <div key={browserTab!.id} className="ugs-preview-file-tab" data-active={activeId === browserTab!.id}
+          data-dragging={dragging || undefined} data-drop-target={dropTarget || undefined}>
+          <button type="button" role="tab" aria-label={label} aria-selected={activeId === browserTab!.id}
+            tabIndex={activeId === browserTab!.id ? 0 : -1}
             title={label}
-            onPointerDown={(event) => startTabDrag(event, { kind: 'browser', tab, label })}
+            onPointerDown={(event) => startTabDrag(event, { kind: 'browser', tab: browserTab!, label })}
             onClick={() => {
-              if (suppressClickIdRef.current === tab.id) {
+              if (suppressClickIdRef.current === browserTab!.id) {
                 suppressClickIdRef.current = null;
                 return;
               }
-              select(tab.id);
+              select(browserTab!.id);
             }}>
             <Globe2 size={13} aria-hidden="true" /><span>{label}</span>
           </button>
           {desktop && (
             <button type="button" className="ugs-preview-tab-detach" aria-label={`在独立窗口打开：${label}`}
-              title="在独立窗口打开" onClick={() => { void detachBrowserTab(tab, false); }}>
+              title="在独立窗口打开" onClick={() => { void detachBrowserTab(browserTab!, false); }}>
               <ExternalLink size={11} />
             </button>
           )}
           <button type="button" className="ugs-preview-tab-close" aria-label={`关闭预览：${label}`}
-            title="关闭预览" onClick={() => closeBrowser(tab.id)}><X size={12} /></button>
+            title="关闭预览" onClick={() => closeBrowser(browserTab!.id)}><X size={12} /></button>
         </div>;
       })}
     </div>
@@ -419,7 +457,9 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
             ? '松开以停靠到目标窗口'
             : dragVisual.willDetach
               ? '松开以在独立窗口打开'
-              : '向下或向窗口外拖动弹出'}
+              : desktop
+                ? '左右拖动排序，向下或向窗口外拖动弹出'
+                : '松开以调整顺序'}
         </span>
       </div>,
       document.body,

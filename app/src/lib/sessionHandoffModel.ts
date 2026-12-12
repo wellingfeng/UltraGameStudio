@@ -18,6 +18,7 @@ function family(model: string, adapter: string): string {
   if (/^(kimi|k\d)/.test(id)) return 'kimi';
   if (/^(glm|chatglm)/.test(id)) return 'glm';
   if (/^grok/.test(id)) return 'grok';
+  if (/^minimax/.test(id)) return 'minimax';
   if (/^qwen/.test(id)) return 'qwen';
   if (!id || id === 'default' || id === 'auto') return ({ codex: 'openai', 'claude-code': 'claude', 'deepseek-harness': 'deepseek', zcode: 'glm' } as Record<string, string>)[adapter] ?? adapter;
   return id.split(/[-_.\d]/)[0];

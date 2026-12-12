@@ -1134,6 +1134,27 @@ describe('thinking level env plumb-through', () => {
     expect(plan.channel).toBe('http-openai');
   });
 
+  it('exports UGS_FAST_MODE only for a supported model that was switched on', () => {
+    expect(gatewayRouteEnv({
+      transport: 'cli',
+      adapter: 'codex',
+      model: 'gpt-6.2-sol',
+      fastModeModels: ['gpt-6.2-sol'],
+    })?.UGS_FAST_MODE).toBe('1');
+    expect(gatewayRouteEnv({
+      transport: 'cli',
+      adapter: 'codex',
+      model: 'Hy4',
+      fastModeModels: ['Hy4'],
+    })?.UGS_FAST_MODE).toBeUndefined();
+    expect(gatewayRouteEnv({
+      transport: 'cli',
+      adapter: 'claude-code',
+      model: 'claude-opus-5-5',
+      fastModeModels: ['claude-opus-5.5'],
+    })?.UGS_FAST_MODE).toBe('1');
+  });
+
   it('passes codex and claude-code native levels through untouched', () => {
     expect(
       gatewayRouteEnv({

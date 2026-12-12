@@ -205,6 +205,12 @@ const FAMILIES: readonly ThinkingFamily[] = [
     format: 'openai',
   },
   {
+    // MiniMax Code `--effort`：low / medium / high。匹配已去掉 provider/ 前缀的模型 id。
+    id: 'minimax',
+    match: /^minimax/,
+    levels: ['low', 'medium', 'high'],
+  },
+  {
     // Qwen3 `enable_thinking` + `thinking_budget`。
     id: 'qwen',
     match: /(^|[/-])(qwen|qwq)/,

@@ -1823,6 +1823,7 @@ const CLI_UPDATE_ADAPTER_ORDER = [
   'deepseek-harness',
   'zcode',
   'grok',
+  'minimax',
 ] as const;
 
 function cliUpdateAdapterLabel(adapter: string, fallback: string): string {
@@ -1833,6 +1834,7 @@ function cliUpdateAdapterLabel(adapter: string, fallback: string): string {
   if (adapter === 'deepseek-harness') return 'DeepSeek Harness';
   if (adapter === 'zcode') return 'ZCode / GLM';
   if (adapter === 'grok') return 'Grok';
+  if (adapter === 'minimax') return 'MiniMax Code';
   return fallback;
 }
 
@@ -2431,6 +2433,7 @@ function providerKindToAdapter(kind: Provider['kind']): RuntimeAdapterId {
   if (kind === 'deepseek-harness') return 'deepseek-harness';
   if (kind === 'zcode') return 'zcode';
   if (kind === 'grok') return 'grok';
+  if (kind === 'minimax') return 'minimax';
   return 'claude-code';
 }
 
@@ -2442,6 +2445,7 @@ function adapterToProviderKind(adapter: RuntimeAdapterId): Provider['kind'] {
   if (adapter === 'deepseek-harness') return 'deepseek-harness';
   if (adapter === 'zcode') return 'zcode';
   if (adapter === 'grok') return 'grok';
+  if (adapter === 'minimax') return 'minimax';
   return 'anthropic';
 }
 
@@ -2457,6 +2461,7 @@ const PROVIDER_ADAPTER_SECTIONS: ReadonlyArray<{
   { adapter: 'deepseek-harness', dotClassName: 'bg-indigo-400' },
   { adapter: 'zcode', dotClassName: 'bg-cyan-400' },
   { adapter: 'grok', dotClassName: 'bg-lime-400' },
+  { adapter: 'minimax', dotClassName: 'bg-amber-400' },
 ];
 
 type BadgeState = 'direct' | 'cli' | 'unavailable' | 'default';
@@ -3181,7 +3186,7 @@ function ModelsSettings({
   const handleAdd = (kind: Provider['kind'] = 'anthropic') => {
     const draft = providerDraft({
       kind,
-      name: t(locale, 'settings.models.newProviderName'),
+      name: kind === 'minimax' ? 'MiniMax Code' : t(locale, 'settings.models.newProviderName'),
       apiKey: '',
       baseUrl: '',
     });
@@ -4341,6 +4346,7 @@ function providerBaseUrlPlaceholder(kind: Provider['kind']): string {
   if (kind === 'gemini') {
     return GEMINI_API_BASE_URL;
   }
+  if (kind === 'minimax') return 'https://api.minimax.io/v1';
   return 'https://api.example.com/v1';
 }
 
@@ -4944,13 +4950,20 @@ function ProviderEditor({
                   ? t(locale, 'settings.models.geminiAccount')
                   : usesGrokAccount(editor.draft)
                     ? t(locale, 'settings.models.grokAccount')
-                    : runtime.hasApiKey
-                      ? t(locale, 'settings.models.authConfigured')
-                      : t(locale, 'settings.models.authMissing')
+                    : editor.draft.kind === 'minimax' && !editor.draft.apiKey.trim()
+                      ? t(locale, 'settings.models.minimaxLogin')
+                      : runtime.hasApiKey
+                        ? t(locale, 'settings.models.authConfigured')
+                        : t(locale, 'settings.models.authMissing')
               }
             />
             {googleAccount && <GeminiAccountLogin locale={locale} />}
             {usesGrokAccount(editor.draft) && <GrokAccountLogin locale={locale} />}
+            {editor.draft.kind === 'minimax' && (
+              <p className="text-[11px] leading-relaxed text-fg-faint">
+                {t(locale, 'settings.models.minimaxHelp')}
+              </p>
+            )}
             <ReadonlyField
               label={t(locale, 'settings.models.availability')}
               value={

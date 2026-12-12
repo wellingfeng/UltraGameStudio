@@ -1325,22 +1325,25 @@ pre,
   }
 }
 
-.ugs-sidebar-session--live::after {
+.ugs-sidebar-session--live::after,
+.ugs-sidebar-session--descendant-live::after {
   content: '';
   position: absolute;
   inset: 0;
   border-radius: inherit;
+  /* Self-running rows use the AI-edit blue; rows lit only by a live child use
+     the running amber so the two states read differently at a glance. */
   --ugs-session-light-gradient: linear-gradient(
     90deg,
     transparent 35%,
-    var(--status-ai-edit) 48%,
-    color-mix(in oklab, var(--status-ai-edit) 68%, var(--fg)) 50%,
-    var(--status-ai-edit) 52%,
+    var(--ugs-session-light-color) 48%,
+    color-mix(in oklab, var(--ugs-session-light-color) 68%, var(--fg)) 50%,
+    var(--ugs-session-light-color) 52%,
     transparent 65%
   );
   --ugs-session-light-track: linear-gradient(
-    color-mix(in oklab, var(--status-ai-edit) 22%, transparent),
-    color-mix(in oklab, var(--status-ai-edit) 22%, transparent)
+    color-mix(in oklab, var(--ugs-session-light-color) 22%, transparent),
+    color-mix(in oklab, var(--ugs-session-light-color) 22%, transparent)
   );
   background-image:
     var(--ugs-session-light-gradient), var(--ugs-session-light-gradient),
@@ -1352,6 +1355,14 @@ pre,
   pointer-events: none;
   animation: ugs-session-light var(--ugs-session-light-duration, 2.6s) ease-in-out infinite;
   animation-delay: var(--ugs-session-light-delay, 0s);
+}
+
+.ugs-sidebar-session--live::after {
+  --ugs-session-light-color: var(--status-ai-edit);
+}
+
+.ugs-sidebar-session--descendant-live::after {
+  --ugs-session-light-color: var(--status-running);
 }
 
 .ugs-sidebar-meta[data-session-status='running'] .ugs-sidebar-session-summary,
@@ -1368,11 +1379,12 @@ pre,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ugs-sidebar-session--live::after {
+  .ugs-sidebar-session--live::after,
+  .ugs-sidebar-session--descendant-live::after {
     animation: none;
     --ugs-session-light-track: linear-gradient(
-      color-mix(in oklab, var(--status-ai-edit) 55%, transparent),
-      color-mix(in oklab, var(--status-ai-edit) 55%, transparent)
+      color-mix(in oklab, var(--ugs-session-light-color) 55%, transparent),
+      color-mix(in oklab, var(--ugs-session-light-color) 55%, transparent)
     );
     background-image: var(--ugs-session-light-track), var(--ugs-session-light-track);
     background-size: 100% 1px, 100% 1px;

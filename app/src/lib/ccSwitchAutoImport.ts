@@ -72,7 +72,9 @@ function providerToGatewayProvider(provider: Provider): GatewayProvider {
               ? 'zcode'
               : provider.kind === 'grok'
                 ? 'grok'
-                : 'claude-code';
+                : provider.kind === 'minimax'
+                  ? 'minimax'
+                  : 'claude-code';
   const transport =
     provider.transport === 'cli' || provider.kind !== 'anthropic'
       ? 'cli'

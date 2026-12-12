@@ -65,7 +65,8 @@ export type ProviderKind =
   | 'kimi'
   | 'deepseek-harness'
   | 'zcode'
-  | 'grok';
+  | 'grok'
+  | 'minimax';
 export type ProviderTransport = 'direct' | 'cli';
 
 export const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
@@ -87,6 +88,14 @@ export function usesGrokAccount(provider: {
   apiKey?: string;
 }): boolean {
   return provider.kind === 'grok' && !provider.apiKey?.trim();
+}
+
+/** MiniMax Code 密钥留空时走本机 `mcode login`，不要求在这里填 Key。 */
+export function usesMiniMaxLogin(provider: {
+  kind?: string;
+  apiKey?: string;
+}): boolean {
+  return provider.kind === 'minimax' && !provider.apiKey?.trim();
 }
 
 /** One locally stored provider configuration. */
@@ -359,6 +368,7 @@ const PROVIDER_KINDS: ProviderKind[] = [
   'deepseek-harness',
   'zcode',
   'grok',
+  'minimax',
 ];
 
 type ActiveByKind = Partial<Record<ProviderKind, string>>;
@@ -626,6 +636,9 @@ function normalizeProviderKind(value: unknown): ProviderKind {
   }
   if (value === 'zcode' || value === 'glm') return 'zcode';
   if (value === 'grok') return 'grok';
+  if (value === 'minimax' || value === 'mcode' || value === 'minimax-code') {
+    return 'minimax';
+  }
   return 'anthropic';
 }
 
@@ -712,6 +725,7 @@ function providerAdapter(provider: Pick<Provider, 'kind'>): RuntimeAdapterId {
   if (provider.kind === 'deepseek-harness') return 'deepseek-harness';
   if (provider.kind === 'zcode') return 'zcode';
   if (provider.kind === 'grok') return 'grok';
+  if (provider.kind === 'minimax') return 'minimax';
   return 'claude-code';
 }
 
@@ -1056,6 +1070,7 @@ export function getActiveProviderIds(): Record<ProviderKind, string> {
     'deepseek-harness': resolveActiveForKind(list, map, 'deepseek-harness'),
     zcode: resolveActiveForKind(list, map, 'zcode'),
     grok: resolveActiveForKind(list, map, 'grok'),
+    minimax: resolveActiveForKind(list, map, 'minimax'),
   };
 }
 

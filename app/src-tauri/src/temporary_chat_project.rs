@@ -171,7 +171,7 @@ pub(super) fn run(project: &Project, name: &str, args: Value) -> Result<Value, S
 fn private_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        ".git" | ".svn" | ".hg" | ".ultragamestudio"
+        ".git" | ".svn" | ".hg"
     )
 }
 

@@ -88,7 +88,7 @@ it('tray quit waits for queue capacity and durably saves the pending draft befor
   }
 });
 
-it('a failed draft blocks quit and the next explicit attempt persists it after storage recovers', async () => {
+it('a failed draft does not block quit; the next explicit quit persists it after storage recovers', async () => {
   resetQuitFlushForTests();
   resetComposerDraftPersistForTests();
   vi.clearAllMocks();
@@ -110,15 +110,19 @@ it('a failed draft blocks quit and the next explicit attempt persists it after s
     await installQuitFlushHandler();
     const quit = mocks.listen.mock.calls.find(([name]) => name === 'ugs:before-quit')![1];
     quit();
-    await vi.waitFor(() => expect(alert).toHaveBeenCalledWith(expect.stringContaining('fixture draft storage unavailable')));
-    expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_cancel');
-    expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_flush_done');
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_flush_done'));
+    // 草稿落盘失败只记日志：不取消退出、不弹窗，本次草稿确实没写进去。
+    expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_cancel');
+    expect(alert).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining('[quitFlush]'),
+      expect.anything(),
+    );
     expect(JSON.parse(localStorage.getItem(key)!).meta?.composerDraft).toBeUndefined();
     write.mockRestore();
     await Promise.resolve();
     quit();
-    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_flush_done'));
-    expect(JSON.parse(localStorage.getItem(key)!).meta?.composerDraft).toBe('retry this exact draft');
+    await vi.waitFor(() => expect(JSON.parse(localStorage.getItem(key)!).meta?.composerDraft).toBe('retry this exact draft'));
   } finally {
     write.mockRestore();
     error.mockRestore();

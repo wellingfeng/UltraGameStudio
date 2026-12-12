@@ -134,7 +134,7 @@ describe('ProjectFileTree on-demand layout', () => {
     await selectSession('another-session');
     expect(visibleChat()?.querySelector('iframe')).toBe(secondFrame);
     await act(async () => requestProjectRightPanelSessionFiles());
-    const closeChat = visibleChat()?.querySelector<HTMLButtonElement>('[aria-label="关闭会话随手聊"]')!;
+    const closeChat = visibleChat()!.querySelector<HTMLButtonElement>('[aria-label="关闭会话随手聊"]')!;
     await act(async () => {
       closeChat.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
       closeChat.click();
@@ -195,7 +195,8 @@ describe('ProjectFileTree on-demand layout', () => {
     await act(async () => panel().querySelector<HTMLButtonElement>('[aria-label="收起文件面板"]')!.click());
     expect(container.querySelector('aside')).toBeNull();
     await act(async () => requestProjectRightPanelFilePreview({ ref: { path: 'app.ts', basename: 'app.ts' }, cwd: 'E:/Game' }));
-    expect(panel().querySelector('[role="tablist"]')).toBeNull();
+    expect(container.querySelector('#ugs-project-file-panel')).not.toBeNull();
+    expect(container.querySelector('[data-ugs-file-preview-overlay]')).toBeNull();
     await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
     expect(panel().querySelector('[role="tablist"]')).not.toBeNull();
     expect(panel().querySelector('[aria-label="解锁文件面板"]')).not.toBeNull();
@@ -353,7 +354,7 @@ describe('ProjectFileTree on-demand layout', () => {
     expect(paths).toEqual(['E:/Game/actual-edit.ts']);
     expect(panel().textContent).not.toContain('unrelated-diff.ts');
   });
-  it('returns to the session-files tab from an embedded preview', async () => {
+  it('returns to the session-files tab after closing the surface preview', async () => {
     await renderPanel();
     await act(async () => requestProjectRightPanelFilePreview({ ref: { path: 'app.ts', basename: 'app.ts' }, cwd: 'E:/Game' }));
     expect(container.querySelector('[role="tablist"]')).toBeNull();
@@ -379,7 +380,8 @@ describe('ProjectFileTree on-demand layout', () => {
   it('resets a preview when switching sessions instead of displaying the previous file', async () => {
     await renderPanel();
     await act(async () => requestProjectRightPanelFilePreview({ ref: { path: 'old.ts', basename: 'old.ts' } }));
-    expect(panel()).not.toBeNull();
+    expect(container.querySelector('#ugs-project-file-panel')).not.toBeNull();
+    expect(container.querySelector('[data-ugs-file-preview-overlay]')).toBeNull();
     await act(async () => useStore.setState({ activeSessionId: 'new-session' }));
     expect(container.querySelector('aside')).toBeNull();
   });
@@ -392,10 +394,41 @@ describe('ProjectFileTree on-demand layout', () => {
       });
     });
     expect(accepted).toBe(true);
-    expect(panel().style.width).toBe('280px');
+    expect(container.querySelector('#ugs-project-file-panel')).not.toBeNull();
+    expect(container.querySelector('[data-ugs-file-preview-overlay]')).toBeNull();
     expect(container.textContent).toContain('app.ts');
     await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    expect(container.querySelector('[data-ugs-file-preview-overlay]')).toBeNull();
     expect(container.querySelector('aside')).toBeNull();
+  });
+  it('已有随手聊时，文件预览以侧边浮层盖在随手聊和信息流上（非全屏、不挤压随手聊）', async () => {
+    await act(async () => useStore.setState({
+      messages: [{ id: 'chat-input', role: 'user', text: '测试问题', createdAt: 1 }],
+    }));
+    root = createRoot(container);
+    await act(async () => root!.render(<><WorkspaceMainSurface /><ProjectFileTree /></>));
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="针对当前会话随手聊"]')!.click());
+    const surface = container.querySelector('[data-ugs-chat-surface]')!;
+    const chat = () => surface.querySelector('aside[aria-label="会话随手聊"]:not([hidden])');
+    expect(chat()).not.toBeNull();
+    await act(async () => requestProjectRightPanelFilePreview({ ref: { path: 'note.md', basename: 'note.md' }, cwd: 'E:/Game' }));
+    const overlay = surface.querySelector<HTMLElement>('[data-ugs-file-preview-overlay="surface"]');
+    expect(overlay).not.toBeNull();
+    expect(overlay?.className).toContain('absolute');
+    expect(overlay?.className).toContain('inset-y-0');
+    expect(overlay?.className).toContain('right-0');
+    expect(overlay?.className).toContain('z-40');
+    expect(overlay?.className).not.toContain('inset-0');
+    expect(overlay?.style.width).toBe('280px');
+    expect(overlay?.querySelector('[title="拖动调整宽度"]')).not.toBeNull();
+    expect(surface.contains(chat()!)).toBe(true);
+    expect(surface.contains(overlay!)).toBe(true);
+    // 随手聊关闭后，文件预览自动切回常规右侧栏
+    await act(async () => surface.querySelector<HTMLButtonElement>('[aria-label="关闭会话随手聊"]')!.click());
+    expect(surface.querySelector('[data-ugs-file-preview-overlay="surface"]')).toBeNull();
+    const docked = container.querySelector<HTMLElement>('#ugs-project-file-panel');
+    expect(docked).not.toBeNull();
+    expect(surface.contains(docked!)).toBe(false);
   });
   it('opens the file tabs manually and closes without leaving a rail', async () => {
     await renderPanel();

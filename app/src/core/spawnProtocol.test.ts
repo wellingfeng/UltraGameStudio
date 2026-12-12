@@ -110,6 +110,8 @@ describe('spawn protocol', () => {
     expect(normalizeSpawnAdapter('agy')).toBe('gemini');
     expect(normalizeSpawnAdapter('dsh')).toBe('deepseek-harness');
     expect(normalizeSpawnAdapter('glm')).toBe('zcode');
+    expect(normalizeSpawnAdapter('mcode')).toBe('minimax');
+    expect(normalizeSpawnAdapter('MiniMax Code')).toBe('minimax');
     expect(normalizeSpawnAdapter('unknown-cli')).toBeNull();
   });
 

@@ -43,10 +43,14 @@ export function browserTabLabel(tab: BrowserPreviewTab): string {
   }
 }
 
-interface FilePreviewTabsState {
+export interface FilePreviewTabsSnapshot {
   tabs: FilePreviewTab[];
-  activeId: string | null;
   browserTabs: BrowserPreviewTab[];
+  tabOrder: string[];
+}
+
+interface FilePreviewTabsState extends FilePreviewTabsSnapshot {
+  activeId: string | null;
   chatOpen: boolean;
   setPreviewChatOpen: (open: boolean) => void;
   open: (tab: Omit<FilePreviewTab, 'id'>) => void;
@@ -59,6 +63,68 @@ interface FilePreviewTabsState {
   setBrowserExpanded: (id: string, expanded: boolean) => void;
   select: (id: string | null) => void;
   close: (id: string) => void;
+  reorder: (id: string, toIndex: number) => void;
+}
+
+export function syncPreviewTabOrder(
+  tabs: FilePreviewTab[],
+  browserTabs: BrowserPreviewTab[],
+  tabOrder: string[] = [],
+): string[] {
+  const ids = [...tabs.map((tab) => tab.id), ...browserTabs.map((tab) => tab.id)];
+  const known = new Set(ids);
+  const kept = tabOrder.filter((id) => known.has(id));
+  const keptSet = new Set(kept);
+  return [...kept, ...ids.filter((id) => !keptSet.has(id))];
+}
+
+export function previewTabStripIds(state: Pick<FilePreviewTabsSnapshot, 'tabs' | 'browserTabs'> & {
+  tabOrder?: string[];
+}): string[] {
+  const visible = new Set([
+    ...state.tabs.map((tab) => tab.id),
+    ...state.browserTabs.filter((tab) => tab.expanded).map((tab) => tab.id),
+  ]);
+  return syncPreviewTabOrder(state.tabs, state.browserTabs, state.tabOrder).filter((id) => visible.has(id));
+}
+
+export function reorderPreviewTabOrder(
+  tabOrder: string[],
+  visibleIds: string[],
+  tabId: string,
+  toIndex: number,
+): string[] {
+  const from = visibleIds.indexOf(tabId);
+  if (from < 0 || visibleIds.length <= 1) {
+    return tabOrder.length ? tabOrder : visibleIds;
+  }
+  const clamped = Number.isFinite(toIndex)
+    ? Math.max(0, Math.min(Math.floor(toIndex), visibleIds.length - 1))
+    : from;
+  if (from === clamped) {
+    return tabOrder.length ? tabOrder : visibleIds;
+  }
+  const nextVisible = visibleIds.slice();
+  const [item] = nextVisible.splice(from, 1);
+  nextVisible.splice(clamped, 0, item);
+  if (!tabOrder.length) return nextVisible;
+  const queue = [...nextVisible];
+  const visible = new Set(visibleIds);
+  return [...tabOrder.map((id) => (visible.has(id) ? queue.shift()! : id)), ...queue];
+}
+
+function withTabOrder<T extends Partial<Pick<FilePreviewTabsState, 'tabs' | 'browserTabs'>>>(
+  state: FilePreviewTabsSnapshot,
+  patch: T,
+): T & { tabOrder: string[] } {
+  return {
+    ...patch,
+    tabOrder: syncPreviewTabOrder(
+      patch.tabs ?? state.tabs,
+      patch.browserTabs ?? state.browserTabs,
+      state.tabOrder,
+    ),
+  };
 }
 
 // Preview tabs and selection are shared across workspaces and conversations.
@@ -71,6 +137,7 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
   tabs: [],
   activeId: null,
   browserTabs: [],
+  tabOrder: [],
   chatOpen: false,
   setPreviewChatOpen: (chatOpen) => set({ chatOpen }),
   open: (tab) => set((state) => {
@@ -78,27 +145,33 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
     const id = JSON.stringify(['file', path]);
     const next = { ...tab, id };
     return {
-      tabs: state.tabs.some((item) => item.id === id)
-        ? state.tabs.map((item) => item.id === id ? next : item)
-        : [...state.tabs, next],
+      ...withTabOrder(state, {
+        tabs: state.tabs.some((item) => item.id === id)
+          ? state.tabs.map((item) => item.id === id ? next : item)
+          : [...state.tabs, next],
+      }),
       activeId: id,
     };
   }),
   openBrowser: () => set((state) => {
     const id = newBrowserId();
     return {
-      browserTabs: [...state.browserTabs.map((tab) => tab.expanded ? tab : { ...tab, expanded: true }),
-        { id, expanded: true }],
+      ...withTabOrder(state, {
+        browserTabs: [...state.browserTabs.map((tab) => tab.expanded ? tab : { ...tab, expanded: true }),
+          { id, expanded: true }],
+      }),
       activeId: id,
     };
   }),
   reattachBrowser: (tab) => set((state) => {
     const id = newBrowserId();
     return {
-      browserTabs: [
-        ...state.browserTabs.map((item) => item.expanded ? item : { ...item, expanded: true }),
-        { id, expanded: true, url: tab.url, title: tab.title, file: tab.file },
-      ],
+      ...withTabOrder(state, {
+        browserTabs: [
+          ...state.browserTabs.map((item) => item.expanded ? item : { ...item, expanded: true }),
+          { id, expanded: true, url: tab.url, title: tab.title, file: tab.file },
+        ],
+      }),
       activeId: id,
     };
   }),
@@ -113,10 +186,12 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
     const reuse = !newTabIfOccupied || (!target.url && !target.file);
     const added = files.slice(reuse ? 1 : 0).map((file) => ({ id: newBrowserId(), expanded: true, file }));
     return {
-      browserTabs: [...state.browserTabs.map((tab) => {
-        if (reuse && tab.id === id) tab = { ...tab, file: files[0], url: undefined, title: undefined };
-        return added.length > 0 && !tab.expanded ? { ...tab, expanded: true } : tab;
-      }), ...added],
+      ...withTabOrder(state, {
+        browserTabs: [...state.browserTabs.map((tab) => {
+          if (reuse && tab.id === id) tab = { ...tab, file: files[0], url: undefined, title: undefined };
+          return added.length > 0 && !tab.expanded ? { ...tab, expanded: true } : tab;
+        }), ...added],
+      }),
       activeId: added.at(-1)?.id ?? (target.expanded ? id : state.activeId),
     };
   }),
@@ -137,7 +212,7 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
     const browserTabs = state.browserTabs.filter((item) => item.id !== id);
     const next = [...browserTabs].reverse().find((item) => item.expanded);
     return {
-      browserTabs,
+      ...withTabOrder(state, { browserTabs }),
       chatOpen: state.chatOpen && Boolean(state.tabs.length || next),
       activeId: state.activeId === id ? next?.id ?? null : state.activeId,
     };
@@ -145,8 +220,10 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
   setBrowserExpanded: (id, expanded) => set((state) => {
     if (!state.browserTabs.some((item) => item.id === id)) return state;
     return {
-      browserTabs: state.browserTabs.map((tab) => tab.id === id ? { ...tab, expanded }
-        : !expanded && !tab.expanded ? { ...tab, expanded: true } : tab),
+      ...withTabOrder(state, {
+        browserTabs: state.browserTabs.map((tab) => tab.id === id ? { ...tab, expanded }
+          : !expanded && !tab.expanded ? { ...tab, expanded: true } : tab),
+      }),
       activeId: expanded ? id : state.activeId === id ? null : state.activeId,
     };
   }),
@@ -155,9 +232,18 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
     if (!state.tabs.some((item) => item.id === id)) return state;
     const tabs = state.tabs.filter((item) => item.id !== id);
     return {
-      tabs,
+      ...withTabOrder(state, { tabs }),
       chatOpen: state.chatOpen && (tabs.length > 0 || state.browserTabs.some((item) => item.expanded)),
       activeId: state.activeId === id ? null : state.activeId,
     };
+  }),
+  reorder: (id, toIndex) => set((state) => {
+    const tabOrder = syncPreviewTabOrder(state.tabs, state.browserTabs, state.tabOrder);
+    const visibleIds = previewTabStripIds({ ...state, tabOrder });
+    const nextOrder = reorderPreviewTabOrder(tabOrder, visibleIds, id, toIndex);
+    if (nextOrder === tabOrder || nextOrder.every((item, index) => item === tabOrder[index])) {
+      return state;
+    }
+    return { tabOrder: nextOrder };
   }),
 }));

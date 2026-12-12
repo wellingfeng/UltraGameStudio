@@ -8,6 +8,7 @@ import {
   flattenSessionForest,
   pruneSessionForest,
   sessionSubtreeHeight,
+  sessionSubtreeSortTimestamps,
   sessionTreeDepth,
   wouldCreateSessionCycle,
 } from './sessionForest';
@@ -36,7 +37,9 @@ describe('buildSessionForest', () => {
     expect(forest.every((node) => node.depth === 0)).toBe(true);
   });
 
-  it('nests children under their parent and sorts them oldest-first', () => {
+  it('keeps siblings in caller order so a subtree matches the flat list', () => {
+    // The sidebar sorts sessions newest-first before building the forest; the
+    // tree must not re-sort children back to oldest-first.
     const forest = buildSessionForest([
       session('root', { createdAt: 3 }),
       session('late', { createdAt: 20, parentSessionId: 'root' }),
@@ -47,12 +50,12 @@ describe('buildSessionForest', () => {
     expect(forest).toHaveLength(1);
     expect(forest[0].session.id).toBe('root');
     expect(forest[0].children.map((node) => node.session.id)).toEqual([
-      'early',
       'late',
+      'early',
     ]);
     expect(forest[0].children[0].depth).toBe(1);
-    expect(forest[0].children[0].children[0].session.id).toBe('grandchild');
-    expect(forest[0].children[0].children[0].depth).toBe(2);
+    expect(forest[0].children[1].children[0].session.id).toBe('grandchild');
+    expect(forest[0].children[1].children[0].depth).toBe(2);
   });
 
   it('promotes sessions with a missing parent to roots', () => {
@@ -198,5 +201,67 @@ describe('tree edit guards', () => {
     expect(sessionTreeDepth(sessions, 'c')).toBe(2);
     expect(sessionSubtreeHeight(sessions, 'a')).toBe(2);
     expect(sessionSubtreeHeight(sessions, 'c')).toBe(0);
+  });
+});
+
+describe('sessionSubtreeSortTimestamps', () => {
+  const byCreatedAt = (item: Session): number => item.createdAt;
+
+  it('bubbles the newest child timestamp up to the root', () => {
+    const timestamps = sessionSubtreeSortTimestamps(
+      [
+        session('root', { createdAt: 5 }),
+        session('child', { parentSessionId: 'root', createdAt: 50 }),
+        session('grandchild', { parentSessionId: 'child', createdAt: 90 }),
+        session('other', { createdAt: 30 }),
+      ],
+      byCreatedAt,
+    );
+    expect(timestamps.get('root')).toBe(90);
+    expect(timestamps.get('child')).toBe(90);
+    expect(timestamps.get('grandchild')).toBe(90);
+    expect(timestamps.get('other')).toBe(30);
+  });
+
+  it('keeps the parent timestamp when it is newer than every child', () => {
+    const timestamps = sessionSubtreeSortTimestamps(
+      [
+        session('root', { createdAt: 100 }),
+        session('child', { parentSessionId: 'root', createdAt: 10 }),
+      ],
+      byCreatedAt,
+    );
+    expect(timestamps.get('root')).toBe(100);
+    expect(timestamps.get('child')).toBe(10);
+  });
+
+  it('ignores missing parents and cross-workspace edges', () => {
+    const timestamps = sessionSubtreeSortTimestamps(
+      [
+        session('root', { createdAt: 1 }),
+        session('orphan', { parentSessionId: 'missing', createdAt: 50 }),
+        session('alien', {
+          parentSessionId: 'root',
+          workspaceId: 'other-ws',
+          createdAt: 70,
+        }),
+      ],
+      byCreatedAt,
+    );
+    expect(timestamps.get('root')).toBe(1);
+    expect(timestamps.get('orphan')).toBe(50);
+    expect(timestamps.get('alien')).toBe(70);
+  });
+
+  it('does not hang on parent cycles', () => {
+    const timestamps = sessionSubtreeSortTimestamps(
+      [
+        session('a', { parentSessionId: 'b', createdAt: 1 }),
+        session('b', { parentSessionId: 'a', createdAt: 2 }),
+      ],
+      byCreatedAt,
+    );
+    expect(timestamps.get('a')).toBe(2);
+    expect(timestamps.get('b')).toBe(2);
   });
 });

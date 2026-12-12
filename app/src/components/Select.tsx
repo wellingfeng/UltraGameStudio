@@ -51,6 +51,12 @@ export interface SelectProps {
   subTitle?: string;
   onSubChange?: (id: string, subId: string) => void;
   triggerSuffix?: string;
+  /** 当前选中项已打开快速模式时，在触发器上显示标记。 */
+  triggerFast?: boolean;
+  /** 该选项是否显示右侧快速模式开关。不支持的模型不调用或返回 false。 */
+  supportsFast?: (id: string) => boolean;
+  fastOn?: (id: string) => boolean;
+  onFastToggle?: (id: string, on: boolean) => void;
 }
 
 /** 弹层与视口边缘之间保留的安全间距（px）。 */
@@ -112,6 +118,10 @@ export default function Select({
   subTitle,
   onSubChange,
   triggerSuffix,
+  triggerFast = false,
+  supportsFast,
+  fastOn,
+  onFastToggle,
 }: SelectProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -321,6 +331,14 @@ export default function Select({
             {triggerSuffix}
           </span>
         )}
+        {triggerFast && (
+          <span
+            className="shrink-0 rounded bg-accent/15 px-1 py-0.5 text-[10px] text-accent"
+            title={isZh ? '快速模式已开' : 'Fast mode on'}
+          >
+            {isZh ? '快' : 'Fast'}
+          </span>
+        )}
         <span className="shrink-0 text-[9px] text-fg-faint">▾</span>
       </button>
 
@@ -400,6 +418,8 @@ export default function Select({
                 if (groupCollapsed && !showGroupHeader) return null;
                 const isPinned = pinnedSet.has(opt.id);
                 const hasSubmenu = !!onSubChange && !!getSubOptions?.(opt.id).length;
+                const showFast = !opt.action && !!onFastToggle && !!supportsFast?.(opt.id);
+                const fastEnabled = showFast && !!fastOn?.(opt.id);
                 return (
                   <Fragment key={opt.id}>
                     {showGroupHeader &&
@@ -448,7 +468,7 @@ export default function Select({
                         </li>
                       ))}
                     {groupCollapsed ? null : (
-                      <li>
+                      <li className="flex items-stretch">
                         <button
                           type="button"
                           role="option"
@@ -474,7 +494,7 @@ export default function Select({
                             }
                           }}
                           className={cn(
-                            'flex w-full items-center gap-2 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors',
+                            'flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors',
                             opt.action
                               ? 'border-b border-border-soft text-accent hover:bg-accent/10 hover:text-accent'
                               : active
@@ -544,6 +564,38 @@ export default function Select({
                             </span>
                           )}
                         </button>
+                        {showFast && (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={fastEnabled}
+                            aria-label={isZh ? `${opt.label} 快速模式` : `${opt.label} fast mode`}
+                            title={isZh
+                              ? '快速模式：同一模型，输出更快，按更高费率计费'
+                              : 'Fast mode: same model, higher speed, higher price'}
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              event.preventDefault();
+                              onFastToggle?.(opt.id, !fastEnabled);
+                            }}
+                            className="mr-1.5 flex shrink-0 items-center self-center px-1"
+                          >
+                            <span
+                              className={cn(
+                                'relative h-3.5 w-6 rounded-full transition-colors',
+                                fastEnabled ? 'bg-accent' : 'bg-border',
+                              )}
+                            >
+                              <span
+                                className={cn(
+                                  'absolute top-0.5 h-2.5 w-2.5 rounded-full bg-white transition-all',
+                                  fastEnabled ? 'left-3' : 'left-0.5',
+                                )}
+                              />
+                            </span>
+                          </button>
+                        )}
                       </li>
                     )}
                   </Fragment>

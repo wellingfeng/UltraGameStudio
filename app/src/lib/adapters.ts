@@ -6,6 +6,7 @@ export const RUNTIME_ADAPTERS = [
   { id: 'deepseek-harness', label: 'DeepSeek Harness' },
   { id: 'zcode', label: 'ZCode / GLM' },
   { id: 'grok', label: 'Grok' },
+  { id: 'minimax', label: 'MiniMax Code' },
 ] as const;
 
 export type RuntimeAdapterId = (typeof RUNTIME_ADAPTERS)[number]['id'];

@@ -166,3 +166,76 @@ it('keeps the parent chain when a child matches the search', async () => {
   expect(container.textContent).toContain('子会话甲');
   expect(depths(container)).toEqual([0, 1, 2]);
 });
+
+function rowWithTitle(container: HTMLElement, title: string): HTMLElement {
+  const row = [...container.querySelectorAll<HTMLElement>('.ugs-sidebar-session')].find(
+    (element) => element.textContent?.includes(title),
+  );
+  expect(row, `row ${title}`).toBeTruthy();
+  return row as HTMLElement;
+}
+
+it('hides children beyond ten behind an overflow toggle', async () => {
+  const manyChildren: Session[] = Array.from({ length: 12 }, (_, index) => ({
+    id: `overflow-child-${index}`,
+    workspaceId,
+    title: `溢出的子会话-${String(index).padStart(2, '0')}`,
+    parentSessionId: rootSession.id,
+    createdAt: 10 + index,
+    updatedAt: 400 - index,
+    isWorkflow: false,
+  }));
+  const container = await setup();
+  await act(async () => {
+    useStore.setState({
+      sessions: [rootSession, ...manyChildren],
+      sessionTree: { [workspaceId]: [rootSession, ...manyChildren] },
+    });
+  });
+  expect(depths(container)).toEqual([0, ...Array(10).fill(1)]);
+  expect(container.textContent).toContain('溢出的子会话-11');
+  expect(container.textContent).not.toContain('溢出的子会话-00');
+  await click(findButton(container, '展开其余 2 个子会话'));
+  expect(depths(container)).toEqual([0, ...Array(12).fill(1)]);
+  expect(container.textContent).toContain('溢出的子会话-00');
+  await click(findButton(container, '收起子会话列表'));
+  expect(depths(container)).toEqual([0, ...Array(10).fill(1)]);
+});
+
+it('shows the live/total badge on a topic with running descendants', async () => {
+  const container = await setup();
+  expect(
+    container.querySelector('[title="子会话（1/1 运行中）"]'),
+  ).toBeNull();
+  await act(async () => {
+    useStore.setState({
+      runningSessions: [{ workspaceId, sessionId: childSession.id }],
+    });
+  });
+  expect(
+    container.querySelector('[title="子会话（1/1 运行中）"]'),
+  ).toBeTruthy();
+});
+
+it('glows the parent in the descendant color only when it is not running itself', async () => {
+  const container = await setup();
+  await act(async () => {
+    useStore.setState({
+      runningSessions: [{ workspaceId, sessionId: childSession.id }],
+    });
+  });
+  const rootRow = rowWithTitle(container, '话题根');
+  expect(rootRow.classList.contains('ugs-sidebar-session--descendant-live')).toBe(true);
+  expect(rootRow.classList.contains('ugs-sidebar-session--live')).toBe(false);
+
+  await act(async () => {
+    useStore.setState({
+      runningSessions: [
+        { workspaceId, sessionId: childSession.id },
+        { workspaceId, sessionId: rootSession.id },
+      ],
+    });
+  });
+  expect(rootRow.classList.contains('ugs-sidebar-session--live')).toBe(true);
+  expect(rootRow.classList.contains('ugs-sidebar-session--descendant-live')).toBe(false);
+});

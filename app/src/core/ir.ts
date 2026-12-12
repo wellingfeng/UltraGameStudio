@@ -115,6 +115,11 @@ export interface GatewaySelection {
    * `@/lib/thinkingLevels` 依据渠道 + 模型给出。
    */
   thinkingLevel?: string;
+  /**
+   * 打开了快速模式的模型 id。只对 `fastModeWire` 判定支持的模型生效，
+   * 不进入渠道选择的身份 key。
+   */
+  fastModeModels?: string[];
   /** Use the selected runtime CLI exactly as configured on the machine. */
   systemDefault?: boolean;
   providerId?: string;

@@ -7,7 +7,10 @@ const mocks = vi.hoisted(() => ({
   flushSecretsToLocalStorageFallback: vi.fn(),
   flushComposerDraftPersist: vi.fn(async () => undefined),
   flushChatPersistenceForQuit: vi.fn(async () => undefined),
-  invoke: vi.fn(async () => undefined),
+  invoke: vi.fn(async (_name: string, _args?: unknown): Promise<void> => {
+    void _name;
+    void _args;
+  }),
   isTauri: vi.fn(() => true),
   listen: vi.fn(async (event: string, handler: () => void) => {
     void event;
@@ -118,52 +121,69 @@ describe('installQuitFlushHandler', () => {
     });
   });
 
-  it('cancels tray quit and reports a failed keychain write', async () => {
+  it('proceeds with tray quit when a keychain write fails', async () => {
     const alert = vi.spyOn(window, 'alert').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       mocks.flushSecureStorage.mockRejectedValueOnce(new Error('credential write failed'));
       await installQuitFlushHandler();
       getBeforeQuitListener()?.();
       await vi.waitFor(() => {
-        expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_cancel');
-        expect(alert).toHaveBeenCalledWith(expect.stringContaining('已取消退出'));
+        expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_flush_done');
       });
-      expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_flush_done');
+      // 落盘失败只记日志：不取消退出、不弹窗。
+      expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_cancel');
+      expect(alert).not.toHaveBeenCalled();
+      expect(error).toHaveBeenCalledWith(
+        expect.stringContaining('[quitFlush]'),
+        expect.anything(),
+      );
     } finally {
       alert.mockRestore();
+      error.mockRestore();
     }
   });
 
-  it('cancels tray quit when the pending composer draft cannot be saved', async () => {
+  it('proceeds with tray quit when the pending composer draft cannot be saved', async () => {
     const alert = vi.spyOn(window, 'alert').mockImplementation(() => undefined);
     const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       mocks.flushComposerDraftPersist.mockRejectedValueOnce(new Error('draft write failed'));
       await installQuitFlushHandler();
       getBeforeQuitListener()?.();
-      await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_cancel'));
-      expect(alert).toHaveBeenCalledWith(expect.stringContaining('draft write failed'));
-      expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_flush_done');
+      await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_flush_done'));
+      expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_cancel');
+      expect(alert).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledWith(
+        expect.stringContaining('[quitFlush]'),
+        expect.stringContaining('draft write failed'),
+      );
     } finally {
       alert.mockRestore();
       log.mockRestore();
     }
   });
 
-  it('still alerts when the host cannot acknowledge quit cancellation', async () => {
+  it('restores the window without alerting when the host cannot acknowledge quit completion', async () => {
     const alert = vi.spyOn(window, 'alert').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
-      mocks.flushSecureStorage.mockRejectedValueOnce(new Error('credential write failed'));
-      mocks.invoke.mockRejectedValueOnce(new Error('host unavailable'));
+      mocks.invoke.mockImplementation(async (name: string) => {
+        if (name === 'ugs_quit_flush_done') throw new Error('host unavailable');
+      });
       await installQuitFlushHandler();
       getBeforeQuitListener()?.();
       await vi.waitFor(() => {
-        expect(alert).toHaveBeenCalledWith(expect.stringContaining('已取消退出'));
+        expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_cancel');
       });
-      expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_cancel');
-      expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_flush_done');
+      expect(alert).not.toHaveBeenCalled();
+      expect(error).toHaveBeenCalledWith(
+        expect.stringContaining('[quitFlush]'),
+        expect.anything(),
+      );
     } finally {
       alert.mockRestore();
+      error.mockRestore();
     }
   });
 

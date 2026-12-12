@@ -25,6 +25,7 @@ export function providerKindToAdapter(kind: ProviderKind): RuntimeAdapterId {
   if (kind === 'deepseek-harness') return 'deepseek-harness';
   if (kind === 'zcode') return 'zcode';
   if (kind === 'grok') return 'grok';
+  if (kind === 'minimax') return 'minimax';
   return 'claude-code';
 }
 

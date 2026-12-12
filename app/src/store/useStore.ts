@@ -934,6 +934,7 @@ function runtimeAdapterFromProviderKind(kind: unknown): GatewaySelection['adapte
   if (kind === 'deepseek-harness') return 'deepseek-harness';
   if (kind === 'zcode') return 'zcode';
   if (kind === 'grok') return 'grok';
+  if (kind === 'minimax') return 'minimax';
   return 'claude-code';
 }
 
@@ -996,6 +997,7 @@ function adapterFromHistoricalRouteName(
     'gemini',
     'kimi',
     'grok',
+    'minimax',
   ];
   return (
     adapters.find((adapter) =>
@@ -5850,7 +5852,11 @@ export const useStore = create<StoreState>((set, get) => ({
   setSessionRunSelection: (selection) => {
     set((state) => {
       if (isWorkflowReadOnly(state)) return state;
-      const normalized = normalizeGatewaySelection(selection);
+      const previous = workflowDefaultGatewaySelection(state.workflow);
+      const fastModeModels = Object.prototype.hasOwnProperty.call(selection, 'fastModeModels')
+        ? selection.fastModeModels
+        : previous.fastModeModels;
+      const normalized = normalizeGatewaySelection({ ...selection, fastModeModels });
       const workflow = workflowWithoutRunSnapshot(
         withSessionGatewayDefaults(state.workflow, normalized),
       );
@@ -7590,9 +7596,10 @@ ${previousReply.slice(0, 4000)}
           gameExpertBlock,
           simpleAssetCapabilityBlock,
           genInstructionBlock,
-          // Model-driven child sessions. Unlike asset generation this is not
-          // gated on a slash command: any chat turn may decompose long or
-          // parallel work and hand it to a child session.
+          // Model-driven child sessions. User-gated by default: the model must
+          // not spawn on its own (no matter how long the task looks); it may
+          // only propose a split and ask first. Explicit user requests are
+          // upgraded to a hard constraint via SPAWN_FORCED_INSTRUCTION below.
           ch.sessionId ? SPAWN_INSTRUCTION : '',
           ch.sessionId && spawnForced ? SPAWN_FORCED_INSTRUCTION : '',
           projectEngineGuidance,
@@ -7786,7 +7793,7 @@ ${previousReply.slice(0, 4000)}
           let previousRoundContext = '';
           const retainRound = (preface: string, fallback: string): string => {
             const body = finalChatBodyWithStreamedTools(preface || fallback, latestCliLive, streamedToolSentinels);
-            previousRoundContext += `\n本轮已完成的过程（仅作上下文；不要重复执行已完成的工具调用）：\n${body}\n`;
+            previousRoundContext = appendPreviousRoundContext(previousRoundContext, body);
             streamedToolSentinels = '';
             latestCliLive = '';
             return body;
@@ -11552,6 +11559,109 @@ export function formatChatTranscript(
   }
   kept.reverse();
   return kept.join('\n\n');
+}
+
+const PREVIOUS_ROUND_TOOL_DIGEST_MAX_CHARS = 8_000;
+const PREVIOUS_ROUND_TOOL_SUBJECT_MAX_CHARS = 120;
+const PREVIOUS_ROUND_TOOL_RESULT_MAX_CHARS = 240;
+
+function clipInlineToolField(value: string | undefined, maxChars: number): string {
+  if (!value) return '';
+  const singleLine = value.replace(/\s+/g, ' ').trim();
+  if (!singleLine) return '';
+  if (singleLine.length <= maxChars) return singleLine;
+  return `${singleLine.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+function summarizeRoundToolPatches(
+  patches: ToolEventPatch[],
+  maxChars: number = PREVIOUS_ROUND_TOOL_DIGEST_MAX_CHARS,
+): string {
+  if (patches.length === 0 || maxChars <= 0) return '';
+  const merged = new Map<string, { name: string; subject?: string; status: string; result?: string; ephemeral?: boolean }>();
+  for (const patch of patches) {
+    const prev = merged.get(patch.id);
+    merged.set(patch.id, {
+      name: patch.name ?? prev?.name ?? 'tool',
+      subject: patch.subject ?? prev?.subject,
+      status: patch.status ?? prev?.status ?? 'done',
+      result: patch.result ?? prev?.result,
+      ephemeral: patch.ephemeral ?? prev?.ephemeral,
+    });
+  }
+  const lines: string[] = [];
+  for (const item of merged.values()) {
+    if (item.ephemeral) continue;
+    const subject = clipInlineToolField(item.subject, PREVIOUS_ROUND_TOOL_SUBJECT_MAX_CHARS);
+    const result = clipInlineToolField(item.result, PREVIOUS_ROUND_TOOL_RESULT_MAX_CHARS);
+    const head = `- [${item.status}] ${item.name}${subject ? ` (${subject})` : ''}`;
+    lines.push(result ? `${head}：${result}` : head);
+  }
+  if (lines.length === 0) return '';
+  const kept: string[] = [];
+  let total = 0;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    const sep = kept.length > 0 ? 1 : 0;
+    if (total + sep + line.length <= maxChars) {
+      kept.push(line);
+      total += sep + line.length;
+      continue;
+    }
+    if (kept.length === 0) {
+      kept.push(clipSingleTranscriptEntry(line, maxChars));
+    }
+    const omitted = i + (kept.length === 1 && total === 0 ? 0 : 1);
+    if (omitted > 0) {
+      const notice = `…（已省略更早的 ${omitted} 条工具调用）`;
+      if (total + 1 + notice.length <= maxChars) kept.push(notice);
+    }
+    break;
+  }
+  kept.reverse();
+  return kept.join('\n');
+}
+
+/**
+ * Append a finished round's prose and a compact tool digest into
+ * `previousRoundContext` for a stateless continuation prompt (e.g. after
+ * `<<UGS_ASK>>` / `<<UGS_RECALL>>` / `<<UGS_GEN>>`).
+ *
+ * Raw `<<UGS_TOOL>>` sentinels are never forwarded verbatim — a long
+ * tool-heavy round can accumulate >1 MiB of serialized tool payloads, which
+ * would exceed Codex app-server's 1,048,576-character `turn/start` limit.
+ * Instead, each tool call is collapsed by id into a bounded one-line summary
+ * so the model still knows what already ran without repeating work, and the
+ * accumulated context is capped to `maxChars`.
+ */
+export function appendPreviousRoundContext(
+  existing: string,
+  roundBody: string,
+  maxChars: number = SIMPLE_CHAT_HISTORY_MAX_CHARS,
+): string {
+  const split = roundBody.includes('<<UGS_TOOL>>')
+    ? extractToolSentinels(roundBody)
+    : { text: roundBody, patches: [] as ToolEventPatch[] };
+  const cleaned = stripReasoningTags(split.text)
+    .replace(/^⏱ [^\n]*(?:\n|$)/, '')
+    .replace(/^⚙ (?:路由|模型)：[^\n]*(?:\n|$)/, '')
+    .trim();
+  const toolDigest = summarizeRoundToolPatches(
+    split.patches,
+    Math.min(PREVIOUS_ROUND_TOOL_DIGEST_MAX_CHARS, Math.max(0, Math.floor(maxChars * 0.5))),
+  );
+  const section = [
+    cleaned,
+    toolDigest ? `已执行工具摘要：\n${toolDigest}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+  if (!section) return existing;
+  const next = `${existing}\n本轮已完成的过程（仅作上下文；不要重复执行已完成的工具调用）：\n${section}\n`;
+  if (!Number.isFinite(maxChars) || maxChars <= 0 || next.length <= maxChars) {
+    return next;
+  }
+  return clipSingleTranscriptEntry(next, maxChars);
 }
 
 function compactGeminiAccountChatPrompt(

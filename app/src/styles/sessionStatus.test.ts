@@ -6,7 +6,9 @@ const css = postcss.parse(readFileSync('src/styles/global.css', 'utf8'));
 
 function declarations(selector: string): string {
   const values: string[] = [];
-  css.walkRules(selector, (rule) => { values.push(rule.toString()); });
+  css.walkRules((rule) => {
+    if (rule.selectors.includes(selector)) values.push(rule.toString());
+  });
   expect(values.length, `Missing ${selector}`).toBeGreaterThan(0);
   return values.join('\n');
 }
@@ -32,8 +34,10 @@ describe('session selection and activity', () => {
     let reducedMotion = '';
     css.walkAtRules('media', (media) => {
       if (media.params === '(prefers-reduced-motion: reduce)') {
-        media.walkRules('.ugs-sidebar-session--live::after', (rule) => {
-          reducedMotion += rule.toString();
+        media.walkRules((rule) => {
+          if (rule.selectors.includes('.ugs-sidebar-session--live::after')) {
+            reducedMotion += rule.toString();
+          }
         });
       }
     });

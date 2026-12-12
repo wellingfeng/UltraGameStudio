@@ -30,6 +30,9 @@ export function adapterBinary(adapter: string): string {
       return 'gemini';
     case 'grok':
       return 'grok';
+    case 'minimax':
+    case 'mcode':
+      return 'mcode';
     default:
       return adapter;
   }
@@ -47,6 +50,9 @@ export function adapterProtocol(adapter: string): 'claude' | 'codex' | 'gemini' 
       return 'gemini';
     case 'grok':
       return 'grok';
+    case 'minimax':
+    case 'mcode':
+      return 'minimax';
     default:
       return adapter;
   }
@@ -55,7 +61,9 @@ export function adapterProtocol(adapter: string): 'claude' | 'codex' | 'gemini' 
 /**
  * Whether a model id/label is safe to forward as the CLI's `--model` flag.
  * Mirrors `should_pass_model` in cli_runtime.rs exactly:
- *   - codex/gemini/grok: reject Claude tiers + `claude-*` ids, pass real upstream ids.
+ *   - grok: pass real ids, including subscription third-party ids (`claude-*`,
+ *     `gpt-*`, `gemini-*`). Reject bare Claude Code tier aliases.
+ *   - codex/gemini: reject Claude tiers + `claude-*` ids, pass real upstream ids.
  *   - claude-code: only genuine `claude*` ids or the bare tier aliases.
  */
 export function shouldPassModel(adapter: string, model: string | undefined): boolean {
@@ -63,8 +71,21 @@ export function shouldPassModel(adapter: string, model: string | undefined): boo
   if (!m) return false;
   const lower = m.toLowerCase();
   const protocol = adapterProtocol(adapter);
-  if (protocol === 'codex' || protocol === 'gemini' || protocol === 'grok') {
+  if (protocol === 'grok') {
+    return lower !== 'haiku' && lower !== 'sonnet' && lower !== 'opus';
+  }
+  if (protocol === 'codex' || protocol === 'gemini') {
     return (
+      lower !== 'haiku' &&
+      lower !== 'sonnet' &&
+      lower !== 'opus' &&
+      !lower.startsWith('claude-')
+    );
+  }
+  if (protocol === 'minimax') {
+    // mcode --model only accepts provider/model[#variant].
+    return (
+      lower.includes('/') &&
       lower !== 'haiku' &&
       lower !== 'sonnet' &&
       lower !== 'opus' &&
@@ -225,7 +246,19 @@ export function resolveCommand(command: string): string | null {
   if (command.toLowerCase() === 'codex') {
     return preferredCodexPath() ?? searchPath(command);
   }
+  if (command.toLowerCase() === 'grok') {
+    return preferredGrokPath() ?? searchPath(command);
+  }
   return searchPath(command);
+}
+
+/** Active `grok` from the official installer (`~/.grok/bin`), ahead of a stale npm shim. */
+function preferredGrokPath(): string | null {
+  // GROK_HOME is the config root (default ~/.grok), not the user home.
+  const root = process.env.GROK_HOME?.trim() || join(userHomeDir(), '.grok');
+  const exe = IS_WINDOWS ? 'grok.exe' : 'grok';
+  const candidate = join(root, 'bin', exe);
+  return isExecutableFile(candidate) ? candidate : null;
 }
 
 export interface WhichCliOptions {

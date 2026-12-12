@@ -256,21 +256,29 @@ fn readonly_chat_settings(allow_project_read: bool) -> String {
     ];
     let mut allow = Vec::new();
     if allow_project_read {
-        // Single read-only search/list commands without shell chaining, piping, or redirection.
+        // Read-only commands only: SAFE_ARGS bars chaining, redirection, and
+        // command substitution, so pipelines may only link whitelisted commands.
+        // Character classes keep PowerShell cmdlets case-insensitive without
+        // relying on regex inline flags the CLI engine may not support.
         const SAFE_ARGS: &str = r"[^;|&><`$()\r\n]+";
-        for pattern in [
-            format!(r"rg(\s+{SAFE_ARGS})?"),
-            format!(r"git\s+(grep|status|log|show|diff|ls-files)(\s+{SAFE_ARGS})?"),
-            format!(r"findstr(\s+{SAFE_ARGS})?"),
-            format!(r"fd(\s+{SAFE_ARGS})?"),
-            format!(r"dir(\s+{SAFE_ARGS})?"),
-            format!(r"ls(\s+{SAFE_ARGS})?"),
-            format!(r"Get-ChildItem(\s+{SAFE_ARGS})?"),
-            format!(r"Select-String(\s+{SAFE_ARGS})?"),
-        ] {
-            allow.push(format!("command(regex:{pattern})"));
-            allow.push(format!("unsandboxed(regex:{pattern})"));
-        }
+        // sed/awk/sort/tee/tar 等被排除：它们靠自身参数即可写文件或执行命令
+        // （sed -i、awk system()、sort -o、find -exec），SAFE_ARGS 挡不住。
+        const READ_COMMANDS: &str = concat!(
+            "rg|grep|cat|type|head|tail|more|less|wc|jq|findstr|fd|dir|ls|tree",
+            "|echo|pwd|which|where|uniq|cut|tr|diff|du|df|file|stat|basename|dirname|realpath",
+            "|[Gg]et-[Cc]hild[Ii]tem|[Gg]et-[Cc]ontent|[Gg]et-[Ii]tem|[Gg]et-[Ll]ocation",
+            "|[Ss]elect-[Ss]tring|[Ss]elect-[Oo]bject|[Ss]ort-[Oo]bject|[Gg]roup-[Oo]bject",
+            "|[Ww]here-[Oo]bject|[Mm]easure-[Oo]bject|[Cc]ompare-[Oo]bject",
+            "|[Ff]ormat-[Tt]able|[Ff]ormat-[Ll]ist|[Oo]ut-[Ss]tring",
+            "|[Tt]est-[Pp]ath|[Rr]esolve-[Pp]ath",
+            "|git\\s+(?:grep|status|log|show|diff|ls-files|blame|ls-tree",
+            "|rev-parse|describe|reflog|shortlog|whatchanged)",
+        );
+        let chain = format!(
+            "^(?:{READ_COMMANDS})(\\s+{SAFE_ARGS})?(?:\\s*\\|\\s*(?:{READ_COMMANDS})(\\s+{SAFE_ARGS})?)*$"
+        );
+        allow.push(format!("command(regex:{chain})"));
+        allow.push(format!("unsandboxed(regex:{chain})"));
     } else {
         deny.push("command(*)");
         deny.push("read_file(*)");
@@ -812,8 +820,27 @@ mod tests {
         let allow = settings["permissions"]["allow"].as_array().unwrap();
         assert!(deny.iter().any(|v| v == "write_file(*)"));
         assert!(!deny.iter().any(|v| v == "command(*)"));
-        assert!(allow.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("command(regex:rg"))));
-        assert!(allow.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("unsandboxed(regex:rg"))));
+        let chain = allow
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|entry| entry.starts_with("command(regex:"))
+            .unwrap();
+        for command in [
+            "rg", "grep", "cat", "tree", "[Gg]et-[Cc]ontent", "[Ss]elect-[Ss]tring",
+            "[Ss]ort-[Oo]bject", "git", "rev-parse",
+        ] {
+            assert!(chain.contains(command), "{command}");
+        }
+        // 可写/可执行的命令不得进入白名单。
+        for banned in ["sed", "awk", "tee", "tar", "cmd", "powershell"] {
+            assert!(!chain.contains(banned), "{banned}");
+        }
+        assert!(chain.starts_with("command(regex:^(?:"), "{chain}");
+        assert!(chain.ends_with("$)"), "{chain}");
+        assert!(allow
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|entry| entry == chain.replacen("command(", "unsandboxed(", 1)));
 
         let without_project = readonly_chat_launch_args(Some("gemini-4-neon-medium"), false, &[]);
         let settings_idx = without_project.iter().position(|arg| arg == "--settings").unwrap();

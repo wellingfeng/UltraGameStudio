@@ -77,9 +77,10 @@ function resolveParentIds(
 }
 
 /**
- * Build the topic forest. Root order follows the input order (callers sort the
- * flat session list first), children are ordered oldest-first so a topic reads
- * as a stable work log. Invalid edges never throw: the affected session simply
+ * Build the topic forest. Both root and sibling order follow the input order:
+ * callers sort the flat session list first (newest activity on top), so a topic
+ * subtree reads exactly like the flat list instead of keeping its own
+ * creation-time order. Invalid edges never throw: the affected session simply
  * becomes a root.
  */
 export function buildSessionForest(
@@ -105,12 +106,6 @@ export function buildSessionForest(
     if (siblings) siblings.push(session);
     else childrenOf.set(parentId, [session]);
   }
-  for (const siblings of childrenOf.values()) {
-    siblings.sort(
-      (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
-    );
-  }
-
   const visited = new Set<string>();
   const buildNode = (session: Session, depth: number): SessionForestNode => {
     visited.add(session.id);
@@ -131,6 +126,48 @@ export function buildSessionForest(
     roots.push(buildNode(session, 0));
   }
   return roots;
+}
+
+/**
+ * Latest timestamp per session, where a session inherits the newest timestamp
+ * anywhere in its subtree. Sorting roots by this value floats a topic with a
+ * recently active child above quieter topics, matching how the flat list
+ * already surfaces that child near the top. Cycles and invalid edges simply
+ * stop propagation instead of throwing.
+ */
+export function sessionSubtreeSortTimestamps(
+  sessions: Session[],
+  timestamp: (session: Session) => number,
+): Map<string, number> {
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const childrenOf = new Map<string, Session[]>();
+  for (const session of sessions) {
+    const parentId = session.parentSessionId;
+    if (!parentId || parentId === session.id) continue;
+    const parent = byId.get(parentId);
+    if (!parent || !sameWorkspace(session, parent)) continue;
+    const siblings = childrenOf.get(parentId);
+    if (siblings) siblings.push(session);
+    else childrenOf.set(parentId, [session]);
+  }
+
+  const result = new Map<string, number>();
+  const visiting = new Set<string>();
+  const visit = (session: Session): number => {
+    const cached = result.get(session.id);
+    if (cached !== undefined) return cached;
+    let latest = timestamp(session);
+    if (visiting.has(session.id)) return latest;
+    visiting.add(session.id);
+    for (const child of childrenOf.get(session.id) ?? []) {
+      latest = Math.max(latest, visit(child));
+    }
+    visiting.delete(session.id);
+    result.set(session.id, latest);
+    return latest;
+  };
+  for (const session of sessions) visit(session);
+  return result;
 }
 
 /**

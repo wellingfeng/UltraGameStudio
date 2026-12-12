@@ -2,8 +2,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   flushHistory: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
-  invoke: vi.fn(async (_name: string) => undefined),
-  listen: vi.fn(async (_name: string, _callback: () => void) => () => {}),
+  invoke: vi.fn<(name: string) => Promise<void>>(async () => undefined),
+  listen: vi.fn<(name: string, callback: () => void) => Promise<() => void>>(async () => () => {}),
 }));
 vi.mock('@/lib/tauri', () => ({ isTauri: () => true }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: mocks.listen }));
@@ -40,13 +40,17 @@ it('tray quit waits for producer finalization and durable history before notifyi
   await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_flush_done'));
 });
 
-it('failed durable history cancels quit instead of swallowing the write failure', async () => {
+it('failed durable history only logs the write failure and still exits', async () => {
   mocks.flushHistory.mockRejectedValueOnce(new Error('history fixture write failed'));
   const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
-  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
   await installQuitFlushHandler();
   mocks.listen.mock.calls.find(([name]) => name === 'ugs:before-quit')![1]();
-  await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_cancel'));
-  expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_flush_done');
-  expect(alert).toHaveBeenCalledWith(expect.stringContaining('history fixture write failed'));
+  await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_flush_done'));
+  expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_cancel');
+  expect(alert).not.toHaveBeenCalled();
+  expect(error).toHaveBeenCalledWith(
+    expect.stringContaining('[quitFlush]'),
+    expect.anything(),
+  );
 });

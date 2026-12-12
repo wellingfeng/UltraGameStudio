@@ -382,6 +382,7 @@ describe('PromptPanel running lock', () => {
         '默认渠道 · DeepSeek Harness',
         '默认渠道 · ZCode / GLM',
         '默认渠道 · Grok',
+        '默认渠道 · MiniMax Code',
         '免费渠道',
       ]);
       expect(view.container.textContent).toContain('SSSAiCode');

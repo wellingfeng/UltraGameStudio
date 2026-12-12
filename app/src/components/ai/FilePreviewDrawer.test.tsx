@@ -2,6 +2,8 @@ import { act, createElement, useCallback, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import FilePreviewDrawer, { rewriteLocalAssetsInHtml } from './FilePreviewDrawer';
+import { MainSurfaceProvider, useMainSurface } from '@/components/MainSurface';
+import { useFilePreviewTabs } from '@/store/filePreviewTabs';
 import { ensureLocalAssetScope, openLocalPath, previewLocalFile, workspaceFileDiff } from '@/lib/tauri';
 import GeneratedArtifactsCard from './GeneratedArtifactsCard';
 import FileChip from './FileChip';
@@ -227,6 +229,54 @@ describe('FilePreviewDrawer', () => {
     expect(scope.querySelector('button[aria-label="占满区域"]')).not.toBeNull();
     expect(aside?.style.width).not.toBe('');
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('opens a main preview tab and switches back to chat when expandToMain is enabled on another surface', async () => {
+    vi.mocked(previewLocalFile).mockReturnValue(new Promise(() => {}));
+    useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState());
+    const scope = document.createElement('main');
+    const onClose = vi.fn();
+
+    function Harness() {
+      const { surface, setSurface } = useMainSurface();
+      return createElement('div', { 'data-surface': surface },
+        createElement('button', { type: 'button', onClick: () => setSurface('scheduled-tasks') }, '进入定时任务'),
+        createElement(FilePreviewDrawer, {
+          refData: { path: 'E:/Work/weekly.docx', basename: 'weekly.docx' },
+          cwd: 'E:/Work',
+          overlayContainerRef: { current: scope },
+          expandToMain: true,
+          onClose,
+        }),
+      );
+    }
+
+    try {
+      await act(async () => {
+        root.render(createElement(MainSurfaceProvider, null, createElement(Harness)));
+      });
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('button')?.click();
+      });
+      expect(container.querySelector('[data-surface]')?.getAttribute('data-surface')).toBe('scheduled-tasks');
+      expect(scope.querySelector('button[aria-label="占满区域"]')).toBeNull();
+
+      const openMainButton = scope.querySelector<HTMLButtonElement>('button[aria-label="在主区域预览"]');
+      expect(openMainButton).not.toBeNull();
+
+      await act(async () => {
+        openMainButton!.click();
+      });
+
+      const tabState = useFilePreviewTabs.getState();
+      expect(tabState.tabs).toHaveLength(1);
+      expect(tabState.tabs[0].ref.path).toBe('E:/Work/weekly.docx');
+      expect(tabState.activeId).toBe(tabState.tabs[0].id);
+      expect(container.querySelector('[data-surface]')?.getAttribute('data-surface')).toBe('chat');
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState());
+    }
   });
 
   it('can expand the preview to the app window and restore drawer width', async () => {

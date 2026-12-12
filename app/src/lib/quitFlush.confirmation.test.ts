@@ -2,8 +2,8 @@ import { beforeEach, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   confirm: vi.fn<() => Promise<boolean>>(),
-  invoke: vi.fn(async (_name: string) => undefined),
-  listen: vi.fn(async (_name: string, _callback: () => void) => () => {}),
+  invoke: vi.fn<(name: string) => Promise<void>>(async () => undefined),
+  listen: vi.fn<(name: string, callback: () => void) => Promise<() => void>>(async () => () => {}),
   flushSecureStorage: vi.fn(async () => undefined),
   flushHistory: vi.fn(async () => undefined),
   running: true,
@@ -65,7 +65,7 @@ it('only flushes and exits after the running-session confirmation is accepted', 
   expect(mocks.flushHistory).toHaveBeenCalledOnce();
 });
 
-it('cancels quit instead of interrupting active sessions when the confirmation fails', async () => {
+it('cancels quit quietly instead of interrupting active sessions when the confirmation fails', async () => {
   mocks.confirm.mockRejectedValue(new Error('dialog unavailable'));
   const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
   const error = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -73,7 +73,9 @@ it('cancels quit instead of interrupting active sessions when the confirmation f
     await installQuitFlushHandler();
     triggerQuit();
     await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_cancel'));
-    expect(alert).toHaveBeenCalledWith(expect.stringContaining('dialog unavailable'));
+    // 对话框失败按取消退出处理，只记日志，不再弹窗提醒。
+    expect(alert).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('[quitFlush]'), expect.anything());
     expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_flush_done');
     expect(mocks.flushSecureStorage).not.toHaveBeenCalled();
   } finally {

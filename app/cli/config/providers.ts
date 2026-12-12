@@ -67,7 +67,8 @@ export function modelClassFromModelId(model: unknown): string {
 }
 
 function normalizeAdapter(value: unknown): string {
-  if (value === 'codex' || value === 'gemini' || value === 'grok') return value;
+  if (value === 'codex' || value === 'gemini' || value === 'grok' || value === 'minimax') return value;
+  if (value === 'mcode' || value === 'minimax-code') return 'minimax';
   if (value === 'claude' || value === 'claude-code') return 'claude-code';
   return typeof value === 'string' && value ? value : 'claude-code';
 }
@@ -283,6 +284,7 @@ function apiKeyForAdapter(adapter: string): string | undefined {
   if (protocol === 'codex') return pick('OPENAI_API_KEY');
   if (protocol === 'gemini') return pick('GEMINI_API_KEY', 'GOOGLE_API_KEY');
   if (protocol === 'grok') return pick('XAI_API_KEY');
+  if (protocol === 'minimax') return pick('MCODE_PROVIDER_API_KEY', 'MINIMAX_API_KEY');
   return pick('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN');
 }
 
@@ -302,6 +304,11 @@ export function cliRouteEnv(route: ResolvedRoute): Record<string, string> | unde
     if (baseUrl) env.GOOGLE_GEMINI_BASE_URL = baseUrl;
   } else if (protocol === 'grok') {
     if (apiKey) env.XAI_API_KEY = apiKey;
+  } else if (protocol === 'minimax') {
+    if (apiKey) {
+      env.MCODE_PROVIDER_API_KEY = apiKey;
+      env.MINIMAX_API_KEY = apiKey;
+    }
   } else {
     if (apiKey) {
       env.ANTHROPIC_API_KEY = apiKey;

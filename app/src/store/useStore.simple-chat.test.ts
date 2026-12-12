@@ -321,7 +321,7 @@ describe('会话交接', () => {
     resetStore(simpleBlueprint('交接来源'));
     const workspace = await historyStore.resolveWorkspaceByPath('E:/project');
     const originalSendPrompt = useStore.getState().sendPrompt;
-    const send = vi.fn((_text: string) => true);
+    const send = vi.fn(() => true);
     useStore.setState({ historyReady: true, activeWorkspaceId: workspace.id, activeSessionId: 'source',
       workspaces: [workspace], messages: [{ id: 'u', role: 'user', text: '目标', createdAt: 1 }],
       composer: { ...defaultComposer, workspace: 'E:/project' }, sendPrompt: send });
@@ -7757,6 +7757,97 @@ describe('simple-workflow chat mode', () => {
     expect(proseIdx).toBeGreaterThanOrEqual(0);
     expect(useStore.getState().messages.indexOf(firstRound!)).toBeLessThan(useStore.getState().messages.indexOf(assistant!));
     expect(round2Idx).toBeLessThan(proseIdx);
+  });
+
+  it('strips <<UGS_TOOL>> sentinels from previousRoundContext on stateless Codex interaction continuation while keeping them in the round-1 bubble', async () => {
+    resetStore(simpleBlueprint('Simple chat'));
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.tauriAvailable.mockReturnValue(true);
+    gatewayMocks.resolveDirectGatewayRoute.mockReturnValue(null);
+    gatewayMocks.resolveCliGatewayRoute.mockResolvedValue({
+      selection: { adapter: 'codex', modelClass: 'gpt-6.2-sol' },
+      adapter: 'codex',
+      modelClass: 'gpt-6.2-sol',
+      model: 'gpt-6.2-sol',
+      transport: 'cli',
+      mode: 'cli',
+      label: 'KuroCodeX',
+      source: 'fallback',
+      cliCommand: 'codex',
+    });
+
+    const prompts: string[] = [];
+    let round = 0;
+    tauriMocks.aiEditViaCli.mockImplementation(async (prompt, _adapter, opts) => {
+      prompts.push(prompt);
+      round += 1;
+      if (round === 1) {
+        opts.onProgress?.(
+          encodeToolPatch({
+            id: 'exec-huge',
+            name: 'shell',
+            subject: 'build android apk',
+            args: { command: 'build.ps1', output: 'X'.repeat(200_000) },
+            status: 'done',
+          }),
+        );
+        opts.onProgress?.('M0 与 M1 编译通过，但新 APK 签名不同。');
+        return [
+          'M0 与 M1 编译通过，但新 APK 签名不同。',
+          '<<UGS_ASK>>',
+          JSON.stringify({
+            type: 'select',
+            prompt: '请选择后续验收方式',
+            options: ['改用替代目标', '保持原目标'],
+            multi: false,
+          }),
+          '<<UGS_ASK_END>>',
+        ].join('\n');
+      }
+      return '已按替代目标继续执行。';
+    });
+
+    useStore.getState().sendPrompt('执行 M0 和 M1 验收');
+    await waitFor(
+      () =>
+        useStore
+          .getState()
+          .messages.some((m) => m.interaction?.prompt === '请选择后续验收方式'),
+      'codex round 1 interaction',
+    );
+
+    const interactionMessage = useStore
+      .getState()
+      .messages.find((m) => m.interaction);
+    useStore.getState().answerInteraction(interactionMessage!.id, {
+      kind: 'select',
+      values: ['改用替代目标'],
+    });
+
+    await waitFor(
+      () =>
+        !useStore.getState().aiStreaming &&
+        useStore
+          .getState()
+          .messages.some(
+            (m) => m.role === 'assistant' && m.text.includes('已按替代目标继续执行'),
+          ),
+      'codex round 2 completion',
+    );
+
+    expect(prompts).toHaveLength(2);
+    // Round-2 continuation prompt must not carry serialized <<UGS_TOOL>> payloads
+    // (which can exceed Codex app-server's 1,048,576-character turn/start limit),
+    // yet must retain the round-1 prose conclusion.
+    expect(prompts[1]).not.toContain('<<UGS_TOOL>>');
+    expect(prompts[1]).not.toContain('XXXX');
+    expect(prompts[1]).toContain('M0 与 M1 编译通过，但新 APK 签名不同。');
+    expect(prompts[1]).toContain('改用替代目标');
+    // Round-1 bubble still preserves the tool sentinel for UI cards & session files.
+    const round1Bubble = useStore
+      .getState()
+      .messages.find((m) => m.text.includes('build android apk'));
+    expect(round1Bubble?.text).toContain('<<UGS_TOOL>>');
   });
 });
 

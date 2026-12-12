@@ -44,7 +44,8 @@ export type PersonalInstructionsAdapter =
   | 'kimi'
   | 'deepseek-harness'
   | 'zcode'
-  | 'grok';
+  | 'grok'
+  | 'minimax';
 
 export const PERSONAL_INSTRUCTIONS_ADAPTERS: PersonalInstructionsAdapter[] = [
   'claude-code',
@@ -54,6 +55,7 @@ export const PERSONAL_INSTRUCTIONS_ADAPTERS: PersonalInstructionsAdapter[] = [
   'deepseek-harness',
   'zcode',
   'grok',
+  'minimax',
 ];
 
 export function normalizePersonalInstructionsAdapter(
@@ -68,6 +70,7 @@ export function normalizePersonalInstructionsAdapter(
   }
   if (value === 'zcode') return 'zcode';
   if (value === 'grok') return 'grok';
+  if (value === 'minimax' || value === 'mcode' || value === 'minimax-code') return 'minimax';
   return 'claude-code';
 }
 

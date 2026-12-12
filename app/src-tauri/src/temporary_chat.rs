@@ -93,8 +93,15 @@ fn uses_gemini_google_account(provider: &Provider) -> bool {
         && provider.base_url.trim().is_empty()
 }
 
+/// 与前端 `usesGrokAccount` 一致：Grok 渠道密钥留空即走 `grok login` 的 OAuth 会话。
+/// 编程渠道直接拉起 CLI，所以这类渠道能出现在编程列表；随手聊此前只认 HTTP 密钥。
+fn uses_grok_account(provider: &Provider) -> bool {
+    provider.kind == "grok" && provider.api_key.trim().is_empty()
+}
+
 fn provider_supported(provider: &Provider) -> bool {
     uses_gemini_google_account(provider)
+        || uses_grok_account(provider)
         || (!provider.api_key.trim().is_empty()
             && (provider.base_url.starts_with("https://")
                 || (provider.base_url.is_empty()
@@ -109,6 +116,7 @@ fn adapter_order(kind: &str) -> u8 {
         "deepseek-harness" => 4,
         "zcode" => 5,
         "grok" => 6,
+        "minimax" => 7,
         _ => 0,
     }
 }
@@ -202,6 +210,9 @@ fn listed_models(provider: &Provider, cache: &Value) -> Vec<String> {
     // Match providerModelOptions and providerModelCacheKey in modelLists.ts.
     let key = if uses_gemini_google_account(provider) {
         "provider:gemini:google-account".to_string()
+    } else if uses_grok_account(provider) {
+        // 与 modelLists.ts 的 GROK_ACCOUNT_MODEL_CACHE_KEY 对齐。
+        "provider:grok:account".to_string()
     } else {
         let base = match (provider.base_url.trim(), provider.kind.as_str()) {
             ("", "anthropic") => "https://api.anthropic.com/v1",
@@ -324,7 +335,7 @@ fn system_prompt(request: &ChatRequest, project: Option<&project::Project>) -> S
 fn gemini_account_prompt(request: &ChatRequest, project: Option<&project::Project>) -> String {
     let mut prompt = system_prompt(request, project);
     if project.is_some() {
-        prompt.push_str("\n提示：如需搜索项目或关联引擎代码，请使用 read_file 读取文件，或用单条只读命令（如 rg -n、git grep、dir、Get-ChildItem）检索，不要使用管道、分号、重定向或多条复合脚本。");
+        prompt.push_str("\n提示：如需搜索项目或关联引擎代码，请使用 read_file 读取文件，或用只读命令检索（rg、grep、cat、head、tail、dir、ls、tree、findstr、Get-ChildItem、Get-Content、Select-String、Sort-Object、git status/log/show/diff 等只读子命令）；禁止重定向、分号或 && 串联和命令替换，管道只能连接上述只读命令（例如 Get-Content 路径 | Select-String 关键字）。");
     }
     let last_index = request.messages.len().saturating_sub(1);
     if last_index > 0 {
@@ -692,6 +703,171 @@ async fn stream_gemini_account(
     .map_err(|_| "Google 账号调用任务异常中断".to_string())?
 }
 
+async fn stream_grok_account(
+    request: &ChatRequest,
+    project: Option<&project::Project>,
+    events: &Channel<ChatEvent>,
+) -> Result<(), String> {
+    if request.context.as_ref().is_some_and(|context| context.image.is_some()) {
+        return Err("Grok 账号模式暂不支持直接发送图片快照，请移除引用或切换其他渠道".into());
+    }
+    let binary = crate::grok_account::require_account()?;
+    let prompt = gemini_account_prompt(request, project);
+    let work_dir = project
+        .map(|item| item.root().to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    let prompt_dir = std::env::temp_dir().join(format!("ugs-grok-chat-{}", request.request_id));
+    std::fs::create_dir_all(&prompt_dir).map_err(|err| format!("写入 Grok 提示文件失败：{err}"))?;
+    // 声明在 KillOnDrop 之前：取消时先停进程，再删提示文件。
+    struct RemoveDir(std::path::PathBuf);
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _prompt_cleanup = RemoveDir(prompt_dir.clone());
+    let prompt_path = prompt_dir.join("prompt.txt");
+    std::fs::write(&prompt_path, &prompt).map_err(|err| format!("写入 Grok 提示文件失败：{err}"))?;
+    let args = crate::grok_account::readonly_chat_args(
+        Some(&request.model),
+        project.map(project::Project::root),
+        &prompt_path,
+    );
+
+    struct KillOnDrop(std::sync::Arc<Mutex<Option<std::process::Child>>>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Ok(mut slot) = self.0.lock() {
+                if let Some(mut child) = slot.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+
+    let child_slot = std::sync::Arc::new(Mutex::new(None::<std::process::Child>));
+    let _guard = KillOnDrop(child_slot.clone());
+    let events = events.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader, Read};
+        use std::process::Stdio;
+
+        // grok 的 npm 安装是 .cmd，CreateProcess 不能直接执行，走和编程渠道一样的 cmd /C。
+        let mut cmd = crate::direct_command(&binary.to_string_lossy(), &args);
+        cmd.current_dir(&work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::grok_account::configure_readonly_chat(&mut cmd);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("启动 Grok 账号客户端失败：{err}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法读取 Grok 账号输出".to_string())?;
+        let stderr = child.stderr.take();
+        if let Ok(mut slot) = child_slot.lock() {
+            *slot = Some(child);
+        }
+
+        let stderr_reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = stderr {
+                let _ = pipe.read_to_string(&mut text);
+            }
+            text
+        });
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut total_text = 0usize;
+        let mut received = false;
+        let mut saw_delta = false;
+        let mut stream_error: Option<String> = None;
+
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    stream_error = Some("连接中断，已保留收到的文本，可重试".into());
+                    break;
+                }
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let Some(piece) = crate::grok_account::parse_readonly_chat_line(&value) else {
+                continue;
+            };
+            let text = match piece {
+                crate::grok_account::ReadonlyChatPiece::Delta(text) => {
+                    saw_delta = true;
+                    Some(text)
+                }
+                crate::grok_account::ReadonlyChatPiece::Complete(text) if !saw_delta && !received => Some(text),
+                crate::grok_account::ReadonlyChatPiece::Complete(_) => None,
+                crate::grok_account::ReadonlyChatPiece::Error(message) => {
+                    stream_error = Some(message);
+                    break;
+                }
+            };
+            if let Some(text) = text {
+                total_text += text.len();
+                if total_text > 60_000 {
+                    stream_error = Some("回复过长，已停止接收，请缩小问题范围".into());
+                    break;
+                }
+                received = true;
+                if events.send(ChatEvent::Delta { text }).is_err() {
+                    stream_error = Some("聊天窗口已关闭".into());
+                    break;
+                }
+            }
+            if stream_error.is_some() {
+                break;
+            }
+        }
+
+        let exit_ok = if let Ok(mut slot) = child_slot.lock() {
+            if let Some(mut child) = slot.take() {
+                if stream_error.is_some() {
+                    let _ = child.kill();
+                }
+                child.wait().map(|status| status.success()).unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let stderr_text = stderr_reader.join().unwrap_or_default();
+
+        if let Some(err) = stream_error {
+            return Err(err);
+        }
+        if !received {
+            let detail = stderr_text.trim();
+            if !detail.is_empty() && !exit_ok {
+                return Err(format!("Grok 账号调用失败：{}", detail.lines().last().unwrap_or(detail)));
+            }
+            return Err("渠道未返回回答，请重试。".into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Grok 账号调用任务异常中断".to_string())?
+}
+
 async fn stream(request: ChatRequest, events: &Channel<ChatEvent>) -> Result<(), String> {
     let (p, _) = providers().await?.into_iter().find(|(p, models)| p.id == request.provider_id && models.contains(&request.model))
         .ok_or("所选渠道或模型不可用，请刷新列表并检查渠道凭据")?;
@@ -703,6 +879,9 @@ async fn stream(request: ChatRequest, events: &Channel<ChatEvent>) -> Result<(),
     };
     if uses_gemini_google_account(&p) {
         return stream_gemini_account(&request, project.as_ref(), events).await;
+    }
+    if uses_grok_account(&p) {
+        return stream_grok_account(&request, project.as_ref(), events).await;
     }
     let protocol = ChatProtocol::for_provider(&p);
     let endpoint = endpoint(&p, protocol, &request.model)?;
@@ -944,7 +1123,12 @@ mod tests {
         assert_eq!(data["text"], "2: project-read-marker\n");
         assert_eq!(data["next_line"], 3);
         assert_eq!(run("read_project_file", json!({"path":r.join("source.txt")})).unwrap()["path"], "source.txt");
-        for name in ["../source.txt", "a/../../source.txt", "/source.txt", "C:\\source.txt", "source.txt:stream", ".git/config", ".ultragamestudio/jobs"] {
+        fs::create_dir_all(r.join(".ultragamestudio/docs")).unwrap();
+        fs::write(r.join(".ultragamestudio/docs/note.md"), "ugs-note-marker\n").unwrap();
+        assert_eq!(run("list_project_files", json!({"directory":".ultragamestudio/docs"})).unwrap()["entries"][0]["path"], ".ultragamestudio/docs/note.md");
+        assert_eq!(run("search_project", json!({"query":"ugs-note-marker"})).unwrap()["matches"][0]["path"], ".ultragamestudio/docs/note.md");
+        assert_eq!(run("read_project_file", json!({"path":".ultragamestudio/docs/note.md"})).unwrap()["text"], "1: ugs-note-marker\n");
+        for name in ["../source.txt", "a/../../source.txt", "/source.txt", "C:\\source.txt", "source.txt:stream", ".git/config"] {
             assert!(run("read_project_file", path(name)).is_err(), "{name}");
         }
         assert!(run("read_project_file", json!({"path":outside.0.join("source.txt")})).is_err());
@@ -1335,5 +1519,30 @@ mod tests {
         assert!(adapter_order("kimi") < adapter_order("deepseek-harness"));
         assert!(adapter_order("deepseek-harness") < adapter_order("zcode"));
         assert!(adapter_order("zcode") < adapter_order("grok"));
+        assert!(adapter_order("grok") < adapter_order("minimax"));
+
+        let grok_build = Provider {
+            id: "grok-build".into(),
+            name: "GrokBuild".into(),
+            kind: "grok".into(),
+            base_url: String::new(),
+            model: "grok-4.7".into(),
+            models: vec!["grok-4.7".into()],
+            api_key: String::new(),
+        };
+        assert!(uses_grok_account(&grok_build));
+        assert!(provider_supported(&grok_build));
+        let cache = json!({
+            "provider:grok:account": { "models": ["grok-4.7", "grok-4.6", "grok-4.5"] }
+        });
+        assert_eq!(listed_models(&grok_build, &cache), ["grok-4.7", "grok-4.6", "grok-4.5"]);
+
+        let keyed = Provider {
+            api_key: "xai-test".into(),
+            base_url: "https://api.x.ai".into(),
+            ..grok_build.clone()
+        };
+        assert!(!uses_grok_account(&keyed));
+        assert!(provider_supported(&keyed));
     }
 }

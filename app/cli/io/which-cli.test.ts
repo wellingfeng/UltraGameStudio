@@ -34,12 +34,29 @@ describe('grok adapter mapping', () => {
     expect(adapterProtocol('grok')).toBe('grok');
   });
 
-  it('passes grok model ids but rejects Claude tiers/ids', () => {
+  it('passes subscription model ids but rejects bare Claude tier aliases', () => {
     expect(shouldPassModel('grok', 'grok-4.6')).toBe(true);
     expect(shouldPassModel('grok', 'grok-4.5')).toBe(true);
+    expect(shouldPassModel('grok', 'claude-opus-5-5')).toBe(true);
+    expect(shouldPassModel('grok', 'claude-3-5-sonnet')).toBe(true);
+    expect(shouldPassModel('grok', 'gpt-6.2-sol')).toBe(true);
+    expect(shouldPassModel('grok', 'gemini-4-neon')).toBe(true);
     expect(shouldPassModel('grok', 'opus')).toBe(false);
     expect(shouldPassModel('grok', 'sonnet')).toBe(false);
-    expect(shouldPassModel('grok', 'claude-3-5-sonnet')).toBe(false);
+    expect(shouldPassModel('grok', 'haiku')).toBe(false);
+  });
+
+  it('maps minimax to mcode and only forwards provider/model ids', () => {
+    expect(adapterBinary('minimax')).toBe('mcode');
+    expect(adapterBinary('mcode')).toBe('mcode');
+    expect(adapterProtocol('minimax')).toBe('minimax');
+    expect(adapterProtocol('mcode')).toBe('minimax');
+    expect(shouldPassModel('minimax', 'minimax/MiniMax-M3')).toBe(true);
+    expect(shouldPassModel('mcode', 'minimax_oauth/MiniMax-M2.7#high')).toBe(true);
+    expect(shouldPassModel('minimax', 'MiniMax-M3')).toBe(false);
+    expect(shouldPassModel('minimax', 'sonnet')).toBe(false);
+    expect(shouldPassModel('minimax', 'claude-opus-4-8')).toBe(false);
+    expect(shouldPassModel('minimax', '   ')).toBe(false);
   });
 });
 

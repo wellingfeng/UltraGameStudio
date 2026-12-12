@@ -1,0 +1,358 @@
+/* Professional three-part interaction card for AI ask/select/input/confirm */
+
+.ugs-interaction-card {
+  position: relative;
+  width: 100%;
+  max-width: min(760px, 100%);
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid color-mix(in oklab, var(--border) 88%, var(--fg) 12%);
+  background: color-mix(in oklab, var(--panel) 94%, var(--bg));
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.16),
+    0 8px 24px -10px rgba(0, 0, 0, 0.34);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.ugs-interaction-card[data-active='true'] {
+  border-color: color-mix(in oklab, var(--accent) 34%, var(--border));
+}
+
+.ugs-interaction-card[data-active='true']::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in oklab, var(--accent) 72%, transparent) 0%,
+    color-mix(in oklab, var(--accent) 26%, transparent) 60%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+
+.ugs-interaction-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid color-mix(in oklab, var(--border) 62%, transparent);
+  background: color-mix(in oklab, var(--panel-2) 52%, transparent);
+}
+
+.ugs-interaction-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ugs-interaction-badge-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  border: 1px solid color-mix(in oklab, var(--accent) 28%, var(--border));
+  background: color-mix(in oklab, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.ugs-interaction-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+
+.ugs-interaction-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklab, var(--border) 75%, transparent);
+  background: color-mix(in oklab, var(--bg) 55%, transparent);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--fg-faint);
+  white-space: nowrap;
+}
+
+.ugs-interaction-pulse-dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--accent-2);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent-2) 20%, transparent);
+  animation: ugs-interaction-pulse 2.2s ease-in-out infinite;
+}
+
+@keyframes ugs-interaction-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.9);
+  }
+}
+
+.ugs-interaction-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px 16px;
+}
+
+.ugs-interaction-prompt {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13.5px;
+  font-weight: 400;
+  line-height: 1.65;
+  color: var(--fg);
+}
+
+.ugs-interaction-option {
+  display: flex;
+  width: 100%;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in oklab, var(--border) 82%, transparent);
+  background: color-mix(in oklab, var(--bg) 42%, var(--panel-2));
+  text-align: left;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    transform 140ms ease;
+}
+
+.ugs-interaction-option:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--accent) 48%, var(--border));
+  background: color-mix(in oklab, var(--accent) 7%, var(--panel-2));
+}
+
+.ugs-interaction-option:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--accent) 75%, transparent);
+  outline-offset: 1px;
+}
+
+.ugs-interaction-option[data-selected='true'] {
+  border-color: color-mix(in oklab, var(--accent) 68%, var(--border));
+  background: color-mix(in oklab, var(--accent) 12%, var(--panel-2));
+}
+
+.ugs-interaction-option-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  flex-shrink: 0;
+  border-radius: 5px;
+  border: 1px solid color-mix(in oklab, var(--border) 90%, transparent);
+  background: color-mix(in oklab, var(--panel) 80%, var(--bg));
+  font-family: var(--ugs-mono-font-family);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-faint);
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.ugs-interaction-option:hover:not(:disabled) .ugs-interaction-option-index,
+.ugs-interaction-option[data-selected='true'] .ugs-interaction-option-index {
+  border-color: color-mix(in oklab, var(--accent) 55%, var(--border));
+  background: color-mix(in oklab, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.ugs-interaction-option-arrow {
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--fg-faint);
+  opacity: 0.45;
+  transition: opacity 140ms ease, transform 140ms ease, color 140ms ease;
+}
+
+.ugs-interaction-option:hover:not(:disabled) .ugs-interaction-option-arrow {
+  opacity: 1;
+  color: var(--accent);
+  transform: translateX(2px);
+}
+
+.ugs-interaction-input-shell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in oklab, var(--border) 92%, transparent);
+  background: color-mix(in oklab, var(--bg) 78%, var(--panel));
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ugs-interaction-input-shell:focus-within {
+  border-color: color-mix(in oklab, var(--accent) 72%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 14%, transparent);
+}
+
+.ugs-interaction-input {
+  width: 100%;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13.5px;
+  line-height: 1.55;
+  outline: none;
+}
+
+.ugs-interaction-input::placeholder {
+  color: var(--fg-faint);
+}
+
+.ugs-interaction-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border-top: 1px solid color-mix(in oklab, var(--border) 58%, transparent);
+  background: color-mix(in oklab, var(--panel-2) 38%, transparent);
+}
+
+.ugs-interaction-footer-hint {
+  min-width: 0;
+  flex: 1 1 200px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--fg-faint);
+}
+
+.ugs-interaction-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.ugs-interaction-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-dim);
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.ugs-interaction-btn-ghost:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--border) 80%, transparent);
+  background: color-mix(in oklab, var(--panel-2) 85%, transparent);
+  color: var(--fg);
+}
+
+.ugs-interaction-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in oklab, var(--border) 92%, transparent);
+  background: color-mix(in oklab, var(--panel) 80%, var(--panel-2));
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-dim);
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.ugs-interaction-btn-secondary:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--fg-faint) 65%, var(--border));
+  background: var(--panel-2);
+  color: var(--fg);
+}
+
+.ugs-interaction-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--fg);
+  color: var(--bg);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  transition: opacity 140ms ease, transform 120ms ease;
+}
+
+.ugs-interaction-btn-primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.ugs-interaction-btn-primary:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.ugs-interaction-btn-primary:disabled,
+.ugs-interaction-btn-secondary:disabled,
+.ugs-interaction-btn-ghost:disabled {
+  cursor: not-allowed;
+  opacity: 0.36;
+}
+
+.ugs-interaction-answered {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  max-width: min(760px, 100%);
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in oklab, var(--accent-2) 32%, var(--border));
+  background: color-mix(in oklab, var(--accent-2) 6%, var(--panel));
+}
+
+.ugs-interaction-cancelled {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: min(760px, 100%);
+  padding: 7px 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in oklab, var(--border) 75%, transparent);
+  background: color-mix(in oklab, var(--panel-2) 55%, transparent);
+  font-size: 12px;
+  color: var(--fg-faint);
+}

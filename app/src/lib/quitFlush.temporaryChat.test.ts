@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   flush: vi.fn(),
   invoke: vi.fn(async () => undefined),
-  listen: vi.fn(async (_name: string, _handler: () => void) => () => {}),
+  listen: vi.fn<(name: string, handler: () => void) => Promise<() => void>>(async () => () => {}),
 }));
 vi.mock('@/components/temporaryChat/sessions', () => ({ flushTemporaryChatSessions: mocks.flush }));
 vi.mock('@/lib/tauri', () => ({ isTauri: () => true }));
@@ -19,10 +19,11 @@ vi.mock('@/lib/downloadRegistry', () => ({ flushAssetIndex: async () => {} }));
 vi.mock('@/store/composerDraftPersistence', () => ({ flushComposerDraftPersist: async () => {} }));
 vi.mock('@/store/channelRegistry', () => ({ activeRunChannels: () => [], activeAiEditChannels: () => [] }));
 vi.mock('@/store/history/store', () => ({ historyStore: { flush: async () => {} } }));
+vi.mock('@/store/useStore', () => ({ flushChatPersistenceForQuit: async () => {} }));
 
 import { installQuitFlushHandler, resetQuitFlushForTests } from './quitFlush';
 
-it('退出前等待随手聊落盘；落盘失败时取消退出', async () => {
+it('退出前等待随手聊落盘；落盘失败只记日志并照常退出', async () => {
   resetQuitFlushForTests();
   let reject!: (error: Error) => void;
   mocks.flush.mockImplementation(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
@@ -35,8 +36,12 @@ it('退出前等待随手聊落盘；落盘失败时取消退出', async () => {
     await vi.waitFor(() => expect(reject).toBeDefined());
     expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_flush_done');
     reject(new Error('随手聊历史尚未保存'));
-    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_cancel'));
-    expect(alert).toHaveBeenCalledWith(expect.stringContaining('随手聊历史尚未保存'));
-    expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_flush_done');
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('ugs_quit_flush_done'));
+    expect(mocks.invoke).not.toHaveBeenCalledWith('ugs_quit_cancel');
+    expect(alert).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining('[quitFlush]'),
+      expect.stringContaining('随手聊历史尚未保存'),
+    );
   } finally { alert.mockRestore(); error.mockRestore(); }
 });

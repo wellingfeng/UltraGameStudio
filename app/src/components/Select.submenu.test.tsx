@@ -55,4 +55,39 @@ describe('Select 二级菜单', () => {
       container.remove();
     }
   });
+
+  it('只在支持快速模式的模型右侧放开关，点击不切换模型', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onChange = vi.fn();
+    const onFastToggle = vi.fn();
+    await act(async () => {
+      root.render(
+        <Select
+          title="模型"
+          options={[{ id: 'gpt-6.2-sol', label: 'gpt-6.2-sol' }, { id: 'Hy4', label: 'Hy4' }]}
+          value="gpt-6.2-sol"
+          onChange={onChange}
+          supportsFast={(id) => id === 'gpt-6.2-sol'}
+          fastOn={() => false}
+          onFastToggle={onFastToggle}
+          triggerSuffix="高"
+        />,
+      );
+    });
+    try {
+      await act(async () => { container.querySelector<HTMLButtonElement>('button[title="模型"]')?.click(); });
+      const switches = container.querySelectorAll<HTMLButtonElement>('[role="switch"]');
+      expect(switches).toHaveLength(1);
+      expect(switches[0]?.getAttribute('aria-label')).toContain('gpt-6.2-sol');
+      await act(async () => { switches[0]?.click(); });
+      expect(onFastToggle).toHaveBeenCalledWith('gpt-6.2-sol', true);
+      expect(onChange).not.toHaveBeenCalled();
+      expect(container.querySelector('[role="listbox"]')).not.toBeNull();
+    } finally {
+      await act(async () => { root.unmount(); });
+      container.remove();
+    }
+  });
 });

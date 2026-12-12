@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatChatTranscript, stripReasoningTags } from './useStore';
+import { appendPreviousRoundContext, formatChatTranscript, stripReasoningTags } from './useStore';
 
 type TranscriptMessage = Parameters<typeof formatChatTranscript>[0][number];
 
@@ -96,5 +96,47 @@ describe('formatChatTranscript', () => {
     expect(out.length).toBeLessThanOrEqual(220);
     expect(out).toContain('第9条：');
     expect(out).not.toContain('第0条：');
+  });
+});
+
+describe('appendPreviousRoundContext', () => {
+  it('collapses massive <<UGS_TOOL>> sentinels into a compact digest and strips <think> blocks so continuation prompts stay well under Codex 1 MiB limit', () => {
+    const hugeToolSentinel = `<<UGS_TOOL>>${JSON.stringify({
+      id: 'exec-1',
+      name: 'shell',
+      subject: 'build android apk',
+      status: 'done',
+      result: '编译完成：' + 'X'.repeat(1_200_000),
+    })}<<UGS_TOOL_END>>`;
+    const body = `⏱ 09:59:41 → 11:00:38 · 耗时 1h 00m 57s\n⚙ 路由：KuroCodeX · 模型：gpt-6.2-sol\n<think>内部推理</think>\nM0 已通过，M1 编译打包完成。\n${hugeToolSentinel}\n请选择后续验收方式。`;
+
+    const out = appendPreviousRoundContext('', body);
+    expect(out).not.toContain('<<UGS_TOOL>>');
+    expect(out).not.toContain('<<UGS_TOOL_END>>');
+    expect(out).not.toContain('内部推理');
+    expect(out).not.toContain('⏱ ');
+    expect(out).not.toContain('⚙ 路由：');
+    expect(out).toContain('M0 已通过，M1 编译打包完成。');
+    expect(out).toContain('请选择后续验收方式。');
+    expect(out).toContain('build android apk');
+    expect(out).toContain('编译完成：');
+    expect(out.length).toBeLessThan(1_000);
+  });
+
+  it('caps accumulated multi-round context to maxChars budget', () => {
+    const round1 = '第一轮开头-' + 'A'.repeat(400) + '-第一轮结尾';
+    const round2 = '第二轮开头-' + 'B'.repeat(400) + '-第二轮结尾';
+    let ctx = appendPreviousRoundContext('', round1, 200);
+    ctx = appendPreviousRoundContext(ctx, round2, 200);
+
+    expect(ctx.length).toBeLessThanOrEqual(200);
+    expect(ctx).toContain('第二轮结尾');
+    expect(ctx).toContain('已省略中间过长历史');
+  });
+
+  it('keeps existing context unchanged when round body only contains ephemeral tools or reasoning', () => {
+    const existing = '\n本轮已完成的过程（仅作上下文；不要重复执行已完成的工具调用）：\n上一轮结论\n';
+    const onlyEphemeral = '<<UGS_TOOL>>{"id":"t1","name":"status","status":"running","ephemeral":true}<<UGS_TOOL_END>><think>思考</think>';
+    expect(appendPreviousRoundContext(existing, onlyEphemeral)).toBe(existing);
   });
 });

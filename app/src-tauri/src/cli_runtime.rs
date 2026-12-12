@@ -89,6 +89,11 @@ const CLI_SPECS: &[CliSpec] = &[
         label: "Grok",
         commands: &["grok"],
     },
+    CliSpec {
+        adapter: "minimax",
+        label: "MiniMax Code",
+        commands: &["mcode"],
+    },
 ];
 
 pub fn adapter_binary(adapter: &str) -> &str {
@@ -100,6 +105,7 @@ pub fn adapter_binary(adapter: &str) -> &str {
         "deepseek-harness" => "dsh",
         "zcode" => "zcode",
         "grok" => "grok",
+        "minimax" | "mcode" => "mcode",
         other => other,
     }
 }
@@ -113,6 +119,7 @@ pub fn adapter_protocol(adapter: &str) -> &str {
         "deepseek-harness" => "deepseek-harness",
         "zcode" => "zcode",
         "grok" => "grok",
+        "minimax" | "mcode" => "minimax",
         other => other,
     }
 }
@@ -124,7 +131,13 @@ pub fn should_pass_model(adapter: &str, model: &str) -> bool {
     }
     let lower = m.to_ascii_lowercase();
     let protocol = adapter_protocol(adapter);
-    if matches!(protocol, "codex" | "gemini" | "grok") {
+    if protocol == "grok" {
+        // Unified Grok Build CLI (2.x) bills third-party ids — claude-*, gpt-*,
+        // gemini-*, composer-* — against the subscription prepaid credit.
+        // Bare Claude Code tier aliases are not model ids on that CLI.
+        return !matches!(lower.as_str(), "haiku" | "sonnet" | "opus");
+    }
+    if matches!(protocol, "codex" | "gemini") {
         return !matches!(lower.as_str(), "haiku" | "sonnet" | "opus")
             && !lower.starts_with("claude-");
     }
@@ -147,6 +160,14 @@ pub fn should_pass_model(adapter: &str, model: &str) -> bool {
         // ZCode resolves its model from `~/.zcode/cli/config.json`
         // (provider.zai.models / model.main), never a `--model` flag.
         return false;
+    }
+    if protocol == "minimax" {
+        // `mcode exec --model` only accepts `provider/model[#variant]`.
+        // A bare id or a Claude tier alias is omitted so the CLI keeps the
+        // model selected by `mcode login` / its own config.yaml.
+        return lower.contains('/')
+            && !matches!(lower.as_str(), "haiku" | "sonnet" | "opus")
+            && !lower.starts_with("claude-");
     }
     // claude-code: only forward genuine Claude model ids or the bare tier
     // aliases the CLI maps. A relay route label (e.g. a cc-switch id like
@@ -365,6 +386,14 @@ pub fn resolve_command_path(command: &str) -> Option<PathBuf> {
             return Some(path);
         }
     }
+    // Official Grok installer lands the active binary in ~/.grok/bin and
+    // prepends that directory. An older npm shim (@xai-official/grok 1.0.x)
+    // often stays earlier on a stale PATH and rejects every non-Grok model id.
+    if command.eq_ignore_ascii_case("grok") {
+        if let Some(path) = preferred_grok_path() {
+            return Some(path);
+        }
+    }
 
     #[cfg(windows)]
     {
@@ -422,6 +451,17 @@ fn dsh_npm_entry_fallback() -> Option<PathBuf> {
         .join("lib")
         .join("bin.js");
     entry.is_file().then_some(entry)
+}
+
+fn preferred_grok_path() -> Option<PathBuf> {
+    // GROK_HOME is the config root (default ~/.grok), not the user home.
+    let root = std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| home_dir().map(|home| home.join(".grok")))?;
+    let name = if cfg!(windows) { "grok.exe" } else { "grok" };
+    let exe = root.join("bin").join(name);
+    exe.is_file().then_some(exe)
 }
 
 fn preferred_codex_path() -> Option<PathBuf> {
@@ -884,13 +924,18 @@ mod tests {
     }
 
     #[test]
-    fn grok_passes_grok_models_but_not_claude_tiers() {
-        // Real xAI ids pass through as `--model`.
+    fn grok_passes_subscription_models_but_not_claude_tier_aliases() {
+        // First-party and subscription third-party ids pass through as `--model`.
         assert!(should_pass_model("grok", "grok-4.6"));
         assert!(should_pass_model("grok", "grok-4.5"));
-        // Claude tiers / ids are filtered out for grok.
+        assert!(should_pass_model("grok", "claude-opus-5-5"));
+        assert!(should_pass_model("grok", "gpt-6.2-sol"));
+        assert!(should_pass_model("grok", "gemini-4-neon"));
+        assert!(should_pass_model("grok", "composer-2.5"));
+        // Bare Claude Code tier aliases are not Grok model ids.
         assert!(!should_pass_model("grok", "sonnet"));
-        assert!(!should_pass_model("grok", "claude-opus-4-8"));
+        assert!(!should_pass_model("grok", "opus"));
+        assert!(!should_pass_model("grok", "haiku"));
         assert!(!should_pass_model("grok", "   "));
     }
 
@@ -921,6 +966,18 @@ mod tests {
     fn grok_adapter_mapping() {
         assert_eq!(adapter_binary("grok"), "grok");
         assert_eq!(adapter_protocol("grok"), "grok");
+    }
+
+    #[test]
+    fn minimax_passes_provider_model_only() {
+        assert!(should_pass_model("minimax", "minimax/MiniMax-M3"));
+        assert!(should_pass_model("mcode", "minimax_oauth/MiniMax-M2.7#high"));
+        assert!(!should_pass_model("minimax", "MiniMax-M3"));
+        assert!(!should_pass_model("minimax", "sonnet"));
+        assert!(!should_pass_model("minimax", "claude-opus-4-8"));
+        assert!(!should_pass_model("minimax", "   "));
+        assert_eq!(adapter_binary("minimax"), "mcode");
+        assert_eq!(adapter_protocol("minimax"), "minimax");
     }
 
     #[test]

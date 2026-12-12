@@ -21,6 +21,9 @@ import { prepareToolCatalogAccess } from './tool-catalog-access';
  *                 [--model <m>            (filtered by shouldPassModel)]
  *                 [--permission-mode plan | --permission-mode bypassPermissions]
  *                 [--cwd <cwd>] --prompt-file <tmp/prompt.txt>
+ * argv (minimax): exec --output-format=stream-json --input=- --input-format=json
+ *                 --prompt-mode=coding --permission=<smart|full|off>
+ *                 [--model=<provider/model>] [--effort=<level>] [--cwd=<dir>]
  *
  * The prompt is fed via stdin (then closed) so large prompts can't hit the OS
  * command-line length limit; grok instead receives it via `--prompt-file` (its
@@ -60,6 +63,7 @@ import {
   encodeToolPatch,
   toolSubject,
 } from './stream';
+import { execArgs, McodeParser, stdinBody } from './mcode-stream';
 
 const IS_WINDOWS = process.platform === 'win32';
 
@@ -535,6 +539,16 @@ function buildArgs(
     writeFileSync(promptPath, prompt, 'utf8');
     tempDirs.push(dir);
     args.push('--prompt-file', promptPath);
+  } else if (protocol === 'minimax') {
+    const effort = opts.env?.UGS_THINKING_LEVEL?.trim();
+    const model = opts.model && shouldPassModel(opts.adapter, opts.model) ? opts.model : undefined;
+    if (cwd) workdir = cwd;
+    args.push(...execArgs({
+      cwd: cwd || undefined,
+      model,
+      effort: effort || undefined,
+      permission,
+    }));
   } else {
     // claude (and any non-codex protocol falls through to the claude shape).
     args.push('-p', '--output-format', 'stream-json', '--verbose');
@@ -750,6 +764,8 @@ function spawnCliAgentProcess(prompt: string, opts: SpawnCliAgentOpts): Promise<
 
     let acc = ''; // accumulated assistant text
     let result = ''; // terminal `result` value (claude)
+    let mcodeError: string | undefined;
+    const mcodeParser = new McodeParser();
     let codexTurnStatus: string | undefined;
     let stderrBuf = '';
     let lastActivity = Date.now();
@@ -808,6 +824,9 @@ function spawnCliAgentProcess(prompt: string, opts: SpawnCliAgentOpts): Promise<
       });
       if (protocol === 'grok') {
         child.stdin.end();
+      } else if (protocol === 'minimax') {
+        child.stdin.write(stdinBody(prompt));
+        child.stdin.end();
       } else {
         child.stdin.write(prompt);
         child.stdin.end();
@@ -826,6 +845,26 @@ function spawnCliAgentProcess(prompt: string, opts: SpawnCliAgentOpts): Promise<
       try {
         v = JSON.parse(trimmed) as Record<string, unknown>;
       } catch {
+        return;
+      }
+      if (protocol === 'minimax') {
+        const step = mcodeParser.push(v);
+        if (step.progress && step.progress !== '⏳ 正在请求模型…\n') {
+          acc += step.progress;
+          opts.onProgress?.(step.progress);
+        } else if (step.progress) {
+          opts.onProgress?.(step.progress);
+        }
+        if (step.tool) opts.onProgress?.(encodeToolPatch(step.tool));
+        if (step.usage) opts.onUsage?.(step.usage);
+        if (step.output) {
+          const needle = step.output.trim();
+          if (needle && !acc.includes(needle)) {
+            if (!acc.trim()) result = step.output;
+            else acc += (acc.endsWith('\n') ? '' : '\n') + step.output;
+          }
+        }
+        if (step.error && !mcodeError) mcodeError = step.error;
         return;
       }
       if (isContextCompressionEvent(v)) {
@@ -1023,6 +1062,10 @@ function spawnCliAgentProcess(prompt: string, opts: SpawnCliAgentOpts): Promise<
 
       if (cancelled) {
         finishReject(`CLI "${binary}" 已由用户中断。`);
+        return;
+      }
+      if (mcodeError) {
+        finishReject(`CLI "${binary}" 本轮执行出错：${mcodeError}`);
         return;
       }
       if (timedOutMessage) {

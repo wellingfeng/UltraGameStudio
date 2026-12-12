@@ -16,7 +16,7 @@ export interface ListOptions extends GlobalOptions {
   adapter?: string;
 }
 
-const KNOWN_ADAPTERS = ['claude-code', 'codex', 'gemini', 'grok'];
+const KNOWN_ADAPTERS = ['claude-code', 'codex', 'gemini', 'grok', 'minimax'];
 
 const BUILTIN_MODELS: Record<string, Array<{ model: string; cls: string; desc: string }>> = {
   'claude-code': [
@@ -29,6 +29,9 @@ const BUILTIN_MODELS: Record<string, Array<{ model: string; cls: string; desc: s
   grok: [
     { model: 'grok-4.6', cls: 'default', desc: 'xAI Grok (default)' },
     { model: 'grok-4.5', cls: 'default', desc: 'xAI Grok' },
+  ],
+  minimax: [
+    { model: 'minimax/MiniMax-M3', cls: 'default', desc: 'MiniMax Code (provider/model)' },
   ],
 };
 

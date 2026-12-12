@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import PreviewFloatingTools from '@/components/floatingTools/PreviewFloatingTools';
+import { useMainSurface } from '@/components/MainSurface';
 import { fileSource, registerVisibleSource } from '@/components/temporaryChat/context';
 import {
   openLocalPath,
@@ -544,6 +545,7 @@ export default function FilePreviewDrawer({
   canOpenExternally = true,
   variant = 'overlay',
   overlayContainerRef,
+  expandToMain = false,
   active = true,
   jumpKey,
   onNavigateFile,
@@ -558,6 +560,7 @@ export default function FilePreviewDrawer({
   canOpenExternally?: boolean;
   variant?: FilePreviewDrawerVariant;
   overlayContainerRef?: RefObject<HTMLElement>;
+  expandToMain?: boolean;
   active?: boolean;
   jumpKey?: number;
   onNavigateFile?: (ref: FileRef, cwd?: string) => void;
@@ -569,6 +572,7 @@ export default function FilePreviewDrawer({
   const main = variant === 'main';
   const browser = variant === 'browser';
   const openMainPreview = useFilePreviewTabs((state) => state.open);
+  const { setSurface } = useMainSurface();
   const [state, setState] = useState<PreviewState>({ status: 'idle' });
   const [diffState, setDiffState] = useState<DiffState>({ status: 'idle' });
   const [isExpanded, setIsExpanded] = useState(false);
@@ -796,13 +800,14 @@ export default function FilePreviewDrawer({
               {path || customContent?.meta}
             </div>
           </div>
-          {!main && !overlayContainerRef && refData && !customContent && (
+          {!main && (!overlayContainerRef || expandToMain) && refData && !customContent && (
             <button
               type="button"
               onClick={() => {
                 openMainPreview({
                   ref: refData, cwd, previewFile, diffEnabled, canOpenExternally,
                 });
+                setSurface('chat');
                 onClose();
               }}
               title="在主区域预览"
@@ -812,7 +817,7 @@ export default function FilePreviewDrawer({
               <Maximize2 size={14} />
             </button>
           )}
-          {!embedded && (
+          {!embedded && !expandToMain && (
             <button
               type="button"
               onClick={() => setIsExpanded((value) => !value)}

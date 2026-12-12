@@ -55,6 +55,8 @@ export interface StreamArgs {
   thinking?:
     | { type: 'enabled'; budget_tokens: number }
     | { type: 'disabled' };
+  /** Anthropic fast mode。只在模型支持时由调用方传入。 */
+  speed?: 'fast';
   /** Abort signal so a caller can cancel an in-flight stream. */
   signal?: AbortSignal;
   /** Invoked with each incremental text chunk as it streams in. */
@@ -117,6 +119,7 @@ export async function streamAnthropic(args: StreamArgs): Promise<string> {
     model,
     maxTokens,
     thinking,
+    speed,
     signal,
     onDelta,
     onUsage,
@@ -161,6 +164,7 @@ export async function streamAnthropic(args: StreamArgs): Promise<string> {
       max_tokens: effectiveMaxTokens,
       stream: true,
       ...(thinkingField ? { thinking: thinkingField } : {}),
+      ...(speed === 'fast' ? { speed: 'fast' } : {}),
       system,
       messages: [{ role: 'user', content: userMessageContent }],
     }),
@@ -375,6 +379,7 @@ export const SIMPLE_CHAT_SYSTEM = `你正在「简单 Workflow」里直接为用
 - 直接给出答案或结果；若处于命令行环境且任务确实需要，可在当前工作区做必要的读写/操作。
 - 引用搜索或网页阅读得到的资料时，在对应结论后用 Markdown 链接标注来源，例如 [1](https://原始来源网址)。只引用工具实际返回的来源，不编造标题或网址；同一来源可重复标注。界面会统一编号、去重，并在本轮回答末尾显示“参考资料”，无需另写重复的参考列表。普通链接、下载链接保持原用途。
 - 回答简洁、直接、切题，不要反问或等待确认，除非信息严重不足。
+- 交付文件（生成的文档、表格、图片、脚本等产物）直接在正文用 Markdown 链接或普通绝对路径写出，例如 [文件名.docx](D:\\path\\to\\文件名.docx)，界面会自动提取并渲染成文件卡片；禁止自造 <deliver-assets>、<media>、<attachment> 之类的 XML 包装标签——渲染层不识别这些标签，会原样显示为纯文本；文件路径按本机原样写（Windows 单反斜杠），不要写成 \\ 双重转义形式。
 - 执行过程中，用简短中文说明当前在做什么；进入新步骤或等待长任务时更新进度，避免只输出工具名称、命令或参数。
 - 需要多步执行且当前工具提供原生任务清单时，使用原生计划工具（如 update_plan、TodoWrite 或 TaskCreate/TaskUpdate）记录实际步骤，随执行更新待开始、进行中和已完成状态。任务标题写具体工作，不把每次工具调用列为任务；没有原生计划工具时只报告文字进度，不虚构任务清单或完成比例。
 - 先判断用户当前真正意图。若用户在指出偏题/错误、追问原因、要求修改软件行为或代码，直接诊断并处理该问题，不要改写成素材生成、命令推荐或规则复述。

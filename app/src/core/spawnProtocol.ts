@@ -171,6 +171,10 @@ const SPAWN_ADAPTER_ALIASES: Record<string, string> = {
   'z-ai': 'zcode',
   grok: 'grok',
   xai: 'grok',
+  minimax: 'minimax',
+  mcode: 'minimax',
+  'mini-max': 'minimax',
+  'minimax-code': 'minimax',
 };
 
 /**
@@ -284,20 +288,21 @@ export function hasSpawnBlock(text: string): boolean {
 }
 
 /**
- * Instruction appended to every simple-chat turn. Kept imperative because
- * weaker models otherwise just say "好的，我开了子会话" and keep working in the
- * parent. The hard part is the negative rule: emitting the block is a handoff,
- * so the parent must NOT run the same work itself.
+ * Instruction appended to every simple-chat turn. Dispatch is USER-GATED by
+ * default: an earlier version made any task "estimated over 2 minutes" a
+ * mandatory handoff, which turned ordinary analysis/debugging requests into
+ * surprise child sessions the user never asked for. Now the model must not
+ * spawn on its own — it may only PROPOSE a split and ask first. The hard part
+ * of the text remains the handoff rule: once the block is emitted, the parent
+ * must NOT run the same work itself.
  */
 export const SPAWN_INSTRUCTION = `
 
 【子会话派发协议（重要）】
 你可以为主会话创建子会话，让子会话在独立上下文里执行任务；侧边栏话题树会立即出现该子会话。
-当任务满足任意一条时，你必须在主会话里只做拆解和派发，用下面的协议块创建子会话：
-- 可以拆成 2 个及以上相互独立的子任务；
-- 单个任务预计执行超过 2 分钟（转写、下载、批量转换、渲染、长编译、长测试、大批量文件处理等）；
-- 需要并行推进，或每个子任务需要独立、互不污染的上下文；
-- 用户明确要求“开子会话 / 子代理 / 并行跑 / 分开做”。
+
+默认规则（最高优先级）：不要主动派发。只有用户在本轮明确要求“开子会话 / 子代理 / 并行跑 / 分开做”，或你询问后用户已明确同意拆分时，才输出派发块。任务耗时长、可以并行、上下文会变大，都不是自行拆分的理由——未经用户要求，一律在主会话里自己执行完。
+如果你判断任务确实值得拆分（例如可拆成 2 个及以上相互独立的子任务、需要并行推进、或每个子任务需要独立互不污染的上下文），先用一两句话说明理由，再用交互协议（UGS_ASK）询问用户是否开子会话；用户同意后才输出派发块。
 
 协议格式（每次可输出一个或多个块；块内必须是单个合法 JSON）：
 ${SPAWN_OPEN}
@@ -308,7 +313,7 @@ ${SPAWN_CLOSE}
 ${SPAWN_OPEN}
 {"title":"用 Codex 审查计划","prompt":"……","agent":"codex","model":"gpt-5.1-codex"}
 ${SPAWN_CLOSE}
-- “agent” 可选值：claude-code（Claude Code）、codex（Codex）、gemini（Gemini）、kimi、deepseek-harness（DSH）、zcode、grok；省略则继承主会话的渠道。
+- “agent” 可选值：claude-code（Claude Code）、codex（Codex）、gemini（Gemini）、kimi、deepseek-harness（DSH）、zcode、grok、minimax（MiniMax Code）；省略则继承主会话的渠道。
 - “model” 填该 CLI 的模型 id；不确定就省略，让该 CLI 用自己的默认模型，不要编造模型名。
 - 用户点名“分别用 Claude Code、Codex、Gemini 检查”时，必须为每个 CLI 各输出一个块、各建一个子会话；禁止把三个 CLI 塞进同一个子会话的 prompt。
 
@@ -333,11 +338,11 @@ ${SPAWN_CLOSE}
  */
 export const SPAWN_INSTRUCTION_COMPACT = `
 
-【子会话派发协议】任务可拆分、需并行、预计超过 2 分钟，或用户要求开子会话时，不要自己执行，先输出：
+【子会话派发协议】默认不主动派发：只有用户本轮明确要求开子会话/子代理/并行跑/分开做，或你询问后用户已同意拆分时才派发；任务耗时长不是拆分理由，未经要求一律在主会话自己执行。认为值得拆分时，先说明理由并用交互协议询问，同意后才输出：
 ${SPAWN_OPEN}
 {"title":"短标题","prompt":"自包含任务：目标、输入输出绝对路径、验收标准"}
 ${SPAWN_CLOSE}
-然后结束本回合。需要指定 CLI 时加 "agent"（claude-code / codex / gemini / kimi / deepseek-harness / zcode / grok），需要指定模型时加 "model"；用户点名多个 CLI 时每个 CLI 各一个块。禁止同一任务既派发又自己执行；子会话负责到终态，主会话不轮询；全部结束后系统自动把各子会话结论汇总回本会话。`;
+然后结束本回合。需要指定 CLI 时加 "agent"（claude-code / codex / gemini / kimi / deepseek-harness / zcode / grok / minimax），需要指定模型时加 "model"；用户点名多个 CLI 时每个 CLI 各一个块。禁止同一任务既派发又自己执行；子会话负责到终态，主会话不轮询；全部结束后系统自动把各子会话结论汇总回本会话。`;
 
 /**
  * Stronger variant injected only when the user's own turn explicitly asks for

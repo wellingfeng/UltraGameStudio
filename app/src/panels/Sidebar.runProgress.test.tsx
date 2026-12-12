@@ -2741,6 +2741,62 @@ describe('Sidebar session search', () => {
     }
   });
 
+  it('keeps collapse and load more on the same row in flat view when child sessions extend past root count', async () => {
+    resetSidebarStore();
+    const roots = Array.from({ length: 15 }, (_, index) => ({
+      ...SESSION,
+      id: `s_flat_root_${String(index).padStart(2, '0')}`,
+      title: `Flat Root ${index + 1}`,
+      updatedAt: 1_000_000 - index * 1000,
+      isWorkflow: false,
+    }));
+    const children = Array.from({ length: 10 }, (_, index) => ({
+      ...SESSION,
+      id: `s_flat_child_${String(index).padStart(2, '0')}`,
+      title: `Flat Child ${index + 1}`,
+      parentSessionId: roots[0].id,
+      updatedAt: 500_000 - index * 1000,
+      isWorkflow: false,
+    }));
+    const allSessions = [...roots, ...children];
+    mockState.workspaces = [WORKSPACE];
+    mockState.sessionTree = { [WORKSPACE.id]: allSessions };
+    mockState.sessions = allSessions;
+    mockState.activeWorkspaceId = WORKSPACE.id;
+    mockState.activeSessionId = roots[0].id;
+
+    window.localStorage.setItem('ultragamestudio.sidebarSessionView.v1', 'flat');
+    const view = await renderSidebar();
+    const findPagerButton = (label: string) =>
+      Array.from(view.container.querySelectorAll('button')).find(
+        (item) => item.textContent?.trim() === label,
+      );
+
+    try {
+      const firstLoadMore = findPagerButton('加载更多');
+      expect(firstLoadMore).toBeInstanceOf(HTMLButtonElement);
+      expect(findPagerButton('收起')).toBeUndefined();
+
+      await clickButton(firstLoadMore as HTMLButtonElement);
+
+      // 20 of 25 shown (> 15 roots, < 25 total): both buttons must render in one row.
+      const collapse = findPagerButton('收起');
+      const loadMore = findPagerButton('加载更多');
+      expect(collapse).toBeInstanceOf(HTMLButtonElement);
+      expect(loadMore).toBeInstanceOf(HTMLButtonElement);
+      expect(collapse?.parentElement).toBe(loadMore?.parentElement);
+
+      await clickButton(loadMore as HTMLButtonElement);
+
+      // All 25 shown: only collapse remains.
+      expect(findPagerButton('收起')).toBeInstanceOf(HTMLButtonElement);
+      expect(findPagerButton('加载更多')).toBeUndefined();
+    } finally {
+      window.localStorage.removeItem('ultragamestudio.sidebarSessionView.v1');
+      await view.cleanup();
+    }
+  });
+
   it('collapses flat fallback history in pages of ten', async () => {
     resetSidebarStore();
     const manySessions = Array.from({ length: 25 }, (_, index) => ({

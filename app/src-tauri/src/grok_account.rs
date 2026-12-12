@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const LOGIN_HINT: &str = "请在 Grok 渠道点「登录 xAI 账号」，完成授权后重试。";
+pub(super) const LOGIN_HINT: &str = "请在 Grok 渠道点「登录 xAI 账号」，完成授权后重试。";
 
 fn auth_file() -> Option<PathBuf> {
     crate::storage_paths::user_home_dir().map(|home| home.join(".grok").join("auth.json"))
@@ -226,6 +226,113 @@ fn account_models(binary: &Path) -> Result<Vec<String>, String> {
     Ok(models)
 }
 
+/// 随手聊启动前的账号门槛：本机要有 grok，且 `~/.grok/auth.json` 已登录。
+pub(super) fn require_account() -> Result<PathBuf, String> {
+    let binary = installed_binary().ok_or_else(|| {
+        "未找到 grok CLI。请先在「本机 CLI 运行时」里安装/更新 Grok，再登录 xAI 账号。".to_string()
+    })?;
+    if !grok_account_status().logged_in {
+        return Err(LOGIN_HINT.into());
+    }
+    Ok(binary)
+}
+
+/// 随手聊只读参数。与编程渠道的 readonly 映射一致：`plan` 不允许改文件。
+/// grok ≥ 1.0.13 的 `-p` 会吞掉下一个参数，提示词只走 `--prompt-file`。
+pub(super) fn readonly_chat_args(model: Option<&str>, cwd: Option<&Path>, prompt_file: &Path) -> Vec<String> {
+    let mut args = vec![
+        "--output-format".into(),
+        "streaming-messages-json".into(),
+        "--permission-mode".into(),
+        "plan".into(),
+    ];
+    if let Some(model) = model
+        .map(str::trim)
+        .filter(|model| crate::cli_runtime::should_pass_model("grok", model))
+    {
+        args.extend(["--model".into(), model.into()]);
+    }
+    if let Some(dir) = cwd.map(|dir| dir.to_string_lossy().into_owned()).filter(|dir| !dir.is_empty()) {
+        args.extend(["--cwd".into(), dir]);
+    }
+    args.extend(["--prompt-file".into(), prompt_file.to_string_lossy().into_owned()]);
+    args
+}
+
+pub(super) fn configure_readonly_chat(cmd: &mut Command) {
+    crate::prepare_command_for_spawn(cmd);
+    crate::configure_cli_https_proxy(
+        cmd,
+        &std::collections::HashMap::new(),
+        crate::GROK_CLI_CHAT_PROXY_ORIGIN,
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReadonlyChatPiece {
+    /// 流式增量。已经出现过后，同轮的完整文本不再重复发出。
+    Delta(String),
+    /// `assistant` 或成功 `result` 里的完整文本，仅在没有增量时作为回答。
+    Complete(String),
+    Error(String),
+}
+
+/// `streaming-messages-json` 与 Claude 的 stream-json 同形：增量、完整消息、终态结果。
+pub(super) fn parse_readonly_chat_line(value: &Value) -> Option<ReadonlyChatPiece> {
+    match value.get("type").and_then(Value::as_str) {
+        Some("stream_event") => {
+            let event = value.get("event")?;
+            if event.get("type").and_then(Value::as_str) != Some("content_block_delta") {
+                return None;
+            }
+            let delta = event.get("delta")?;
+            if delta.get("type").and_then(Value::as_str) != Some("text_delta") {
+                return None;
+            }
+            delta
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(|text| ReadonlyChatPiece::Delta(text.to_owned()))
+        }
+        Some("assistant") => {
+            let mut text = String::new();
+            for block in value.pointer("/message/content").and_then(Value::as_array)? {
+                if block.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(part) = block.get("text").and_then(Value::as_str) {
+                        text.push_str(part);
+                    }
+                }
+            }
+            (!text.is_empty()).then_some(ReadonlyChatPiece::Complete(text))
+        }
+        Some("result") => {
+            let failed = value.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                || value
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .is_some_and(|subtype| subtype.starts_with("error"));
+            if failed {
+                let detail = value
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "Grok 账号调用失败".into());
+                return Some(ReadonlyChatPiece::Error(detail));
+            }
+            value
+                .get("result")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| ReadonlyChatPiece::Complete(text.to_owned()))
+        }
+        _ => None,
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn list_grok_account_models() -> Result<Vec<String>, String> {
     let binary = installed_binary().ok_or_else(|| {
@@ -276,5 +383,52 @@ mod tests {
     fn empty_auth_file_is_logged_out() {
         assert_eq!(parse_auth("{}"), GrokAccountStatus::default());
         assert_eq!(parse_auth("not json"), GrokAccountStatus::default());
+    }
+
+    #[test]
+    fn readonly_chat_uses_plan_mode_and_prompt_file() {
+        let prompt = Path::new(r"C:\temp\ugs-grok-chat\prompt.txt");
+        let args = readonly_chat_args(Some("grok-4.7"), Some(Path::new(r"E:\UltraGameStudio")), prompt);
+        assert_eq!(
+            args,
+            vec![
+                "--output-format",
+                "streaming-messages-json",
+                "--permission-mode",
+                "plan",
+                "--model",
+                "grok-4.7",
+                "--cwd",
+                r"E:\UltraGameStudio",
+                "--prompt-file",
+                r"C:\temp\ugs-grok-chat\prompt.txt",
+            ]
+        );
+        assert!(!args.iter().any(|arg| arg == "-p" || arg == "--single"));
+        let bare = readonly_chat_args(Some("opus"), None, prompt);
+        assert!(!bare.iter().any(|arg| arg == "--model"));
+        assert!(bare.ends_with(&[
+            "--prompt-file".into(),
+            prompt.to_string_lossy().into_owned(),
+        ]));
+    }
+
+    #[test]
+    fn parses_streaming_messages_without_duplicating_roles() {
+        let delta = serde_json::json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "你好" } }
+        });
+        assert_eq!(parse_readonly_chat_line(&delta), Some(ReadonlyChatPiece::Delta("你好".into())));
+        let assistant = serde_json::json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "text", "text": "完整回答" }] }
+        });
+        assert_eq!(parse_readonly_chat_line(&assistant), Some(ReadonlyChatPiece::Complete("完整回答".into())));
+        let result = serde_json::json!({ "type": "result", "result": "GROK_RESULT" });
+        assert_eq!(parse_readonly_chat_line(&result), Some(ReadonlyChatPiece::Complete("GROK_RESULT".into())));
+        let failed = serde_json::json!({ "type": "result", "is_error": true, "result": "未登录" });
+        assert_eq!(parse_readonly_chat_line(&failed), Some(ReadonlyChatPiece::Error("未登录".into())));
+        assert_eq!(parse_readonly_chat_line(&serde_json::json!({"type":"system"})), None);
     }
 }

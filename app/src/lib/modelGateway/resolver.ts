@@ -36,6 +36,7 @@ import {
   THINKING_LEVEL_DEFAULT_ID,
   thinkingPlanEnv,
 } from '@/lib/thinkingLevels';
+import { fastModeEnv } from '@/lib/fastMode';
 import {
   agyModelWithEffort,
   splitAgyModelId,
@@ -107,6 +108,9 @@ export function normalizeGatewaySelection(
     typeof value?.thinkingLevel === 'string' && value.thinkingLevel.trim()
       ? value.thinkingLevel.trim()
       : undefined;
+  const fastModeModels = Array.isArray(value?.fastModeModels)
+    ? [...new Set(value.fastModeModels.map((id) => id.trim()).filter(Boolean))]
+    : [];
   return {
     adapter,
     modelClass:
@@ -115,6 +119,7 @@ export function normalizeGatewaySelection(
         : DEFAULT_GATEWAY_SELECTION.modelClass,
     ...(modelOverride ? { modelOverride } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(fastModeModels.length > 0 ? { fastModeModels } : {}),
     ...(systemDefault ? { systemDefault: true } : {}),
     ...(systemDefault
       ? {}
@@ -441,6 +446,7 @@ export function resolveGatewayRoute(
     ...route,
     thinkingLevel: routeSelection.thinkingLevel,
     declaredLevels: declaredThinkingLevelsFor(model),
+    fastModeModels: routeSelection.fastModeModels,
   });
   return env ? { ...route, env } : route;
 }
@@ -627,7 +633,7 @@ export function gatewayRouteEnv(
   route: Pick<
     ResolvedGatewayRoute,
     'transport' | 'adapter' | 'providerId' | 'apiKey' | 'baseUrl' | 'model'
-  > & { thinkingLevel?: string; declaredLevels?: string[] },
+  > & { thinkingLevel?: string; declaredLevels?: string[]; fastModeModels?: string[] },
 ): Record<string, string> | undefined {
   const env: Record<string, string> = {};
   // 思考深度是一个渠道无关的会话参数：具体映射成哪个 flag / 配置项由下游
@@ -658,6 +664,12 @@ export function gatewayRouteEnv(
     route.thinkingLevel,
   );
   if (thinkingPlan) Object.assign(env, thinkingPlanEnv(thinkingPlan));
+  Object.assign(env, fastModeEnv({
+    adapter: route.adapter,
+    transport: route.transport,
+    model: route.model,
+    fastModeModels: route.fastModeModels,
+  }));
   if (route.adapter === 'gemini') {
     if (
       route.providerId && route.transport === 'cli' &&
@@ -744,6 +756,14 @@ export function gatewayRouteEnv(
       // (a "xai-..." key from console.x.ai). The model id rides `--model` in
       // the CLI branch, so only the key needs an env override here.
       if (route.apiKey) env.XAI_API_KEY = route.apiKey;
+    } else if (route.adapter === 'minimax') {
+      // mcode reads a configured provider key from `MCODE_PROVIDER_API_KEY`
+      // when the provider was saved with that env name. Login sessions ignore
+      // it. The model id rides `--model` only in `provider/model` form.
+      if (route.apiKey) {
+        env.MCODE_PROVIDER_API_KEY = route.apiKey;
+        env.MINIMAX_API_KEY = route.apiKey;
+      }
     }
   }
   return Object.keys(env).length > 0 ? env : undefined;
@@ -810,6 +830,7 @@ function adapterToProviderKind(adapter: string): ProviderKind {
   if (adapter === 'deepseek-harness') return 'deepseek-harness';
   if (adapter === 'zcode') return 'zcode';
   if (adapter === 'grok') return 'grok';
+  if (adapter === 'minimax') return 'minimax';
   return 'anthropic';
 }
 
@@ -992,7 +1013,13 @@ function cliFallbackRoute(
     },
     selection.thinkingLevel,
   );
-  const env = thinkingPlan ? thinkingPlanEnv(thinkingPlan) : undefined;
+  const env: Record<string, string> = thinkingPlan ? thinkingPlanEnv(thinkingPlan) : {};
+  Object.assign(env, fastModeEnv({
+    adapter,
+    transport: 'cli',
+    model,
+    fastModeModels: selection.fastModeModels,
+  }));
   return {
     selection: { ...selection, adapter },
     adapter,
@@ -1006,7 +1033,7 @@ function cliFallbackRoute(
       selection.systemDefault ? 'system default' : modelLabel
     }`,
     source,
-    ...(env ? { env } : {}),
+    ...(Object.keys(env).length > 0 ? { env } : {}),
   };
 }
 
@@ -1017,7 +1044,8 @@ function normalizeAdapter(value: unknown): RuntimeAdapterId {
     value === 'kimi' ||
     value === 'deepseek-harness' ||
     value === 'zcode' ||
-    value === 'grok'
+    value === 'grok' ||
+    value === 'minimax'
   ) {
     return value;
   }

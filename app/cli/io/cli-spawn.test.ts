@@ -732,6 +732,91 @@ process.exit(0);
     const argv: string[] = JSON.parse(readFileSync(argvOut, 'utf8'));
     expect(argv).not.toContain('--model');
   });
+
+  it('forwards subscription third-party model ids for grok', async () => {
+    const argvOut = join(dir, 'argv-grok-claude.json');
+    const bin = makeFakeCli('fake-grok-claude', fakeGrokBody(argvOut));
+    await spawnCliAgent('p', {
+      adapter: 'grok',
+      cliCommand: bin,
+      model: 'claude-opus-5-5',
+      cwd: dir,
+    });
+    const argv: string[] = JSON.parse(readFileSync(argvOut, 'utf8'));
+    expect(argv[argv.indexOf('--model') + 1]).toBe('claude-opus-5-5');
+  });
+});
+
+describe('spawnCliAgent (minimax argv)', () => {
+  function fakeMcodeBody(argvOut: string): string {
+    return `
+const fs = require('node:fs');
+const argv = process.argv.slice(2);
+fs.writeFileSync(${JSON.stringify(argvOut)}, JSON.stringify(argv));
+let raw = '';
+process.stdin.on('data', (chunk) => { raw += chunk; });
+process.stdin.on('end', () => {
+  const prompt = JSON.parse(raw).prompt;
+  const write = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
+  write({ type: 'turn.started' });
+  write({ type: 'item.updated', item: { id: 'a1', type: 'agent_message', contentDelta: '答:' + prompt } });
+  write({ type: 'item.completed', item: { id: 'c1', type: 'tool_call', toolCall: { id: 'call1', name: 'bash', input: { command: 'ls' } } } });
+  write({ type: 'exec.completed', result: { status: 'succeeded', output: '答:' + prompt, usage: { inputTokens: 3, outputTokens: 1, totalTokens: 4 } } });
+  process.exit(0);
+});
+`;
+  }
+
+  it('writes the prompt as stdin JSON and keeps streamed text over exec.completed.output', async () => {
+    const argvOut = join(dir, 'argv-mcode.json');
+    const bin = makeFakeCli('fake-mcode', fakeMcodeBody(argvOut));
+    const progress: string[] = [];
+    let usage: unknown;
+    const out = await spawnCliAgent('你好', {
+      adapter: 'minimax',
+      cliCommand: bin,
+      model: 'minimax/MiniMax-M3',
+      permission: 'full',
+      cwd: dir,
+      env: { UGS_THINKING_LEVEL: 'high' },
+      onProgress: (text) => progress.push(text),
+      onUsage: (value) => { usage = value; },
+    });
+
+    expect(out).toBe('答:你好');
+    expect(progress.join('')).toContain('⏳ 正在请求模型…');
+    expect(progress.join('')).toContain('答:你好');
+    expect(progress.join('')).toContain('"name":"bash"');
+    expect(usage).toMatchObject({ input_tokens: 3, output_tokens: 1, total_tokens: 4 });
+
+    const argv: string[] = JSON.parse(readFileSync(argvOut, 'utf8'));
+    expect(argv[0]).toBe('exec');
+    expect(argv).toContain('--output-format=stream-json');
+    expect(argv).toContain('--input=-');
+    expect(argv).toContain('--input-format=json');
+    expect(argv).toContain('--prompt-mode=coding');
+    expect(argv).toContain('--permission=full');
+    expect(argv).toContain('--model=minimax/MiniMax-M3');
+    expect(argv).toContain('--effort=high');
+    expect(argv.some((arg) => arg.startsWith('--cwd='))).toBe(true);
+    expect(argv).not.toContain('-p');
+  });
+
+  it('drops a bare model id and maps readonly to permission=off', async () => {
+    const argvOut = join(dir, 'argv-mcode-ro.json');
+    const bin = makeFakeCli('fake-mcode-ro', fakeMcodeBody(argvOut));
+    await spawnCliAgent('p', {
+      adapter: 'minimax',
+      cliCommand: bin,
+      model: 'MiniMax-M3',
+      permission: 'readonly',
+      cwd: dir,
+    });
+    const argv: string[] = JSON.parse(readFileSync(argvOut, 'utf8'));
+    expect(argv.some((arg) => arg.startsWith('--model='))).toBe(false);
+    expect(argv).toContain('--permission=off');
+    expect(argv.some((arg) => arg.startsWith('--effort='))).toBe(false);
+  });
 });
 
 describe('codexConfigSelectsNamedModelProvider', () => {

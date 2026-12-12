@@ -238,10 +238,12 @@ function normalizeAdapter(value: unknown): RuntimeAdapterId {
     value === 'kimi' ||
     value === 'deepseek-harness' ||
     value === 'zcode' ||
-    value === 'grok'
+    value === 'grok' ||
+    value === 'minimax'
   ) {
     return value;
   }
+  if (value === 'mcode' || value === 'minimax-code') return 'minimax';
   return 'claude-code';
 }
 

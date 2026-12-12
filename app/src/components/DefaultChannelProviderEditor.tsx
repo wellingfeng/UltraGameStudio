@@ -49,6 +49,7 @@ function providerKindToAdapter(kind: Provider['kind']): RuntimeAdapterId {
   if (kind === 'deepseek-harness') return 'deepseek-harness';
   if (kind === 'zcode') return 'zcode';
   if (kind === 'grok') return 'grok';
+  if (kind === 'minimax') return 'minimax';
   return 'claude-code';
 }
 
@@ -59,6 +60,7 @@ function adapterToProviderKind(adapter: RuntimeAdapterId): Provider['kind'] {
   if (adapter === 'deepseek-harness') return 'deepseek-harness';
   if (adapter === 'zcode') return 'zcode';
   if (adapter === 'grok') return 'grok';
+  if (adapter === 'minimax') return 'minimax';
   return 'anthropic';
 }
 

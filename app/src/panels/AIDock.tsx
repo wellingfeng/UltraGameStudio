@@ -49,7 +49,6 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
-  ShieldQuestionMark,
   Square,
   Trash2,
   Unlock,
@@ -62,10 +61,11 @@ import EditedFilesCard from "@/components/ai/EditedFilesCard";
 import SessionChangesSummary from "@/components/ai/SessionChangesSummary";
 import ChatTaskProgress from "@/components/ai/ChatTaskProgress";
 import ChatJobHistory from "@/components/ai/ChatJobHistory";
+import InteractionCard from "@/components/ai/InteractionCard";
 import { collectChatTaskProgress } from "@/lib/chatTasks";
 import { MessageArtifacts } from "@/components/ai/GeneratedArtifactsCard";
 import { collectSessionFileChanges, collectTurnFileChanges } from "@/lib/turnFileChanges";
-import { summarizeAnswer, type InteractionAnswer } from "@/core/interaction";
+import type { InteractionAnswer } from "@/core/interaction";
 import { readStartUserInputs } from "@/core/startInputs";
 import {
   systemDefaultGatewaySelection,
@@ -169,6 +169,7 @@ import {
   thinkingLevelOptions,
   thinkingLevelLabelKey,
 } from "@/lib/thinkingLevels";
+import { fastModeIsOn, fastModeWire, toggleFastModeModel } from "@/lib/fastMode";
 import {
   LANGUAGE_SELECT_OPTIONS,
   localizeSelectOption,
@@ -1318,30 +1319,6 @@ function modelStrategyLabelKey(strategy: string | undefined) {
   }
 }
 
-function interactionOptionCountLabel(locale: Locale, count: number): string {
-  return t(locale, "interaction.optionCount").replace("{count}", String(count));
-}
-
-function splitInteractionOption(option: string): {
-  title: string;
-  detail: string;
-} {
-  const lines = option
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length > 1) {
-    return { title: lines[0], detail: lines.slice(1).join(" ") };
-  }
-
-  const colon = option.match(/^(.{2,48}?)[：:]\s+(.+)$/);
-  if (colon) {
-    return { title: colon[1].trim(), detail: colon[2].trim() };
-  }
-
-  return { title: option.trim(), detail: "" };
-}
-
 const BLUEPRINT_MODE_INSTALL_PROMPT =
   "当前 UE 项目未安装 BlueprintMode 插件。是否现在安装？";
 const BLUEPRINT_MODE_INSTALL_LABEL = "安装 BlueprintMode 插件";
@@ -1413,437 +1390,6 @@ function parseBlueprintModeStartPayload(
   const modeArgs = raw.slice(0, argsEnd).trim() || null;
   const prompt = raw.slice(promptStart).trim();
   return { modeArgs, prompt };
-}
-
-/**
- * Renders a node's interaction request (select / input / confirm) inside the
- * AI-return stream. States:
- *   - pending + active : interactive controls; submitting resolves the waiting
- *                        run node via onAnswer → store.answerInteraction.
- *   - answered         : compact "你的回答: …" summary.
- *   - cancelled / stale: read-only note (the run ended before it was answered).
- * See core/interaction.ts for the protocol and the run-loop side.
- */
-function InteractionWidget({
-  message,
-  locale,
-  active,
-  onAnswer,
-  onDismiss,
-  onDraftChange,
-  workspaceCwd,
-  remoteRootPath,
-}: {
-  message: Message;
-  locale: Locale;
-  active: boolean;
-  onAnswer: (answer: InteractionAnswer) => void;
-  onDismiss: () => void;
-  onDraftChange: (draft: { values?: string[]; text?: string }) => void;
-  workspaceCwd?: string;
-  remoteRootPath?: string;
-}) {
-  const req = message.interaction;
-  const status = message.interactionStatus ?? "pending";
-  const [selected, setSelectedState] = useState<string[]>(
-    () => message.interactionDraft?.values ?? [],
-  );
-  const [text, setTextState] = useState(
-    () => message.interactionDraft?.text ?? "",
-  );
-  // Keep the draft on the message so a session switch (which unmounts this
-  // widget) doesn't lose what the user already typed/selected.
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
-  const textRef = useRef(text);
-  textRef.current = text;
-  const setSelected = useCallback(
-    (updater: (cur: string[]) => string[]) => {
-      setSelectedState((cur) => {
-        const next = updater(cur);
-        selectedRef.current = next;
-        onDraftChange({ values: next, text: textRef.current });
-        return next;
-      });
-    },
-    [onDraftChange],
-  );
-  const setText = useCallback(
-    (updater: string | ((cur: string) => string)) => {
-      setTextState((cur) => {
-        const next = typeof updater === "function" ? updater(cur) : updater;
-        textRef.current = next;
-        onDraftChange({ values: selectedRef.current, text: next });
-        return next;
-      });
-    },
-    [onDraftChange],
-  );
-
-  if (!req) return null;
-
-  if (status === "answered" && message.interactionAnswer) {
-    return (
-      <div className="rounded-lg border border-accent-2/40 bg-accent-2/10 px-3 py-2 text-xs text-fg-dim shadow-sm">
-        <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-accent-2">
-          <Check size={12} strokeWidth={2.4} />
-          {t(locale, "interaction.youAnswered")}
-        </span>{" "}
-        {summarizeAnswer(req, message.interactionAnswer)}
-      </div>
-    );
-  }
-  if (status === "cancelled") {
-    return (
-      <div className="rounded-lg border border-border bg-panel-2 px-3 py-2 text-xs text-fg-faint shadow-sm">
-        {t(locale, "interaction.cancelled")}
-      </div>
-    );
-  }
-
-  // A pending widget stays fully interactive even when nothing is live for it
-  // (`active` false — the run/chat that asked already finished, the app was
-  // reloaded mid-wait, etc.). Answering it then routes through
-  // store.answerInteraction's orphan branch, which sends the answer as a fresh
-  // chat turn instead of resolving a resolver that no longer exists — so a
-  // long wait before answering never silently swallows the reply. `active`
-  // only controls the informational hint below, not whether inputs work.
-  const disabled = false;
-  const trimmedText = text.trim();
-  const canSubmitSelect = selected.length > 0;
-  const submitSelect = () => {
-    if (selected.length > 0) onAnswer({ kind: "select", values: selected });
-  };
-  const toggle = (opt: string) => {
-    if (req.type !== "select") return;
-    if (!req.multi) {
-      onAnswer({ kind: "select", values: [opt] });
-      return;
-    }
-    setSelected((cur) => {
-      return cur.includes(opt) ? cur.filter((o) => o !== opt) : [...cur, opt];
-    });
-  };
-  const submitInput = () => {
-    if (trimmedText) onAnswer({ kind: "input", text: trimmedText });
-  };
-  const submitCustomSelect = () => {
-    if (trimmedText) onAnswer({ kind: "select", values: [trimmedText] });
-  };
-  const addCustomOption = () => {
-    const v = trimmedText;
-    if (!v) return;
-    setSelected((cur) => (cur.includes(v) ? cur : [...cur, v]));
-    setText("");
-  };
-  const handleImagePaste = (
-    event: ReactClipboardEvent<HTMLInputElement | HTMLTextAreaElement>,
-  ) => {
-    if (disabled) return;
-    if (!tauriAvailable() && !remoteRootPath) return;
-    const images = clipboardMediaFiles(event.clipboardData, true);
-    if (images.length === 0) return;
-    event.preventDefault();
-    const target = event.currentTarget;
-    const start = target.selectionStart ?? target.value.length;
-    const end = target.selectionEnd ?? target.value.length;
-    void Promise.allSettled(
-      images.map((file) =>
-        savePastedImageFile(file, workspaceCwd ?? "", remoteRootPath),
-      ),
-    ).then((results) => {
-      const paths = results
-        .filter(
-          (r): r is PromiseFulfilledResult<string> => r.status === "fulfilled",
-        )
-        .map((r) => r.value);
-      if (paths.length === 0) return;
-      const insertion = paths.join(" ");
-      setText((cur) => cur.slice(0, start) + insertion + cur.slice(end));
-    });
-  };
-
-  return (
-    <div className="flex w-full max-w-[min(1040px,100%)] flex-col gap-3 rounded-lg border border-border bg-panel/95 p-3 shadow-lg shadow-black/25">
-      <div className="flex items-start gap-2.5">
-        <span
-          aria-hidden="true"
-          className="mt-5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-accent text-bg shadow-sm shadow-accent/25"
-        >
-          <ShieldQuestionMark size={14} strokeWidth={2.4} />
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="mb-1 text-xs font-semibold leading-4 text-accent">
-            {t(locale, "interaction.title")}
-          </div>
-          <div className="whitespace-pre-wrap break-words text-sm font-semibold leading-relaxed text-fg">
-            {req.prompt}
-          </div>
-          {req.type === "select" && (
-            <div className="mt-1 text-xs leading-5 text-fg-faint">
-              {interactionOptionCountLabel(locale, req.options?.length ?? 0)}
-            </div>
-          )}
-          {active && (
-            <div className="mt-1 font-mono text-[10px] leading-4 text-fg-faint">
-              {t(locale, "interaction.waitingHint")}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {req.type === "select" && (
-        <div className="flex flex-col gap-2">
-          {req.multi && (
-            <span className="font-mono text-[10px] uppercase tracking-wider text-fg-faint">
-              {t(locale, "interaction.multiHint")}
-            </span>
-          )}
-          <div className="flex flex-col gap-1.5">
-            {req.options?.map((opt) => {
-              const on = selected.includes(opt);
-              const { title, detail } = splitInteractionOption(opt);
-              return (
-                <button
-                  key={opt}
-                  type="button"
-                  disabled={disabled}
-                  aria-pressed={on}
-                  onClick={() => toggle(opt)}
-                  className={cn(
-                    "group flex min-h-[54px] w-full items-start gap-3 rounded-md border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55",
-                    on
-                      ? "border-accent/70 bg-accent/10 text-fg"
-                      : "border-border bg-panel-2/70 text-fg hover:border-accent/45 hover:bg-bg",
-                  )}
-                >
-                  {req.multi && (
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors",
-                        on
-                          ? "border-accent bg-accent text-bg"
-                          : "border-fg-faint/60 bg-bg text-transparent group-hover:border-accent/70",
-                      )}
-                    >
-                      <Check size={12} strokeWidth={3} />
-                    </span>
-                  )}
-                  <span className="min-w-0 flex-1">
-                    <span className="block break-words text-sm font-medium leading-snug text-fg">
-                      {title}
-                    </span>
-                    {detail && (
-                      <span className="mt-0.5 block break-words text-xs leading-relaxed text-fg-faint">
-                        {detail}
-                      </span>
-                    )}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          {req.allowInput && (
-            <div className="flex flex-col gap-1.5">
-              <span className="font-mono text-[10px] uppercase tracking-wider text-fg-faint">
-                {t(locale, "interaction.customInputHint")}
-              </span>
-              <div className="flex gap-2">
-                <input
-                  value={text}
-                  disabled={disabled}
-                  onChange={(e) => setText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key !== "Enter" || e.shiftKey) return;
-                    e.preventDefault();
-                    if (req.multi) addCustomOption();
-                    else submitCustomSelect();
-                  }}
-                  onPaste={handleImagePaste}
-                  placeholder={t(locale, "interaction.customInputPlaceholder")}
-                  className="min-h-10 flex-1 rounded-md border border-border bg-bg px-2.5 py-1.5 text-sm text-fg outline-none transition-colors placeholder:text-fg-faint focus:border-accent focus:ring-1 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50"
-                />
-                {req.multi ? (
-                  <button
-                    type="button"
-                    disabled={disabled || !trimmedText}
-                    onClick={addCustomOption}
-                    className="min-h-10 shrink-0 rounded-md border border-border bg-panel-2 px-3 text-xs font-medium text-fg-dim transition-colors hover:border-accent/45 hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    {t(locale, "interaction.add")}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={disabled || !trimmedText}
-                    onClick={submitCustomSelect}
-                    className="min-h-10 shrink-0 rounded-md bg-fg px-3 text-xs font-medium text-bg transition-colors hover:bg-fg-dim disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    {t(locale, "interaction.submit")}
-                  </button>
-                )}
-              </div>
-              {req.multi &&
-                selected.some((s) => !req.options?.includes(s)) && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {selected
-                      .filter((s) => !req.options?.includes(s))
-                      .map((s) => (
-                        <span
-                          key={s}
-                          className="inline-flex items-center gap-1 rounded-full bg-accent/15 px-2 py-0.5 text-xs text-fg"
-                        >
-                          {s}
-                          <button
-                            type="button"
-                            disabled={disabled}
-                            onClick={() =>
-                              setSelected((cur) => cur.filter((o) => o !== s))
-                            }
-                            className="text-fg-faint hover:text-fg"
-                            aria-label={t(locale, "common.cancel")}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      ))}
-                  </div>
-                )}
-            </div>
-          )}
-          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-            {!disabled && (
-              <button
-                type="button"
-                onClick={onDismiss}
-                className="min-h-8 rounded-md bg-accent-3 px-3 text-xs font-medium text-bg transition-colors hover:bg-accent-3/85 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-3"
-                title={t(locale, "interaction.skipTitle")}
-              >
-                {t(locale, "common.cancel")}
-              </button>
-            )}
-            {!active && (
-              <span className="mr-auto font-mono text-[10px] text-fg-faint">
-                {t(locale, "interaction.ended")}
-              </span>
-            )}
-            {req.multi && (
-              <button
-                type="button"
-                disabled={disabled || !canSubmitSelect}
-                onClick={submitSelect}
-                className="min-h-8 rounded-md bg-fg px-3 text-xs font-medium text-bg transition-colors hover:bg-fg-dim disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                {t(locale, "interaction.submit")}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {req.type === "input" && (
-        <div className="flex flex-col gap-2">
-          {req.multiline ? (
-            <textarea
-              value={text}
-              disabled={disabled}
-              onChange={(e) => setText(e.target.value)}
-              onPaste={handleImagePaste}
-              placeholder={
-                req.placeholder ?? t(locale, "interaction.inputPlaceholder")
-              }
-              rows={3}
-              className="min-h-[92px] resize-none rounded-md border border-border bg-bg p-2.5 text-sm text-fg outline-none transition-colors placeholder:text-fg-faint focus:border-accent focus:ring-1 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50"
-            />
-          ) : (
-            <input
-              value={text}
-              disabled={disabled}
-              onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && text.trim()) {
-                  e.preventDefault();
-                  submitInput();
-                }
-              }}
-              onPaste={handleImagePaste}
-              placeholder={
-                req.placeholder ?? t(locale, "interaction.inputPlaceholder")
-              }
-              className="min-h-10 rounded-md border border-border bg-bg px-2.5 py-1.5 text-sm text-fg outline-none transition-colors placeholder:text-fg-faint focus:border-accent focus:ring-1 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50"
-            />
-          )}
-          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-            {!disabled && (
-              <button
-                type="button"
-                onClick={onDismiss}
-                className="min-h-8 rounded-md border border-transparent px-2.5 text-xs text-fg-faint transition-colors hover:border-border hover:bg-panel-2 hover:text-fg-dim focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-                title={t(locale, "interaction.skipTitle")}
-              >
-                {t(locale, "interaction.skip")}
-              </button>
-            )}
-            {!active && (
-              <span className="mr-auto font-mono text-[10px] text-fg-faint">
-                {t(locale, "interaction.ended")}
-              </span>
-            )}
-            <button
-              type="button"
-              disabled={disabled || !trimmedText}
-              onClick={submitInput}
-              className="min-h-8 rounded-md bg-fg px-3 text-xs font-medium text-bg transition-colors hover:bg-fg-dim disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {t(locale, "interaction.submit")}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {req.type === "confirm" && (
-        <div className="flex flex-col gap-2">
-          <div className="rounded-md border border-border bg-panel-2 px-3 py-2 text-xs leading-relaxed text-fg-faint">
-            {t(locale, "interaction.confirmHint")}
-          </div>
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            {!disabled && (
-              <button
-                type="button"
-                onClick={onDismiss}
-                className="min-h-8 rounded-md border border-transparent px-2.5 text-xs text-fg-faint transition-colors hover:border-border hover:bg-panel-2 hover:text-fg-dim focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-                title={t(locale, "interaction.skipTitle")}
-              >
-                {t(locale, "interaction.skip")}
-              </button>
-            )}
-            {!active && (
-              <span className="mr-auto font-mono text-[10px] text-fg-faint">
-                {t(locale, "interaction.ended")}
-              </span>
-            )}
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => onAnswer({ kind: "confirm", confirmed: false })}
-              className="min-h-8 rounded-md border border-border bg-panel-2 px-3 text-xs text-fg-dim transition-colors hover:border-accent-3/60 hover:text-accent-3 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {req.cancelLabel ?? t(locale, "common.cancel")}
-            </button>
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => onAnswer({ kind: "confirm", confirmed: true })}
-              className="min-h-8 rounded-md bg-fg px-3 text-xs font-medium text-bg transition-colors hover:bg-fg-dim disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {req.confirmLabel ?? t(locale, "interaction.confirm")}
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
 }
 
 /**
@@ -3825,6 +3371,37 @@ export default function AIDock({
           )
         ? agyLegacyOverride.effort
         : THINKING_LEVEL_DEFAULT_ID;
+  const fastModeSourceFor = useCallback((modelId: string) => {
+    const provider = selectedDefaultProvider?.provider;
+    const model =
+      modelId === modelSelectValue
+        ? runSelection.modelOverride ??
+          (provider
+            ? providerDisplayModel(runSelection.modelClass, provider)
+            : runSelection.modelClass)
+        : modelId === "default" && provider
+          ? providerDisplayModel("default", provider)
+          : modelId;
+    const transport =
+      provider?.transport === "direct"
+        ? provider.kind === "anthropic"
+          ? "anthropic"
+          : "openai-compatible"
+        : "cli";
+    return {
+      adapter: selectedAdapter,
+      transport,
+      model,
+      fastModeModels: runSelection.fastModeModels,
+    };
+  }, [
+    modelSelectValue,
+    runSelection.modelOverride,
+    runSelection.modelClass,
+    runSelection.fastModeModels,
+    selectedAdapter,
+    selectedDefaultProvider,
+  ]);
   const getModelThinkingOptions = useCallback((modelId: string): SelectOption[] => {
     const ui = getThinkingUi(modelId);
     if (!thinkingLevelsEnabled || ui.options.length === 0) return [];
@@ -4049,6 +3626,12 @@ export default function AIDock({
       setSessionRunSelection,
     ],
   );
+  const onFastToggle = useCallback((modelId: string, on: boolean) => {
+    setSessionRunSelection({
+      ...runSelection,
+      fastModeModels: toggleFastModeModel(runSelection.fastModeModels, modelId, on),
+    });
+  }, [runSelection, setSessionRunSelection]);
   // 配额面板（ProviderUsage）发现 Gemini 额度见底、Claude 额度充足时广播
   // 「切换到 Claude 模型」；仅当前渠道确实是 Google 账号时响应，避免误伤。
   useEffect(() => {
@@ -8952,11 +8535,9 @@ export default function AIDock({
                         />
                       )}
                       {m.interaction ? (
-                        <InteractionWidget
+                        <InteractionCard
                           message={m}
                           locale={locale}
-                          workspaceCwd={workspaceCwd}
-                          remoteRootPath={activeRemoteWorkspaceRoot}
                           active={
                             (m.interactionStatus ?? "pending") === "pending" &&
                             (!!m.appAction ||
@@ -8970,6 +8551,27 @@ export default function AIDock({
                           onDismiss={() => handleInteractionDismiss(m)}
                           onDraftChange={(draft) =>
                             setInteractionDraft(m.id, draft)
+                          }
+                          onPasteImages={
+                            tauriAvailable() || activeRemoteWorkspaceRoot
+                              ? async (files) => {
+                                  const results = await Promise.allSettled(
+                                    files.map((file) =>
+                                      savePastedImageFile(
+                                        file,
+                                        workspaceCwd ?? "",
+                                        activeRemoteWorkspaceRoot,
+                                      ),
+                                    ),
+                                  );
+                                  return results
+                                    .filter(
+                                      (r): r is PromiseFulfilledResult<string> =>
+                                        r.status === "fulfilled",
+                                    )
+                                    .map((r) => r.value);
+                                }
+                              : undefined
                           }
                         />
                       ) : editingHistoryMessage ? (
@@ -10182,6 +9784,10 @@ export default function AIDock({
                   subValue={!generationMode ? thinkingValue : undefined}
                   subTitle={!generationMode ? t(locale, "dock.thinkingTitle") : undefined}
                   onSubChange={!generationMode ? onModelChange : undefined}
+                  supportsFast={!generationMode ? (id) => fastModeWire(fastModeSourceFor(id)) !== null : undefined}
+                  fastOn={!generationMode ? (id) => fastModeIsOn(runSelection.fastModeModels, fastModeSourceFor(id).model) : undefined}
+                  onFastToggle={!generationMode ? onFastToggle : undefined}
+                  triggerFast={!generationMode && fastModeWire(fastModeSourceFor(modelSelectValue)) !== null && fastModeIsOn(runSelection.fastModeModels, fastModeSourceFor(modelSelectValue).model)}
                   triggerSuffix={!generationMode && thinkingLevelsEnabled && thinkingUi.options.length > 0
                     ? thinkingValue === THINKING_LEVEL_DEFAULT_ID
                       ? t(locale, "dock.thinkingDefault")

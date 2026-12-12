@@ -75,9 +75,10 @@ import type { ScheduledTaskConfig, Session } from '@/store/types';
 import {
   MAX_SESSION_TREE_DEPTH,
   buildSessionForest,
-  flattenSessionForest,
   pruneSessionForest,
+  sessionSubtreeSortTimestamps,
   type SessionForestNode,
+  type SessionForestRow,
 } from '@/store/sessionForest';
 import {
   DEFAULT_WORKSPACE_ID,
@@ -140,6 +141,25 @@ function formatTime(ts: number): string {
 
 const WORKFLOW_HISTORY_PAGE_SIZE = 10;
 const WORKSPACE_HEADER_VISIBLE_PATHS = 2;
+/**
+ * A topic with more children than this shows only a preview plus an overflow
+ * toggle; the full list is one click away but no longer floods the rail.
+ */
+const TOPIC_CHILD_PREVIEW_COUNT = 10;
+
+/**
+ * A rendered tree line: either a real session row or the overflow toggle
+ * pinned under an over-long child list.
+ */
+type TopicTreeRow =
+  | { kind: 'session'; row: SessionForestRow }
+  | {
+      kind: 'childOverflow';
+      parentId: string;
+      depth: number;
+      hiddenCount: number;
+      expanded: boolean;
+    };
 const MAX_SESSION_RENAME_LENGTH = 80;
 const SESSION_VIEW_STORAGE_KEY = 'ultragamestudio.sidebarSessionView.v1';
 
@@ -176,7 +196,10 @@ function sortHistorySessions(
   workspaceId: string | null,
   liveState: Parameters<typeof sessionLiveStatus>[1],
   draftSessionKeys: ReadonlySet<string>,
+  sortTimestamps?: ReadonlyMap<string, number>,
 ): Session[] {
+  const timestampOf = (session: Session): number =>
+    sortTimestamps?.get(session.id) ?? sessionSortTimestamp(session);
   const liveRanks = new Map(
     sessions.map((session) => [
       session.id,
@@ -199,7 +222,7 @@ function sortHistorySessions(
     if (pinDiff !== 0) return pinDiff;
     const draftDiff = (draftRanks.get(a.id) ?? 1) - (draftRanks.get(b.id) ?? 1);
     if (draftDiff !== 0) return draftDiff;
-    return sessionSortTimestamp(b) - sessionSortTimestamp(a) || a.id.localeCompare(b.id);
+    return timestampOf(b) - timestampOf(a) || a.id.localeCompare(b.id);
   });
 }
 
@@ -346,25 +369,55 @@ function historySessionLightStyle(sessionKeyId: string): CSSProperties {
   } as CSSProperties;
 }
 
-function historySessionRowClassName(active: boolean, status: StatusTone | null): string {
+function historySessionRowClassName(
+  active: boolean,
+  status: StatusTone | null,
+  descendantLive = false,
+): string {
+  const selfLive = status === 'running' || status === 'thinking';
   return cn(
     'ugs-sidebar-session group flex h-[30px] w-full min-w-0 items-center gap-1.5 rounded px-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/60',
     active
       ? 'ugs-sidebar-session--selected bg-panel-2 text-fg'
       : 'bg-transparent text-fg-dim hover:bg-panel-2/45 hover:text-fg',
-    (status === 'running' || status === 'thinking') && 'ugs-sidebar-session--live',
+    selfLive && 'ugs-sidebar-session--live',
+    descendantLive && !selfLive && 'ugs-sidebar-session--descendant-live',
     'disabled:cursor-not-allowed disabled:opacity-50',
   );
 }
 
-function historySessionEditRowClassName(active: boolean, status: StatusTone | null): string {
+function historySessionEditRowClassName(
+  active: boolean,
+  status: StatusTone | null,
+  descendantLive = false,
+): string {
+  const selfLive = status === 'running' || status === 'thinking';
   return cn(
     'ugs-sidebar-session ugs-sidebar-session--editing group flex w-full flex-col items-start gap-1 rounded-md px-3 py-2 text-left transition-colors',
     active
       ? 'ugs-sidebar-session--selected bg-panel-2 text-fg'
       : 'bg-transparent text-fg-dim hover:bg-panel-2/45 hover:text-fg',
-    (status === 'running' || status === 'thinking') && 'ugs-sidebar-session--live',
+    selfLive && 'ugs-sidebar-session--live',
+    descendantLive && !selfLive && 'ugs-sidebar-session--descendant-live',
   );
+}
+
+/** Live descendants (running or AI-editing) anywhere below this topic node. */
+function liveDescendantCount(
+  node: SessionForestNode,
+  workspaceId: string | null,
+  liveState: Parameters<typeof sessionLiveStatus>[1],
+): number {
+  let count = 0;
+  for (const child of node.children) {
+    const status = sessionLiveStatus(
+      { workspaceId, sessionId: child.session.id },
+      liveState,
+    );
+    if (status === 'running' || status === 'aiEditing') count += 1;
+    count += liveDescendantCount(child, workspaceId, liveState);
+  }
+  return count;
 }
 
 function HistorySessionContent({
@@ -374,6 +427,7 @@ function HistorySessionContent({
   percent,
   locale,
   childCount = 0,
+  liveChildCount = 0,
   originLabel,
 }: {
   session: Session;
@@ -382,6 +436,8 @@ function HistorySessionContent({
   percent?: number | null;
   locale: Locale;
   childCount?: number;
+  /** Live descendants (running / AI-editing); shown as live/total on the badge. */
+  liveChildCount?: number;
   originLabel?: string;
 }) {
   const timestamp = session.updatedAt ?? session.createdAt;
@@ -424,10 +480,20 @@ function HistorySessionContent({
       <SessionTitle title={session.title} />
       {childCount > 0 ? (
         <span
-          className="shrink-0 rounded bg-panel-2 px-1 text-[11px] leading-4 tabular-nums text-fg-faint"
-          title={t(locale, 'sidebar.topicChildBadge')}
+          className={cn(
+            'shrink-0 rounded bg-panel-2 px-1 text-[11px] leading-4 tabular-nums',
+            liveChildCount > 0 ? 'text-status-running' : 'text-fg-faint',
+          )}
+          title={
+            liveChildCount > 0
+              ? tArgs(locale, 'sidebar.topicChildLiveBadge', {
+                  running: liveChildCount,
+                  total: childCount,
+                })
+              : t(locale, 'sidebar.topicChildBadge')
+          }
         >
-          {childCount}
+          {liveChildCount > 0 ? `${liveChildCount}/${childCount}` : childCount}
         </span>
       ) : null}
       {progress != null ? (
@@ -541,6 +607,9 @@ export default function Sidebar({
   const [sessionViewMode, setSessionViewMode] =
     useState<SessionViewMode>(readSessionViewMode);
   const [collapsedTopics, setCollapsedTopics] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [expandedChildLists, setExpandedChildLists] = useState<Set<string>>(
     () => new Set(),
   );
   const [flatLimit, setFlatLimit] = useState(WORKFLOW_HISTORY_PAGE_SIZE);
@@ -996,6 +1065,15 @@ export default function Sidebar({
     });
   }, []);
 
+  const toggleChildListExpanded = useCallback((sessionId: string) => {
+    setExpandedChildLists((prev) => {
+      const next = new Set(prev);
+      if (next.has(sessionId)) next.delete(sessionId);
+      else next.add(sessionId);
+      return next;
+    });
+  }, []);
+
   const toggleSessionViewMode = useCallback(() => {
     setSessionViewMode((mode) => (mode === 'tree' ? 'flat' : 'tree'));
   }, []);
@@ -1440,11 +1518,15 @@ export default function Sidebar({
     () =>
       scopedWorkspaces
         .map((workspace) => {
+          const treeSessions = sessionTree[workspace.id] ?? [];
+          // A topic ranks by the newest activity anywhere in its subtree, so a
+          // parent whose child was touched today floats above stale topics.
           const tabSessions = sortHistorySessions(
-            sessionTree[workspace.id] ?? [],
+            treeSessions,
             workspace.id,
             sidebarLiveState,
             draftSessionKeys,
+            sessionSubtreeSortTimestamps(treeSessions, sessionSortTimestamp),
           );
           // Build before filtering: pruning keeps the ancestor chain of a
           // matching child, which a pre-filtered list could no longer supply.
@@ -1561,6 +1643,7 @@ export default function Sidebar({
     depth,
     siblingSessions,
     childCount,
+    liveChildCount,
     hasChildren,
     collapsed,
     allowDerive,
@@ -1570,6 +1653,7 @@ export default function Sidebar({
     depth: number;
     siblingSessions: Session[];
     childCount: number;
+    liveChildCount: number;
     hasChildren: boolean;
     collapsed: boolean;
     allowDerive: boolean;
@@ -1660,7 +1744,11 @@ export default function Sidebar({
             {isRenaming ? (
               <div
                 onContextMenu={openContextMenu}
-                className={historySessionEditRowClassName(active, status)}
+                className={historySessionEditRowClassName(
+                  active,
+                  status,
+                  liveChildCount > 0,
+                )}
                 style={historySessionLightStyle(sessionKeyId)}
               >
                 <span className="grid w-full grid-cols-[minmax(0,1fr)_var(--ugs-status-slot-size)] items-center gap-1.5">
@@ -1733,7 +1821,11 @@ export default function Sidebar({
                   selectSession(session.id, workspaceId ?? undefined);
                 }}
                 onContextMenu={openContextMenu}
-                className={historySessionRowClassName(active, status)}
+                className={historySessionRowClassName(
+                  active,
+                  status,
+                  liveChildCount > 0,
+                )}
                 style={historySessionLightStyle(sessionKeyId)}
               >
                 <HistorySessionContent
@@ -1743,6 +1835,7 @@ export default function Sidebar({
                   percent={runProgress?.percent}
                   locale={locale}
                   childCount={childCount}
+                  liveChildCount={liveChildCount}
                   originLabel={originLabel}
                 />
               </button>
@@ -1767,24 +1860,111 @@ export default function Sidebar({
     );
   }
 
+  /**
+   * The overflow toggle under an over-long child list. Deliberately smaller
+   * and greyer than the topic chevron: it only paginates siblings, it does
+   * not collapse the subtree, so it must read as a secondary control.
+   */
+  function renderChildOverflowRow({
+    parentId,
+    depth,
+    hiddenCount,
+    expanded,
+  }: {
+    parentId: string;
+    depth: number;
+    hiddenCount: number;
+    expanded: boolean;
+  }) {
+    const label = expanded
+      ? t(locale, 'sidebar.collapseChildList')
+      : tArgs(locale, 'sidebar.expandChildList', { count: hiddenCount });
+    return (
+      <li key={`child-overflow:${parentId}`} className="min-w-0">
+        <div
+          className={cn(
+            'flex min-w-0 items-center',
+            depth > 0 && 'border-l border-border-soft pl-1',
+          )}
+          style={depth > 0 ? { marginLeft: (depth - 1) * 14 } : undefined}
+        >
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={label}
+            title={label}
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleChildListExpanded(parentId);
+            }}
+            className="ugs-control flex h-5 min-w-0 flex-1 items-center gap-1 rounded px-1 text-[11px] text-fg-faint opacity-70 transition-opacity hover:text-fg-dim hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/60"
+          >
+            {expanded ? (
+              <ChevronDown size={9} aria-hidden="true" className="shrink-0" />
+            ) : (
+              <ChevronRight size={9} aria-hidden="true" className="shrink-0" />
+            )}
+            <span className="truncate">{label}</span>
+          </button>
+        </div>
+      </li>
+    );
+  }
+
   function renderForestRows(
     roots: SessionForestNode[],
     workspaceId: string | null,
     siblingSessions: Session[],
   ) {
+    const flattenWithOverflow = (root: SessionForestNode): TopicTreeRow[] => {
+      const rows: TopicTreeRow[] = [];
+      const visit = (node: SessionForestNode) => {
+        const hasChildren = node.children.length > 0;
+        const collapsed = hasChildren && isTopicCollapsed(node.session.id);
+        rows.push({ kind: 'session', row: { node, hasChildren, collapsed } });
+        if (collapsed) return;
+        const overflowed =
+          node.children.length > TOPIC_CHILD_PREVIEW_COUNT &&
+          !expandedChildLists.has(node.session.id);
+        const visibleChildren = overflowed
+          ? node.children.slice(0, TOPIC_CHILD_PREVIEW_COUNT)
+          : node.children;
+        for (const child of visibleChildren) visit(child);
+        if (node.children.length > TOPIC_CHILD_PREVIEW_COUNT) {
+          rows.push({
+            kind: 'childOverflow',
+            parentId: node.session.id,
+            depth: node.depth + 1,
+            hiddenCount: node.children.length - TOPIC_CHILD_PREVIEW_COUNT,
+            expanded: !overflowed,
+          });
+        }
+      };
+      visit(root);
+      return rows;
+    };
     return roots.flatMap((root) =>
-      flattenSessionForest([root], isTopicCollapsed).map((row) =>
-        renderSessionRow({
+      flattenWithOverflow(root).map((item) => {
+        if (item.kind === 'childOverflow') {
+          return renderChildOverflowRow(item);
+        }
+        const row = item.row;
+        return renderSessionRow({
           session: row.node.session,
           workspaceId,
           depth: row.node.depth,
           siblingSessions,
           childCount: row.node.children.length,
+          liveChildCount: liveDescendantCount(
+            row.node,
+            workspaceId,
+            sidebarLiveState,
+          ),
           hasChildren: row.hasChildren,
           collapsed: row.collapsed,
           allowDerive: row.node.depth < MAX_SESSION_TREE_DEPTH,
-        }),
-      ),
+        });
+      }),
     );
   }
 
@@ -1848,13 +2028,17 @@ export default function Sidebar({
     edge: 'right',
   });
   const historyScrollRef = useAutoHideScroll<HTMLDivElement>();
+  const flatPageTotal =
+    sessionViewMode === 'tree'
+      ? filteredFlatForest.length
+      : filteredFlatSessions.length;
   const showFlatCollapse =
     !isSearching &&
     flatLimit > WORKFLOW_HISTORY_PAGE_SIZE &&
-    Math.min(flatLimit, filteredFlatSessions.length) >
+    Math.min(flatLimit, flatPageTotal) >
       WORKFLOW_HISTORY_PAGE_SIZE;
   const showFlatLoadMore =
-    !isSearching && filteredFlatSessions.length > flatLimit;
+    !isSearching && flatPageTotal > flatLimit;
 
   return (
     <aside
@@ -2088,13 +2272,15 @@ export default function Sidebar({
                 const visibleList = isSearching
                   ? list
                   : list.slice(0, currentLimit);
+                const workspacePageTotal =
+                  sessionViewMode === 'tree' ? forest.length : list.length;
                 const showWorkspaceCollapse =
                   !isSearching &&
                   currentLimit > WORKFLOW_HISTORY_PAGE_SIZE &&
-                  Math.min(currentLimit, forest.length) >
+                  Math.min(currentLimit, workspacePageTotal) >
                     WORKFLOW_HISTORY_PAGE_SIZE;
                 const showWorkspaceLoadMore =
-                  !isSearching && forest.length > currentLimit;
+                  !isSearching && workspacePageTotal > currentLimit;
                 const workspaceActive = workspace.id === activeWorkspaceId;
                 const isRemoteWorkspace = isRemoteWorkspacePath(workspace.path);
                 const remoteConnectionState = isRemoteWorkspace
@@ -2241,6 +2427,7 @@ export default function Sidebar({
                                 depth: 0,
                                 siblingSessions: fullList,
                                 childCount: 0,
+                                liveChildCount: 0,
                                 hasChildren: false,
                                 collapsed: false,
                                 allowDerive: false,
@@ -2248,12 +2435,12 @@ export default function Sidebar({
                             )}
                         {(showWorkspaceCollapse ||
                           showWorkspaceLoadMore) && (
-                            <li className="flex gap-1 px-2 py-1">
+                            <li className="flex items-center gap-1 px-2 py-1">
                               {showWorkspaceCollapse && (
                                 <button
                                   type="button"
                                   onClick={() => collapseWorkspace(workspace.id)}
-                                  className="flex-1 rounded-md px-2 py-1.5 text-center text-sm text-fg-dim transition-colors hover:bg-border-soft hover:text-fg"
+                                  className="flex-1 whitespace-nowrap rounded-md px-2 py-1.5 text-center text-sm text-fg-dim transition-colors hover:bg-border-soft hover:text-fg"
                                 >
                                   {t(locale, 'sidebar.collapse')}
                                 </button>
@@ -2262,7 +2449,7 @@ export default function Sidebar({
                                 <button
                                   type="button"
                                   onClick={() => loadMoreWorkspace(workspace.id)}
-                                  className="flex-1 rounded-md px-2 py-1.5 text-center text-sm text-fg-dim transition-colors hover:bg-border-soft hover:text-fg"
+                                  className="flex-1 whitespace-nowrap rounded-md px-2 py-1.5 text-center text-sm text-fg-dim transition-colors hover:bg-border-soft hover:text-fg"
                                 >
                                   {t(locale, 'sidebar.loadMore')}
                                 </button>
@@ -2294,18 +2481,19 @@ export default function Sidebar({
                         depth: 0,
                         siblingSessions: sessions,
                         childCount: 0,
+                        liveChildCount: 0,
                         hasChildren: false,
                         collapsed: false,
                         allowDerive: false,
                       }),
                     )}
               {(showFlatCollapse || showFlatLoadMore) && (
-                <li className="flex gap-1 px-2 py-1">
+                <li className="flex items-center gap-1 px-2 py-1">
                   {showFlatCollapse && (
                     <button
                       type="button"
                       onClick={collapseFlat}
-                      className="flex-1 rounded-md px-2 py-1.5 text-center text-sm text-fg-dim transition-colors hover:bg-border-soft hover:text-fg"
+                      className="flex-1 whitespace-nowrap rounded-md px-2 py-1.5 text-center text-sm text-fg-dim transition-colors hover:bg-border-soft hover:text-fg"
                     >
                       {t(locale, 'sidebar.collapse')}
                     </button>
@@ -2314,7 +2502,7 @@ export default function Sidebar({
                     <button
                       type="button"
                       onClick={loadMoreFlat}
-                      className="flex-1 rounded-md px-2 py-1.5 text-center text-sm text-fg-dim transition-colors hover:bg-border-soft hover:text-fg"
+                      className="flex-1 whitespace-nowrap rounded-md px-2 py-1.5 text-center text-sm text-fg-dim transition-colors hover:bg-border-soft hover:text-fg"
                     >
                       {t(locale, 'sidebar.loadMore')}
                     </button>

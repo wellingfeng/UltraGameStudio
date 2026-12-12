@@ -1,4 +1,5 @@
 import type { GatewayTextRequest } from '../types';
+import { fastModeHttpBody } from '@/lib/fastMode';
 import { thinkingPlanForRequest } from '../thinkingPlan';
 import {
   mergeUsageReports,
@@ -71,12 +72,19 @@ function openAICompatibleBody(
   // 用 `thinking: {type: disabled}`，由族表的 offBody 给出）。档位拼写与开关
   // 字段全部来自 `thinkingLevels`，这里只做合并。
   const plan = thinkingPlanForRequest(request);
+  const fast = fastModeHttpBody({
+    adapter: request.route.adapter,
+    transport: request.route.transport,
+    model,
+    fastModeModels: request.route.selection.fastModeModels,
+  });
   return {
     model,
     stream: true,
     ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
     max_tokens: request.maxTokens ?? 4096,
     ...(plan?.openaiBody ?? {}),
+    ...(fast ?? {}),
     messages: [
       { role: 'system', content: request.system },
       { role: 'user', content: openAICompatibleUserContent(request) },

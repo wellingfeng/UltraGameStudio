@@ -76,7 +76,7 @@ function TaskResults({ entry, locale, previewContainerRef }: { entry: ScheduledS
         {message.role === 'assistant' && <MessageArtifacts text={message.text} cwd={messageCwd} onOpenFile={onOpenFile} />}
       </article>;
     })}</div>
-    <FilePreviewDrawer refData={preview?.ref ?? null} cwd={preview?.cwd} overlayContainerRef={previewContainerRef} onClose={() => setPreview(null)} />
+    <FilePreviewDrawer refData={preview?.ref ?? null} cwd={preview?.cwd} overlayContainerRef={previewContainerRef} expandToMain onClose={() => setPreview(null)} />
   </section>;
 }
 

@@ -297,6 +297,35 @@ describe('completeOpenAICompatible', () => {
     expect(body.thinking).toBeUndefined();
   });
 
+  it('sends service_tier fast only when that model supports it and the switch is on', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => mockOpenAIStream('ok'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await completeOpenAICompatible({
+      route: {
+        selection: {
+          adapter: 'codex',
+          modelClass: 'gpt-6.2-sol',
+          fastModeModels: ['gpt-6.2-sol'],
+        },
+        adapter: 'codex',
+        modelClass: 'gpt-6.2-sol',
+        model: 'gpt-6.2-sol',
+        transport: 'openai-compatible',
+        mode: 'direct',
+        apiKey: 'test-key',
+        baseUrl: 'https://api.openai.com/v1',
+        label: 'OpenAI',
+        source: 'global',
+      },
+      system: 's',
+      userContent: 'hello',
+    });
+
+    const body = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body)) as Record<string, unknown>;
+    expect(body.service_tier).toBe('fast');
+  });
+
   it('maps "thinking off" to the family-specific disabled field', async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => mockOpenAIStream('ok'));
     vi.stubGlobal('fetch', fetchMock);

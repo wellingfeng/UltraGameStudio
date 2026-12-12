@@ -4,10 +4,12 @@ import {
   type MouseEvent as ReactMouseEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Box,
@@ -299,6 +301,38 @@ function projectRightPanelVisible(): boolean {
     return window.matchMedia('(min-width: 1024px)').matches;
   }
   return window.innerWidth >= 1024;
+}
+
+function findSessionChatOverlayHost(): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  const surface = document.querySelector<HTMLElement>('[data-ugs-chat-surface]');
+  if (!surface) return null;
+  return surface.querySelector('aside.ugs-preview-chat:not([hidden])') ? surface : null;
+}
+
+function useSessionChatOverlayHost(active: boolean): HTMLElement | null {
+  const [host, setHost] = useState<HTMLElement | null>(() =>
+    active ? findSessionChatOverlayHost() : null,
+  );
+  useLayoutEffect(() => {
+    if (!active) {
+      setHost(null);
+      return;
+    }
+    const update = () => setHost(findSessionChatOverlayHost());
+    update();
+    const surface = document.querySelector<HTMLElement>('[data-ugs-chat-surface]');
+    if (!surface || typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(update);
+    observer.observe(surface, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['hidden'],
+    });
+    return () => observer.disconnect();
+  }, [active]);
+  return active ? host : null;
 }
 
 function directoryKey(path: string): string {
@@ -2162,6 +2196,51 @@ export default function ProjectFileTree() {
   const MAX_VISIBLE_FOLDERS = 3;
   const folderBarMaxHeight = FOLDER_ROW_HEIGHT * MAX_VISIBLE_FOLDERS;
   const previewPanelOpen = Boolean(previewRef || teamDetailsPreview);
+  const sessionChatOverlayHost = useSessionChatOverlayHost(
+    Boolean(previewRef && !teamDetailsPreview),
+  );
+  const closeEmbeddedPreview = () => {
+    setPanelOpen(panelLocked);
+    setPreviewRef(null);
+    setTeamDetailsPreview(null);
+    setPreviewDiffEnabled(false);
+  };
+
+  // 已打开随手聊时，侧边文件预览改用右侧浮层盖在随手聊与信息流之上，避免挤压随手聊到中间。
+  if (panelOpen && previewRef && !teamDetailsPreview && sessionChatOverlayHost) {
+    return createPortal(
+      <aside
+        ref={panelRef}
+        id="ugs-project-file-panel"
+        data-ugs-project-file-panel="true"
+        data-ugs-file-preview-overlay="surface"
+        className="absolute inset-y-0 right-0 z-40 flex h-full max-w-full flex-col border-l border-border bg-panel shadow-[-20px_0_40px_rgb(0_0_0_/_45%)]"
+        style={{ width }}
+      >
+        <div
+          onMouseDown={onResizeStart}
+          title={t(locale, 'common.resizeWidth')}
+          data-file-preview-ignore-outside-pointer="true"
+          className="group absolute -left-1 bottom-0 top-0 z-20 flex w-2 cursor-col-resize items-center justify-center"
+        >
+          <div className="h-full w-0.5 bg-transparent transition-colors group-hover:bg-accent/40" />
+        </div>
+        <FilePreviewDrawer
+          refData={previewRef}
+          cwd={previewCwd}
+          previewFile={previewProjectFile}
+          diffEnabled={
+            previewDiffEnabled &&
+            Boolean(previewCwd && !isRemoteWorkspacePath(previewCwd))
+          }
+          canOpenExternally={!previewCwd || !isRemoteWorkspacePath(previewCwd)}
+          variant="embedded"
+          onClose={closeEmbeddedPreview}
+        />
+      </aside>,
+      sessionChatOverlayHost,
+    );
+  }
 
   if (!panelOpen) return null;
 
@@ -2208,12 +2287,7 @@ export default function ProjectFileTree() {
             }
             canOpenExternally={!previewCwd || !isRemoteWorkspacePath(previewCwd)}
             variant="embedded"
-            onClose={() => {
-              setPanelOpen(panelLocked);
-              setPreviewRef(null);
-              setTeamDetailsPreview(null);
-              setPreviewDiffEnabled(false);
-            }}
+            onClose={closeEmbeddedPreview}
           />
         ) : (
           <>
