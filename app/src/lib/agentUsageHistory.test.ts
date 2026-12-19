@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendAgentUsage, localDayKey, migrateAgentUsageHistory, readAgentUsageHistory, recentDayKeys, subscribeAgentUsageHistory } from './agentUsageHistory';
+import { appendAgentUsage, localDayKey, migrateAgentUsageHistory, modelUsageCounts, readAgentUsageHistory, recentDayKeys, sortByModelUsage, subscribeAgentUsageHistory } from './agentUsageHistory';
 import { recordModelUsageForRoute, usageReportFromCliUsage } from './usageMeter';
 
 const key = 'ugs_agent_usage_history_v1';
@@ -28,6 +28,29 @@ describe('Agent usage history', () => {
     expect(readAgentUsageHistory()).toHaveLength(1);
     expect(JSON.parse(localStorage.getItem(key)!)).toHaveLength(1);
     expect(recentDayKeys()[6]).toBe('2026-11-05');
+  });
+
+  it('counts calls per model over the retained days', () => {
+    appendAgentUsage({ ...row(new Date(2026, 9, 1).getTime()), model: '过期模型' });
+    appendAgentUsage({ ...row(now), model: 'gpt-6.2-sol' });
+    appendAgentUsage({ ...row(now), model: 'GPT-6.2-SOL' });
+    appendAgentUsage({ ...row(now), model: 'claude-haiku-4.5' });
+    const counts = modelUsageCounts();
+    expect(counts.get('gpt-6.2-sol')).toBe(2);
+    expect(counts.get('claude-haiku-4.5')).toBe(1);
+    expect(counts.has('过期模型')).toBe(false);
+  });
+
+  it('sorts options by usage frequency and keeps original order on ties', () => {
+    appendAgentUsage({ ...row(now), model: 'b-model' });
+    appendAgentUsage({ ...row(now), model: 'b-model' });
+    appendAgentUsage({ ...row(now), model: 'c-model' });
+    const input = [{ id: 'a-model' }, { id: 'b-model' }, { id: 'c-model' }, { id: 'd-model' }];
+    expect(sortByModelUsage(input, (option) => option.id).map((option) => option.id))
+      .toEqual(['b-model', 'c-model', 'a-model', 'd-model']);
+    localStorage.clear();
+    expect(sortByModelUsage(input, (option) => option.id).map((option) => option.id))
+      .toEqual(['a-model', 'b-model', 'c-model', 'd-model']);
   });
 
   it('recovers one last call per existing session only once without changing session totals', () => {

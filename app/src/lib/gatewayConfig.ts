@@ -284,11 +284,24 @@ function normalizeSelection(value: unknown): GatewaySelection | null {
     typeof raw.thinkingLevel === 'string' && raw.thinkingLevel.trim()
       ? raw.thinkingLevel.trim()
       : undefined;
+  // 快速模式名单必须与 resolver.normalizeGatewaySelection 同样保留，
+  // 否则全局默认选择里的 Fast 状态读回时丢失，新会话无法继承。
+  const fastModeModels = Array.isArray(raw.fastModeModels)
+    ? [
+        ...new Set(
+          raw.fastModeModels
+            .filter((id): id is string => typeof id === 'string')
+            .map((id) => id.trim())
+            .filter(Boolean),
+        ),
+      ]
+    : [];
   return {
     adapter: normalizeAdapter(raw.adapter),
     modelClass,
     ...(modelOverride ? { modelOverride } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(fastModeModels.length > 0 ? { fastModeModels } : {}),
     ...(systemDefault ? { systemDefault: true } : {}),
     ...(systemDefault
       ? {}

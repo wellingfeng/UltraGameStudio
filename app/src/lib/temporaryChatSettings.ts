@@ -153,7 +153,13 @@ export function temporaryChatThinking(source: ReturnType<typeof temporaryChatThi
     if (thinking?.type === 'disabled') return { type: 'anthropicDisabled' };
   }
   const effort = plan.openaiBody?.reasoning_effort;
-  if (source.nativeGemini && (typeof effort !== 'string' || !/^(minimal|low|medium|high)$/i.test(effort))) return undefined;
+  if (source.nativeGemini) {
+    if (typeof effort === 'string' && /^(minimal|low|medium|high)$/i.test(effort)) {
+      return { type: 'openaiEffort', effort };
+    }
+    if (plan.openaiBody?.thinking) return { type: 'openaiDisabled' };
+    return undefined;
+  }
   if (typeof effort === 'string' && /^[a-z0-9_-]{1,64}$/i.test(effort)) return { type: 'openaiEffort', effort };
   if (plan.openaiBody?.thinking) return { type: 'openaiDisabled' };
   return undefined;

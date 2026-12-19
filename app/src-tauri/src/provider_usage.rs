@@ -439,6 +439,7 @@ fn fetch_gemini_usage_blocking() -> Option<ProviderUsageEntry> {
     let subtitle = "Google 账号 · Gemini / Claude / GPT";
     let probe = || -> Result<Vec<UsageGroup>, String> {
         let mut cmd = Command::new(binary);
+        crate::hide_console(&mut cmd);
         cmd.args(["usage", "--output-format", "json"]);
         crate::gemini_account::configure(&mut cmd, &Default::default())?;
         let outcome = crate::command_outcome_with_timeout(cmd, AGY_USAGE_TIMEOUT)?;

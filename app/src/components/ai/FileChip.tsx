@@ -575,7 +575,7 @@ export function VisibleFileChip({
               : pathTitle
           }
           className={
-            'ai-file-chip-thumb group relative inline-flex shrink-0 items-center justify-center overflow-hidden rounded-md border border-border bg-panel-2 ' +
+            'ai-file-chip-thumb group relative inline-flex shrink-0 items-center justify-center overflow-hidden rounded-md border border-border/70 bg-panel-2/40 ' +
             (thumbnailOnly ? 'h-14 w-14 ' : 'h-[72px] w-[72px] align-middle ') +
             (interactive && !fileMissing ? 'cursor-pointer hover:border-accent' : 'cursor-default') +
             (fileMissing ? ' border-status-error/50' : '')

@@ -1,58 +1,68 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MainSurfaceProvider, useMainSurface } from './MainSurface';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { defaultComposer } from '@/store/sampleSessions';
+import { useStore } from '@/store/useStore';
+import { useFilePreviewTabs } from '@/store/filePreviewTabs';
+import type { LocalFilePreview } from '@/lib/tauri';
 import WorkspaceMainSurface from './WorkspaceMainSurface';
-import { TitleBarActions, TitleBarContent, TitleBarLayout } from './TitleBar';
 
-vi.mock('@/store/useStore', () => ({ useStore: (selector: (s: { locale: string; assetCenterEnabled: boolean }) => unknown) => selector({ locale: 'zh-CN', assetCenterEnabled: true }) }));
-vi.mock('@/panels/DownloadsModal', () => ({ default: ({ onClose }: { onClose: () => void }) => <section data-ugs-artifacts><button onClick={onClose}>返回对话</button></section> }));
-vi.mock('@/panels/ScheduledTasksPanel', () => ({ default: ({ onClose }: { onClose: () => void }) => <section data-ugs-scheduled-tasks><button onClick={onClose}>返回对话</button></section> }));
-vi.mock('@/lib/tauri', () => ({ tauriAvailable: () => false }));
-vi.mock('@/panels/AIDock', () => ({ default: () => <><TitleBarContent enabled><span>原会话标题</span><TitleBarActions /></TitleBarContent><textarea defaultValue="未发送的草稿" /></> }));
-vi.mock('@/panels/MessagePlatformsPanel', () => ({ default: ({ onClose }: { onClose: () => void }) => <section data-ugs-message-platforms><button onClick={onClose}>返回对话</button></section> }));
-
+const previewFile = vi.fn(async (path: string): Promise<LocalFilePreview> => ({
+  path, fileName: path, kind: 'text', mime: 'text/markdown', text: '# 周报',
+  sizeBytes: 8, truncated: false, base64: null,
+}));
+let host: HTMLDivElement;
 let root: Root;
-let container: HTMLDivElement;
-afterEach(async () => { if (root) await act(async () => root.unmount()); container?.remove(); });
-function Navigation() {
-  const { setSurface } = useMainSurface();
-  return <><button onClick={() => setSurface('message-platforms')}>消息平台</button><button onClick={() => setSurface('scheduled-tasks')}>定时任务</button><button onClick={() => setSurface('artifacts')}>产出物</button></>;
-}
-async function render(sessionKey = 'first') {
-  if (!container) { container = document.createElement('div'); document.body.appendChild(container); root = createRoot(container); }
-  await act(async () => root.render(<MainSurfaceProvider sessionKey={sessionKey}><TitleBarLayout><Navigation /><main><WorkspaceMainSurface /></main></TitleBarLayout></MainSurfaceProvider>));
-}
-describe.each(['message-platforms', 'scheduled-tasks', 'artifacts'] as const)('主信息流 %s 导航', (surface) => {
-  const navigationLabel = surface === 'message-platforms' ? '消息平台' : surface === 'scheduled-tasks' ? '定时任务' : '产出物';
-  const panelSelector = `[data-ugs-${surface}]`;
-  it('在主区域切换平台设置，隐藏聊天标题，返回时保留原草稿节点', async () => {
-    container = undefined as unknown as HTMLDivElement;
-    await render();
-    expect(container.querySelector('.ugs-titlebar-global-actions .ugs-agent-usage')).not.toBeNull();
-    const draft = container.querySelector('textarea')!;
-    draft.value = '继续编辑的草稿';
-    await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === navigationLabel)!.click());
-    expect(container.querySelector(`main ${panelSelector}`)).not.toBeNull();
-    expect(container.querySelector('[data-ugs-chat-surface]')?.hasAttribute('hidden')).toBe(true);
-    expect(container.querySelector('.ugs-titlebar-content')?.textContent).not.toContain('原会话标题');
-    expect(container.querySelectorAll('.ugs-agent-usage')).toHaveLength(1);
-    expect(container.querySelectorAll('.ugs-model-rankings')).toHaveLength(1);
-    expect(container.querySelector('.ugs-titlebar-end > .ugs-agent-usage')).not.toBeNull();
-    await act(async () => container.querySelector<HTMLButtonElement>(`${panelSelector} button`)!.click());
-    expect(container.querySelector('textarea')).toBe(draft);
-    expect(draft.value).toBe('继续编辑的草稿');
-    expect(container.querySelector('[data-ugs-chat-surface]')?.hasAttribute('hidden')).toBe(false);
-    expect(container.querySelector('.ugs-titlebar-content')?.textContent).toContain('原会话标题');
-    expect(container.querySelector('.ugs-titlebar-global-actions .ugs-agent-usage')).not.toBeNull();
-    expect(container.querySelectorAll('.ugs-agent-usage')).toHaveLength(1);
+
+beforeEach(() => {
+  window.localStorage.clear();
+  useStore.setState({
+    locale: 'zh-CN',
+    workspaces: [],
+    activeWorkspaceId: null,
+    activeSessionId: 'report-session',
+    composer: { ...defaultComposer, workspace: 'E:/Game', workspaceFolders: [] },
+    messages: [{ id: 'report-message', role: 'user', text: '测试问题', createdAt: 1 }],
+    aiEditingSessions: [],
+    chattingSessions: [],
+    runningSessions: [],
   });
-  it('切换会话时自动回到聊天', async () => {
-    container = undefined as unknown as HTMLDivElement;
-    await render();
-    await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === navigationLabel)!.click());
-    await render('second');
-    expect(container.querySelector(panelSelector)).toBeNull();
-    expect(container.querySelector('[data-ugs-chat-surface]')?.hasAttribute('hidden')).toBe(false);
-  });
+  useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState());
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState());
+  window.localStorage.clear();
+});
+
+const click = async (selector: string) => {
+  const button = host.querySelector<HTMLButtonElement>(selector);
+  expect(button, selector).not.toBeNull();
+  await act(async () => button!.click());
+};
+
+it('切到主文件预览时隐藏会话随手聊并显示文件自己的随手聊，切回会话时恢复', async () => {
+  await act(async () => root.render(<WorkspaceMainSurface />));
+  await click('[aria-label="针对当前会话随手聊"]');
+  const sessionChat = () => host.querySelector<HTMLElement>('aside[aria-label="会话随手聊"]:not([hidden])');
+  expect(sessionChat()?.querySelector('iframe')?.title).toBe('会话随手聊');
+
+  await act(async () => useFilePreviewTabs.getState().open({
+    ref: { path: 'UGS工作周报.md', basename: 'UGS工作周报.md' },
+    cwd: 'E:/Game',
+    previewFile,
+    diffEnabled: false,
+    canOpenExternally: false,
+  }));
+  expect(sessionChat()).toBeNull();
+  const fileChat = () => host.querySelector<HTMLElement>('.ugs-main-file-preview-content:not([hidden]) .ugs-preview-chat:not([hidden])');
+  expect(fileChat()?.querySelector('iframe')?.title).toBe('文件随手聊：UGS工作周报.md');
+
+  await click('[aria-label="会话信息流"]');
+  expect(fileChat()).toBeNull();
+  expect(sessionChat()?.querySelector('iframe')?.title).toBe('会话随手聊');
 });

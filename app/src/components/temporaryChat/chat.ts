@@ -19,8 +19,8 @@ import { chatSessions, type ChatSession, type ChatSessions } from './sessions';
 import { useStore } from '@/store/useStore';
 
 export type { ChatModel } from '@/lib/temporaryChatSettings';
-export type ChatTurn = { user: string; assistant: string; status: 'running' | 'done' | 'stopped' | 'error'; error?: string };
-export type ChatEvent = { type: 'delta'; text: string } | { type: 'done' } | { type: 'error'; message: string };
+export type ChatTurn = { user: string; assistant: string; status: 'running' | 'done' | 'stopped' | 'error'; error?: string; progress?: string };
+export type ChatEvent = { type: 'delta'; text: string } | { type: 'status'; label: string } | { type: 'done' } | { type: 'error'; message: string };
 export type ChatRequest = { requestId: string; providerId: string; model: string; messages: { role: string; content: string }[]; context?: { text: string; image?: { mime: string; base64: string } }; thinking?: TemporaryChatThinking; projectRoot?: string; replyPreferences?: string };
 export type ChatState = {
   models: ChatModel[]; selected: number; turns: ChatTurn[]; busy: boolean; status: string; error: string;
@@ -48,7 +48,12 @@ const nativePort: ChatPort = {
   cancel: (requestId) => invoke('temporary_chat_cancel', { requestId }),
 };
 
-type Active = { id: string; group: ChatSessions; session: ChatSession; turn: ChatTurn; started: Promise<void> };
+type Active = { id: string; group: ChatSessions; session: ChatSession; turn: ChatTurn; started: Promise<void>; since: number; lastEventAt: number };
+// 长时间没有任何流式事件视为渠道静默卡死：后端不再有网络活动时前端不会收到
+// 终态事件，看门狗保证界面最终落到可重试的错误态。任何事件都会重置计时。
+const SILENCE_TIMEOUT_MS = 180_000;
+// 发送给模型的历史轮次上限（界面仍保留全部记录），避免长对话每次重传全量历史拖慢首字延迟。
+const MAX_HISTORY_TURNS = 10;
 
 export class TemporaryChat {
   state: ChatState = { models: [], selected: -1, thinkingOptions: [], showThinking: loadThinkingLevelsEnabled(), turns: [], busy: false, status: '正在读取渠道…', error: '', sessions: [], sessionId: '', storageError: '', historyLoading: false };
@@ -72,13 +77,15 @@ export class TemporaryChat {
   };
   private context?: ChatContext;
   private referenceVersion = 0;
+  private syncTimer?: ReturnType<typeof setTimeout>;
+  private watchdogTimer?: ReturnType<typeof setInterval>;
 
   constructor(private changed: (state: ChatState) => void, private port = nativePort, source?: ContextSource) {
     this.sourceKey = source?.key;
     this.source = source;
     this.group = chatSessions(source?.key);
     this.state.sessionId = this.group.selectedId;
-    this.unsubscribe = this.group.subscribe(() => this.sync());
+    this.unsubscribe = this.group.subscribe(throttled => throttled ? this.scheduleSync() : this.sync());
     window.addEventListener(TEMPORARY_CHAT_SETTINGS_CHANGED, this.onSettingsChanged);
     window.addEventListener('ugs:gateway-config-changed', this.onCatalogChanged);
     window.addEventListener('ugs:model-list-changed', this.onCatalogChanged);
@@ -93,7 +100,7 @@ export class TemporaryChat {
     this.source = source;
     this.group = chatSessions(source?.key);
     this.state.sessionId = this.group.selectedId;
-    this.unsubscribe = this.group.subscribe(() => this.sync());
+    this.unsubscribe = this.group.subscribe(throttled => throttled ? this.scheduleSync() : this.sync());
     ++this.referenceVersion;
     this.context = undefined;
     this.state.reference = undefined;
@@ -101,7 +108,53 @@ export class TemporaryChat {
     if (source) void this.loadContext(source);
   }
 
+  private scheduleSync() {
+    if (this.disposed || this.syncTimer) return;
+    this.syncTimer = setTimeout(() => {
+      this.syncTimer = undefined;
+      this.sync();
+    }, 40);
+  }
+
+  private clearSyncTimer() {
+    if (!this.syncTimer) return;
+    clearTimeout(this.syncTimer);
+    this.syncTimer = undefined;
+  }
+
+  private ensureWatchdog() {
+    if (this.watchdogTimer || this.disposed) return;
+    this.watchdogTimer = setInterval(() => this.tick(), 1000);
+  }
+
+  private clearWatchdog() {
+    if (!this.watchdogTimer) return;
+    clearInterval(this.watchdogTimer);
+    this.watchdogTimer = undefined;
+  }
+
+  private tick() {
+    if (this.disposed || !this.active.size) { this.clearWatchdog(); return; }
+    const now = Date.now();
+    let expired = false;
+    for (const active of [...this.active]) {
+      if (now - active.lastEventAt <= SILENCE_TIMEOUT_MS) continue;
+      this.active.delete(active);
+      active.group.running.delete(active.session.id);
+      active.turn.progress = undefined;
+      active.turn.status = 'error';
+      active.turn.error = '渠道 3 分钟没有任何响应，已自动停止，请重试或更换渠道';
+      active.session.updatedAt = now;
+      active.group.notify(true);
+      void active.started.then(() => this.port.cancel(active.id)).catch(() => {});
+      expired = true;
+    }
+    // 每秒刷新一次状态行，让「已等待 N 秒」保持跳动，证明界面还活着。
+    if (!expired) this.sync();
+  }
+
   private sync() {
+    this.clearSyncTimer();
     const group = this.group;
     let session = group.sessions.find(s => s.id === this.state.sessionId);
     if (!session) { session = group.sessions.find(s => s.id === group.selectedId) ?? group.sessions[0]; this.state.sessionId = session.id; }
@@ -125,7 +178,12 @@ export class TemporaryChat {
     }
     const last = session.turns.at(-1);
     if (group.loading) this.state.status = '正在读取随手聊历史…';
-    else if (this.state.busy) this.state.status = last?.assistant ? '正在回复…' : '正在思考…';
+    else if (this.state.busy) {
+      const active = [...this.active].find(item => item.session.id === session.id);
+      const wait = active ? Math.floor((Date.now() - active.since) / 1000) : 0;
+      this.state.status = last?.progress ||
+        (last?.assistant ? '正在回复…' : wait >= 5 ? `正在思考…（已等待 ${wait} 秒）` : '正在思考…');
+    }
     else if (last?.status === 'stopped') this.state.status = '已停止';
     else if (last?.status === 'error') this.state.status = '回答失败，可重试';
     else if (this.state.models.length && this.state.selected < 0) this.state.status = '请选择模型';
@@ -226,18 +284,19 @@ export class TemporaryChat {
     const thinking = this.state.thinkingLevel
       ? temporaryChatThinking(temporaryChatThinkingSource(model), this.state.thinkingLevel) : undefined;
     if (retry) session.turns.pop();
-    const history = session.turns.filter(t => (t.status === 'done' || t.status === 'stopped') && t.assistant.trim());
+    const history = session.turns.filter(t => (t.status === 'done' || t.status === 'stopped') && t.assistant.trim()).slice(-MAX_HISTORY_TURNS);
     const messages = history.flatMap(t => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.assistant }]);
     messages.push({ role: 'user', content: text.trim() });
     const turn: ChatTurn = { user: text.trim(), assistant: '', status: 'running' };
     session.turns.push(turn);
     if (session.title === '新会话' && session.turns.length === 1) session.title = text.trim().replace(/\s+/g, ' ').slice(0, 40);
     session.updatedAt = Date.now();
-    const active: Active = { id: crypto.randomUUID(), group, session, turn, started: Promise.resolve() };
+    const active: Active = { id: crypto.randomUUID(), group, session, turn, started: Promise.resolve(), since: Date.now(), lastEventAt: Date.now() };
     const stop = () => this.stopActive(active);
     this.active.add(active);
     group.running.set(session.id, { stop });
     group.notify(true);
+    this.ensureWatchdog();
     const start = (shared = snapshot) => {
       const context = shared ? { text: shared.text, image: shared.image } : undefined;
       return this.port.start({
@@ -248,9 +307,18 @@ export class TemporaryChat {
     };
     const onEvent = (event: ChatEvent) => {
       if (!this.active.has(active)) return;
-      if (event.type === 'delta') { turn.assistant += event.text; group.notify(); }
-      else {
+      active.lastEventAt = Date.now();
+      if (event.type === 'delta') {
+        const hadProgress = !!turn.progress;
+        turn.progress = undefined;
+        turn.assistant += event.text;
+        group.notify(false, !hadProgress);
+      } else if (event.type === 'status') {
+        turn.progress = event.label;
+        group.notify();
+      } else {
         this.active.delete(active); group.running.delete(session.id);
+        turn.progress = undefined;
         turn.status = event.type === 'done' ? 'done' : 'error';
         turn.error = event.type === 'error' ? event.message : undefined;
         session.updatedAt = Date.now(); group.notify(true);
@@ -261,7 +329,7 @@ export class TemporaryChat {
       : start();
     active.started = started.catch(error => {
       if (!this.active.has(active)) return;
-      this.active.delete(active); group.running.delete(session.id); turn.status = 'error';
+      this.active.delete(active); group.running.delete(session.id); turn.progress = undefined; turn.status = 'error';
       turn.error = typeof error === 'string' ? error : '聊天请求失败，请重试';
       session.updatedAt = Date.now(); group.notify(true);
     });
@@ -272,7 +340,7 @@ export class TemporaryChat {
   }
   private stopActive(active: Active) {
     if (!this.active.delete(active)) return;
-    active.group.running.delete(active.session.id); active.turn.status = 'stopped';
+    active.group.running.delete(active.session.id); active.turn.progress = undefined; active.turn.status = 'stopped';
     active.session.updatedAt = Date.now(); active.group.notify(true);
     // Cancel only after IPC admission, including when the owner window closes.
     void active.started.then(() => this.port.cancel(active.id)).catch(() => {});
@@ -280,6 +348,8 @@ export class TemporaryChat {
   stop() { this.group.running.get(this.state.sessionId)?.stop(); }
   dispose() {
     this.disposed = true;
+    this.clearSyncTimer();
+    this.clearWatchdog();
     this.unsubscribe();
     window.removeEventListener(TEMPORARY_CHAT_SETTINGS_CHANGED, this.onSettingsChanged);
     window.removeEventListener('ugs:gateway-config-changed', this.onCatalogChanged);

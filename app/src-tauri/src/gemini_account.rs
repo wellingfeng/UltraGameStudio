@@ -257,10 +257,13 @@ fn readonly_chat_settings(allow_project_read: bool) -> String {
     let mut allow = Vec::new();
     if allow_project_read {
         // Read-only commands only: SAFE_ARGS bars chaining, redirection, and
-        // command substitution, so pipelines may only link whitelisted commands.
+        // command substitution outside quotes while allowing regex syntax like
+        // `|` and `()` inside quoted arguments. Double quotes still forbid `$`
+        // and `` ` `` to block expansion/subshells and PowerShell escaping.
         // Character classes keep PowerShell cmdlets case-insensitive without
         // relying on regex inline flags the CLI engine may not support.
-        const SAFE_ARGS: &str = r"[^;|&><`$()\r\n]+";
+        const SAFE_ARGS: &str =
+            r#"(?:[^;|&><`$()'"\r\n]+|"[^"`$\r\n]*"|'[^'\r\n]*')+"#;
         // sed/awk/sort/tee/tar 等被排除：它们靠自身参数即可写文件或执行命令
         // （sed -i、awk system()、sort -o、find -exec），SAFE_ARGS 挡不住。
         const READ_COMMANDS: &str = concat!(
@@ -837,6 +840,8 @@ mod tests {
         }
         assert!(chain.starts_with("command(regex:^(?:"), "{chain}");
         assert!(chain.ends_with("$)"), "{chain}");
+        assert!(chain.contains(r#""[^"`$\r\n]*""#), "{chain}");
+        assert!(chain.contains(r"'[^'\r\n]*'"), "{chain}");
         assert!(allow
             .iter()
             .filter_map(Value::as_str)

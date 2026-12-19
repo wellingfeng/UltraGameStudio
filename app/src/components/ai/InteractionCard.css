@@ -85,12 +85,11 @@
 }
 
 .ugs-interaction-pulse-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   flex-shrink: 0;
   border-radius: 999px;
   background: var(--accent-2);
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent-2) 20%, transparent);
   animation: ugs-interaction-pulse 2.2s ease-in-out infinite;
 }
 

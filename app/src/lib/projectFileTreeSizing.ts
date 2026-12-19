@@ -31,3 +31,32 @@ export function projectFileTreeDefaultWidth(
     projectFileTreeMaxWidth(viewportWidth),
   );
 }
+
+const REVIEW_PANEL_DEFAULT_WIDTH = 760;
+export const REVIEW_PANEL_MIN_WIDTH = 360;
+export const REVIEW_PANEL_MAX_WIDTH = 1160;
+const REVIEW_PANEL_RESERVED_LAYOUT_WIDTH = 440;
+
+export function reviewPanelMaxWidth(
+  viewportWidth: number | null = currentViewportWidth(),
+): number {
+  if (viewportWidth === null || !Number.isFinite(viewportWidth)) {
+    return REVIEW_PANEL_MAX_WIDTH;
+  }
+  return Math.max(
+    REVIEW_PANEL_MIN_WIDTH,
+    Math.min(
+      REVIEW_PANEL_MAX_WIDTH,
+      viewportWidth - REVIEW_PANEL_RESERVED_LAYOUT_WIDTH,
+    ),
+  );
+}
+
+export function reviewPanelDefaultWidth(
+  viewportWidth: number | null = currentViewportWidth(),
+): number {
+  return Math.min(
+    REVIEW_PANEL_DEFAULT_WIDTH,
+    reviewPanelMaxWidth(viewportWidth),
+  );
+}

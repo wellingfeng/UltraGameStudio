@@ -3450,8 +3450,17 @@ describe('simple-workflow chat mode', () => {
       'summary-phase title naming call',
     );
 
-    // Both intent and summary phases called completeGatewayText.
-    expect(gatewayMocks.completeGatewayText).toHaveBeenCalledTimes(2);
+    // The completed turn also schedules best-effort follow-up suggestions.
+    await waitFor(
+      () => gatewayMocks.completeGatewayText.mock.calls.length >= 3,
+      'follow-up suggestion call',
+    );
+    // Both intent and summary phases called completeGatewayText, plus one
+    // follow-up suggestion generation for the finished turn.
+    expect(gatewayMocks.completeGatewayText).toHaveBeenCalledTimes(3);
+    const followUpCalls = gatewayMocks.completeGatewayText.mock.calls.filter(([request]) =>
+      String(request?.system ?? '').includes('下一步建议'));
+    expect(followUpCalls).toHaveLength(1);
   });
 
   it('auto-renames a new simple chat after the first assistant reply', async () => {

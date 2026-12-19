@@ -206,8 +206,10 @@ impl ToolRound {
         protocol: ChatProtocol,
         text: String,
         project: &project::Project,
+        mut on_status: impl FnMut(String),
     ) -> Vec<Value> {
-        let execute_call = |name: &str, input: Value| {
+        let mut execute_call = |name: &str, input: Value| {
+            on_status(describe_tool_call(name, &input));
             match project::run(project, name, input) {
                 Ok(value) => {
                     let wire = value.to_string();
@@ -353,6 +355,55 @@ fn dsml_name<'a>(text: &'a str, prefix: &str) -> Result<(&'a str, &'a str), Stri
         return Err(INVALID_DSML.into());
     }
     Ok((name, rest))
+}
+
+fn short_label(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let kept: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
+fn short_path_label(path: &str) -> String {
+    let normalized = path.trim().replace('\\', "/");
+    let parts: Vec<_> = normalized.split('/').filter(|part| !part.is_empty()).collect();
+    let compact = if parts.len() > 2 {
+        format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        normalized
+    };
+    short_label(&compact, 48)
+}
+
+fn describe_tool_call(name: &str, input: &Value) -> String {
+    match name {
+        "list_project_files" => {
+            let dir = input["directory"].as_str().map(str::trim).filter(|s| !s.is_empty() && *s != ".");
+            match dir {
+                Some(dir) => format!("正在查看目录 {}…", short_path_label(dir)),
+                None => "正在查看项目目录…".into(),
+            }
+        }
+        "search_project" => {
+            let query = input["query"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let dir = input["directory"].as_str().map(str::trim).filter(|s| !s.is_empty() && *s != ".");
+            match (query, dir) {
+                (Some(query), Some(dir)) => format!("正在搜索「{}」（{}）…", short_label(query, 28), short_path_label(dir)),
+                (Some(query), None) => format!("正在搜索「{}」…", short_label(query, 32)),
+                _ => "正在搜索项目代码…".into(),
+            }
+        }
+        "read_project_file" => {
+            let path = input["path"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            match path {
+                Some(path) => format!("正在读取 {}…", short_path_label(path)),
+                None => "正在读取项目文件…".into(),
+            }
+        }
+        _ => format!("正在执行工具 {}…", short_label(name, 32)),
+    }
 }
 
 fn index(value: &Value) -> Result<usize, String> {

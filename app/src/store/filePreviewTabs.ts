@@ -55,6 +55,7 @@ interface FilePreviewTabsState extends FilePreviewTabsSnapshot {
   setPreviewChatOpen: (open: boolean) => void;
   open: (tab: Omit<FilePreviewTab, 'id'>) => void;
   openBrowser: () => void;
+  openAgentBrowser: (id: string, url: string, expanded?: boolean) => void;
   reattachBrowser: (tab: { url?: string; title?: string; file?: FileRef }) => void;
   openBrowserFiles: (id: string, paths: string[], newTabIfOccupied?: boolean) => void;
   setBrowserLocation: (id: string, url: string, clearFile?: boolean) => void;
@@ -161,6 +162,23 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
           { id, expanded: true }],
       }),
       activeId: id,
+    };
+  }),
+  openAgentBrowser: (id, url, expanded = false) => set((state) => {
+    const exists = state.browserTabs.some((tab) => tab.id === id);
+    const nextTabs = exists
+      ? state.browserTabs.map((tab) => {
+        if (tab.id === id) return { ...tab, expanded, url, title: '', file: undefined };
+        return !expanded && !tab.expanded ? { ...tab, expanded: true } : tab;
+      })
+      : [
+        ...state.browserTabs.map((tab) => (!expanded && !tab.expanded ? { ...tab, expanded: true } : tab)),
+        { id, expanded, url },
+      ];
+    const activeExpandedBrowser = nextTabs.some((tab) => tab.expanded && tab.id === state.activeId);
+    return {
+      ...withTabOrder(state, { browserTabs: nextTabs }),
+      activeId: expanded ? id : activeExpandedBrowser ? null : state.activeId,
     };
   }),
   reattachBrowser: (tab) => set((state) => {

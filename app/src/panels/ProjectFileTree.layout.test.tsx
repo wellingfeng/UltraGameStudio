@@ -116,7 +116,7 @@ describe('ProjectFileTree on-demand layout', () => {
     expect(container.querySelector('#ugs-project-file-panel')).toBeNull();
 
     await act(async () => requestProjectRightPanelToggle());
-    expect(container.querySelectorAll('#ugs-project-file-panel [role="tab"]')).toHaveLength(2);
+    expect(container.querySelectorAll('#ugs-project-file-panel [role="tab"]')).toHaveLength(3);
     await act(async () => requestProjectRightPanelSessionFiles());
     expect(visibleChat()?.querySelector('iframe')).toBe(firstFrame);
     await act(async () => document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })));

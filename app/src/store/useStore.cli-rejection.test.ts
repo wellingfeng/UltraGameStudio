@@ -614,7 +614,10 @@ describe('native CLI rejection through the real chat store', () => {
     expect(new Set(invocations.map((invocation) => invocation.runId)).size).toBe(4);
     expect(ipc.invoke.mock.calls.filter(([command]) => command === 'ai_cli')).toHaveLength(4);
     expect(ipc.invoke.mock.calls.some(([command]) => command === 'cancel_ai_cli')).toBe(false);
-    expect(gateway.completeGatewayText).not.toHaveBeenCalled();
+    // Successful turns in the independent session schedule best-effort
+    // follow-up suggestion generation; the failed source turn must not.
+    expect(gateway.completeGatewayText.mock.calls.every(([request]) =>
+      String(request?.system ?? '').includes('下一步建议'))).toBe(true);
     expect(activeAiEditChannels()).toEqual([]);
     expect(listeners.size).toBe(0);
     expect(useStore.getState()).toMatchObject({

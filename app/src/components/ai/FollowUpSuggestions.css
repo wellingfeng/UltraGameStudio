@@ -1,0 +1,190 @@
+/* Clickable AI-generated follow-up prompt suggestions below normal chat replies */
+
+.ugs-followup-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  margin-top: 14px;
+}
+
+.ugs-followup-lead {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--fg);
+}
+
+.ugs-followup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.ugs-followup-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  padding: 12px 8px 12px 16px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in oklab, var(--border) 88%, var(--fg) 6%);
+  background: color-mix(in oklab, var(--panel) 96%, var(--panel-2));
+  box-shadow: 0 1px 2px color-mix(in oklab, black 22%, transparent);
+  color: var(--fg);
+  text-align: left;
+}
+
+.ugs-followup-item-text {
+  min-width: 0;
+  flex: 1;
+  font-size: 13.5px;
+  line-height: 1.5;
+  word-break: break-word;
+  color: var(--fg);
+  cursor: default;
+  user-select: text;
+}
+
+/* Only the small arrow button is interactive to prevent accidental clicks. */
+.ugs-followup-item-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.ugs-followup-item-arrow:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--accent) 16%, transparent);
+}
+
+.ugs-followup-item-arrow:active:not(:disabled) {
+  background: color-mix(in oklab, var(--accent) 26%, transparent);
+}
+
+.ugs-followup-item-arrow:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--accent) 72%, transparent);
+  outline-offset: 0;
+}
+
+.ugs-followup-item-arrow:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.ugs-followup-item-icon {
+  color: var(--fg-dim);
+  transition: color 140ms ease, transform 140ms ease;
+}
+
+.ugs-followup-item-arrow:hover:not(:disabled) .ugs-followup-item-icon {
+  color: var(--fg);
+  transform: translateX(-2px);
+}
+
+/* Confirmation dialog shown before a suggestion is sent. */
+.ugs-followup-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in oklab, black 65%, transparent);
+}
+
+.ugs-followup-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 440px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--fg);
+  box-shadow: 0 24px 60px -20px color-mix(in oklab, black 70%, transparent);
+}
+
+.ugs-followup-confirm-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--fg);
+}
+
+.ugs-followup-confirm-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--fg-dim);
+}
+
+.ugs-followup-confirm-prompt {
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--panel-2) 55%, var(--bg));
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--fg);
+  word-break: break-word;
+}
+
+.ugs-followup-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.ugs-followup-confirm-btn {
+  min-width: 72px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+
+.ugs-followup-confirm-btn:hover {
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+}
+
+.ugs-followup-confirm-btn:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--accent) 72%, transparent);
+  outline-offset: 1px;
+}
+
+.ugs-followup-confirm-btn-primary {
+  border-color: color-mix(in oklab, var(--accent) 55%, transparent);
+  background: color-mix(in oklab, var(--accent) 22%, transparent);
+}
+
+.ugs-followup-confirm-btn-primary:hover {
+  background: color-mix(in oklab, var(--accent) 32%, transparent);
+}

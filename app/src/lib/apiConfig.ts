@@ -124,6 +124,32 @@ export interface Provider {
 
 export type ProviderRuntimeStatus = 'direct' | 'cli' | 'unavailable';
 
+/**
+ * 渠道当前实际生效的显示模型：选择的档位名（sonnet/opus/haiku）若不在
+ * 渠道的模型清单里，回落到渠道配置的模型 id；否则原样返回。
+ */
+export function providerDisplayModel(
+  modelClass: string | undefined,
+  provider: Provider,
+): string {
+  const stored = modelClass?.trim();
+  const channelModel = (provider.model ?? '').trim();
+  const tierMapped =
+    !!stored &&
+    (provider.models ?? []).some(
+      (model) => model.trim().toLowerCase() === stored.toLowerCase(),
+    );
+  if (
+    stored &&
+    channelModel &&
+    !tierMapped &&
+    ['sonnet', 'opus', 'haiku'].includes(stored.toLowerCase())
+  ) {
+    return channelModel;
+  }
+  return stored || channelModel || 'default';
+}
+
 export interface ProviderRuntimeInfo {
   status: ProviderRuntimeStatus;
   hasApiKey: boolean;

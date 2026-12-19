@@ -387,11 +387,91 @@ fn clip(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+fn probably_binary_extension(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "uasset"
+            | "umap"
+            | "ubulk"
+            | "uptnl"
+            | "uexp"
+            | "pak"
+            | "utoc"
+            | "ucas"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "bmp"
+            | "webp"
+            | "ico"
+            | "tga"
+            | "dds"
+            | "exr"
+            | "hdr"
+            | "psd"
+            | "fbx"
+            | "obj"
+            | "glb"
+            | "gltf"
+            | "wav"
+            | "ogg"
+            | "mp3"
+            | "flac"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "webm"
+            | "dll"
+            | "exe"
+            | "pdb"
+            | "lib"
+            | "so"
+            | "dylib"
+            | "a"
+            | "o"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "gz"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "pdf"
+            | "pyc"
+            | "class"
+            | "jar"
+            | "wasm"
+    )
+}
+
+fn contains_ignore_case(haystack: &str, needle_lower: &str, ascii_needle: bool) -> bool {
+    if !ascii_needle {
+        return haystack.to_lowercase().contains(needle_lower);
+    }
+    let hay = haystack.as_bytes();
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|window| window.iter().zip(needle).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
 fn search(project: &Project, args: SearchArgs) -> Result<Value, String> {
     let query = args.query.trim().to_lowercase();
     if query.is_empty() || query.len() > 256 {
         return Err("请输入 1 到 256 字节的搜索词".into());
     }
+    let ascii_query = query.is_ascii();
     let (root, dir) = project.resolve(args.directory.as_deref().unwrap_or("."))?;
     let mut folders = VecDeque::new();
     if dir == project.root {
@@ -423,17 +503,18 @@ fn search(project: &Project, args: SearchArgs) -> Result<Value, String> {
                 }
                 continue;
             }
-            let relative = crate::project_relative_marker(root, &path);
             let marker = project.marker(root, &path);
-            if !matches!(args.mode, SearchMode::Content) && name.to_lowercase().contains(&query) {
+            if !matches!(args.mode, SearchMode::Content)
+                && contains_ignore_case(&name, &query, ascii_query)
+            {
                 hits.push(json!({"path":marker}));
             }
-            if matches!(args.mode, SearchMode::Filename) {
+            if matches!(args.mode, SearchMode::Filename)
+                || name.ends_with(['.', ' '])
+                || probably_binary_extension(&name)
+            {
                 continue;
             }
-            let Ok(path) = resolve(root, &relative) else {
-                continue;
-            };
             let Some((text, capped, size)) = text_sample(root, &path, remaining.min(256 * 1024))
             else {
                 continue;
@@ -446,7 +527,7 @@ fn search(project: &Project, args: SearchArgs) -> Result<Value, String> {
                     truncated = true;
                     break 'search;
                 }
-                if line.to_lowercase().contains(&query) {
+                if contains_ignore_case(line, &query, ascii_query) {
                     hits.push(json!({"path":marker, "line":index + 1, "text":clip(line, 240)}));
                 }
             }

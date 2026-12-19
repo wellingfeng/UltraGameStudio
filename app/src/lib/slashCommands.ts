@@ -96,6 +96,13 @@ export const STATIC_SLASH_ENTRIES: StaticSlashEntry[] = [
     insertText: { 'zh-CN': '/refine ', 'en-US': '/refine ' },
     source: 'app', sourceAdapter: 'app',
   },
+  {
+    id: 'command:app:/swarm', kind: 'command', name: '/swarm',
+    label: { 'zh-CN': 'Swarm 多智能体协作', 'en-US': 'Swarm multi-agent team' },
+    detail: { 'zh-CN': '独立多智能体协作模式：由 Coordinator 拆解并行 Worker、Verifier 与共享消息板，输入 /swarm board 可打开面板。', 'en-US': 'Standalone multi-agent swarm mode with Coordinator, parallel Workers, Verifier, and a shared Board/Members/Graph UI. Use /swarm board to open the pane.' },
+    insertText: { 'zh-CN': '/swarm ', 'en-US': '/swarm ' },
+    source: 'app', sourceAdapter: 'app',
+  },
 ];
 
 // GAME_SKILL_STATIC_ENTRIES backs the `#游戏Skill` menu and the read-only

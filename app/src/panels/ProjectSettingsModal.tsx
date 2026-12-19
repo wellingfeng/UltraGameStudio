@@ -136,9 +136,10 @@ import type { WorkspaceRecord, WorkspaceSummary } from '@/store/history/types';
 import { useStore } from '@/store/useStore';
 import { PluginStorePanel } from '@/panels/PluginStorePanel';
 import KnowledgeBaseSettings from '@/panels/settings/KnowledgeBaseSettings';
+import ProjectCodingChannelSettings from '@/panels/settings/ProjectCodingChannelSettings';
 import SkillLearningPanel from '@/panels/settings/SkillLearningPanel';
 import CapabilityTranslateDialog from '@/components/CapabilityTranslateDialog';
-import { type Locale } from '@/lib/i18n';
+import { t, type Locale } from '@/lib/i18n';
 
 /**
  * ProjectSettingsModal predates the central i18n table, so its copy lives here
@@ -3721,6 +3722,25 @@ function ProjectSettingsModalContent({
                 {recommendedLspIds.size}
               </div>
             </div>
+          </section>
+
+          <section className="grid gap-3 rounded-md border border-border bg-panel-2 p-4 lg:col-span-2">
+            <div>
+              <div className="text-sm font-semibold text-fg">
+                {t(locale, 'settings.projectCoding.title')}
+              </div>
+              <div className="mt-1 text-xs leading-relaxed text-fg-faint">
+                {t(locale, 'settings.projectCoding.description')}
+              </div>
+            </div>
+            <ProjectCodingChannelSettings
+              locale={locale}
+              value={settings.codingChannel}
+              onChange={(codingChannel) => {
+                setSettings((current) => ({ ...current, codingChannel }));
+                setDirty(true);
+              }}
+            />
           </section>
 
           <section className="grid gap-3 rounded-md border border-border bg-panel-2 p-4">

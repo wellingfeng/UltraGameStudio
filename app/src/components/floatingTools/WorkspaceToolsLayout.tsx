@@ -48,10 +48,20 @@ export default function WorkspaceToolsLayout() {
     const unlistenPage = listen<{ browserId: string; paths: string[] }>('ugs:browser-file-drop', ({ payload }) => {
       openFiles(document.getElementById(`ugs-floating-browser-${payload.browserId}`), payload.paths);
     }).catch(() => undefined);
+    const unlistenAgentOpen = listen<{ browserId: string; url: string; expanded?: boolean }>('ugs:browser-agent-open', ({ payload }) => {
+      if (disposed || !payload?.browserId || !payload?.url) return;
+      useFilePreviewTabs.getState().openAgentBrowser(payload.browserId, payload.url, Boolean(payload.expanded));
+    }).catch(() => undefined);
+    const unlistenAgentClose = listen<{ browserId: string }>('ugs:browser-agent-close', ({ payload }) => {
+      if (disposed || !payload?.browserId) return;
+      useFilePreviewTabs.getState().closeBrowser(payload.browserId);
+    }).catch(() => undefined);
     return () => {
       disposed = true;
       void unlistenMain.then((stop) => stop?.());
       void unlistenPage.then((stop) => stop?.());
+      void unlistenAgentOpen.then((stop) => stop?.());
+      void unlistenAgentClose.then((stop) => stop?.());
     };
   }, []);
 

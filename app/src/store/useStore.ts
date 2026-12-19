@@ -116,6 +116,7 @@ import {
   projectEngineLabel,
   projectSettingsFromMetadata,
 } from '@/lib/projectSettings';
+import { projectCodingGatewaySelectionFromMetadata } from '@/lib/projectCodingChannel';
 import {
   dismissSessionWaitingInputNotification,
   isNotifiableCompletionStatus,
@@ -438,6 +439,7 @@ import {
   wouldCreateSessionCycle,
 } from './sessionForest';
 import { generateSessionTitle } from './sessionTitleNaming';
+import { generateFollowUpSuggestions } from './followUpSuggestions';
 import {
   DEFAULT_WORKSPACE_ID,
   type SessionMeta,
@@ -450,6 +452,7 @@ import {
 import type {
   CanvasViewport,
   ComposerSettings,
+  FollowUpSuggestions,
   Message,
   NodeRunState,
   PromptGroup,
@@ -3240,6 +3243,8 @@ const MAX_SESSION_TITLE_NAMING_IMAGES = 2;
 const sessionTitleNamingInFlight = new Set<string>();
 const sessionIntentAutoTitles = new Map<string, Set<string>>();
 let sessionTitleNamingEpoch = 0;
+const followUpSuggestionsInFlight = new Set<string>();
+let followUpSuggestionsEpoch = 0;
 
 function sessionTitleImageRefs(userText: string, cwd?: string): string[] {
   const paths: string[] = [];
@@ -3495,6 +3500,114 @@ function scheduleFirstTurnSessionTitleNaming(args: {
   })();
 }
 
+function applyFollowUpSuggestionsToSession(
+  workspaceId: string,
+  sessionId: string,
+  assistantMessageId: string,
+  suggestions: FollowUpSuggestions,
+): void {
+  const patchList = (messages: Message[]): Message[] => {
+    let changed = false;
+    const next = messages.map((message) => {
+      if (message.id !== assistantMessageId) return message;
+      changed = true;
+      return { ...message, followUpSuggestions: suggestions };
+    });
+    return changed ? next : messages;
+  };
+
+  for (const snapshot of getAiEditSnapshotsForSession(workspaceId, sessionId)) {
+    const nextMessages = patchList(snapshot.messages);
+    if (nextMessages !== snapshot.messages) {
+      aiEditSnapshots.set(snapshot.key, { ...snapshot, messages: nextMessages });
+    }
+  }
+  for (const ch of activeAiEdits.values()) {
+    if (ch.workspaceId === workspaceId && ch.sessionId === sessionId) {
+      ch.messages = patchList(ch.messages);
+    }
+  }
+
+  useStore.setState((state) => {
+    if (
+      state.activeWorkspaceId !== workspaceId ||
+      state.activeSessionId !== sessionId
+    ) {
+      return state;
+    }
+    const nextMessages = patchList(state.messages);
+    return nextMessages === state.messages ? state : { messages: nextMessages };
+  });
+}
+
+function scheduleFollowUpSuggestions(args: {
+  workspaceId: string | null;
+  sessionId: string | null;
+  assistantMessageId: string;
+  userText: string;
+  assistantText: string;
+  locale: Locale;
+  gatewaySelection: GatewaySelection;
+  directRoute: ResolvedGatewayRoute | null;
+  cwd?: string;
+}): void {
+  const { workspaceId, sessionId, assistantMessageId } = args;
+  if (!workspaceId || !sessionId || !assistantMessageId) return;
+  if (!args.userText.trim() || !args.assistantText.trim()) return;
+
+  const inFlightKey = `${workspaceId}\u0000${sessionId}\u0000${assistantMessageId}`;
+  if (followUpSuggestionsInFlight.has(inFlightKey)) return;
+  followUpSuggestionsInFlight.add(inFlightKey);
+  const epoch = followUpSuggestionsEpoch;
+
+  void (async () => {
+    try {
+      const route = await resolveSessionTitleNamingRoute(
+        args.gatewaySelection,
+        args.directRoute,
+      );
+      if (!route || followUpSuggestionsEpoch !== epoch) return;
+
+      const suggestions = await generateFollowUpSuggestions({
+        route,
+        userText: args.userText,
+        assistantText: args.assistantText,
+        locale: args.locale,
+        cwd: args.cwd,
+      });
+      if (!suggestions || followUpSuggestionsEpoch !== epoch) return;
+
+      const latest = await historyStore.getSession(workspaceId, sessionId);
+      if (latest && followUpSuggestionsEpoch === epoch) {
+        let changed = false;
+        const nextMessages = latest.messages.map((message) => {
+          if (message.id !== assistantMessageId) return message;
+          changed = true;
+          return { ...message, followUpSuggestions: suggestions };
+        });
+        if (changed) {
+          await historyStore.updateSession(workspaceId, sessionId, {
+            messages: nextMessages,
+            preserveUpdatedAt: true,
+          });
+        }
+      }
+      if (followUpSuggestionsEpoch !== epoch) return;
+
+      applyFollowUpSuggestionsToSession(
+        workspaceId,
+        sessionId,
+        assistantMessageId,
+        suggestions,
+      );
+    } catch {
+      /* best-effort: follow-up suggestions must never disturb chat completion */
+    } finally {
+      followUpSuggestionsInFlight.delete(inFlightKey);
+    }
+  })();
+}
+
 function messagesThroughAssistantReply(
   messages: Message[],
   messageId: string,
@@ -3717,12 +3830,23 @@ async function createNewChatSession(
       parentSessionId: options.parentSessionId,
       topicOrigin: options.topicOrigin,
     });
+    // 项目级编程渠道：新建会话优先 pin 项目设置的渠道/模型，高于全局默认。
+    const projectSelection = projectCodingGatewaySelectionFromMetadata(
+      state.workspaces.find((item) => item.id === state.activeWorkspaceId)
+        ?.metadata,
+    );
     useStore.setState((s) => {
       const sessionKey = {
         workspaceId: s.activeWorkspaceId ?? null,
         sessionId: session.id,
       };
-      const composerPatch = composerPatchForSession(s, sessionKey, workflow);
+      const composerPatch = composerPatchForSession(
+        s,
+        sessionKey,
+        workflow,
+        defaultSessionComposer(),
+        projectSelection,
+      );
       return {
         workflow: composerPatch.workflow,
         composer: composerPatch.composer,
@@ -3771,6 +3895,10 @@ async function createNewChatSession(
     workspace?.path,
     workspaceFoldersFromMetadata(workspace?.metadata),
   );
+  // 项目级编程渠道：新建会话优先 pin 项目设置的渠道/模型，高于全局默认。
+  const projectSelection = projectCodingGatewaySelectionFromMetadata(
+    workspace?.metadata,
+  );
   // Publish the persistence barrier before the optimistic session is visible.
   // Skill bindings must never race the first history record into existence.
   const persistenceKey = runKey(workspaceId, sessionId);
@@ -3795,6 +3923,7 @@ async function createNewChatSession(
       sessionKey,
       nextWorkflow,
       fallbackComposer,
+      projectSelection,
     );
     saveComposerSoon({
       // A background child must not overwrite the parent's active composer.
@@ -8408,6 +8537,25 @@ ${previousReply.slice(0, 4000)}
             directRoute,
             cwd: ch.workspaceRootPath ?? undefined,
           });
+          if (
+            !ch.abortController.signal.aborted &&
+            !options?.scheduledTaskRun &&
+            !options?.externalSession &&
+            !options?.onChatTerminal &&
+            !replayFavoriteSimpleChat
+          ) {
+            scheduleFollowUpSuggestions({
+              workspaceId: ch.workspaceId,
+              sessionId: ch.sessionId,
+              assistantMessageId: turnMessageId,
+              userText: turnText,
+              assistantText: finalProse,
+              locale: state.locale,
+              gatewaySelection,
+              directRoute,
+              cwd: ch.workspaceRootPath ?? undefined,
+            });
+          }
           stampUsageOnMessage(turnMessageId, usageBefore, explicitUsageDelta());
           skillFinalAnswer = finalProse;
           skillTerminal = ch.abortController.signal.aborted ? 'cancelled' : 'completed';
@@ -9400,6 +9548,8 @@ export function __resetSimpleChatRuntimeForTests(): void {
   sessionTitleNamingInFlight.clear();
   sessionIntentAutoTitles.clear();
   sessionTitleNamingEpoch += 1;
+  followUpSuggestionsInFlight.clear();
+  followUpSuggestionsEpoch += 1;
   syncQueuedChatMessageIds();
   useStore.setState({ editingQueuedChatMessageId: null });
   chatNativeSessions.clear();
@@ -10631,14 +10781,26 @@ export function messageFreshness(message: Message): number {
  */
 export function newerMessage(base: Message, update: Message): Message {
   const newer = messageFreshness(update) - messageFreshness(base);
-  if (newer !== 0) return newer > 0 ? update : base;
+  if (newer !== 0) {
+    const winner = newer > 0 ? update : base;
+    const loser = newer > 0 ? base : update;
+    if (!winner.followUpSuggestions && loser.followUpSuggestions) {
+      return { ...winner, followUpSuggestions: loser.followUpSuggestions };
+    }
+    return winner;
+  }
   // Legacy mid-stream writes could stamp the same completedAt on a placeholder
   // and its later snapshot. Only resolve the obvious placeholder case; an
   // equal-time substantive disk result remains authoritative.
   const pending = (message: Message) => message.role === 'assistant' &&
     /^⟳\s*生成中[.…]*$/u.test(stripCliProgressMarkers(transcriptText(message)).trim());
   const hasContent = !!transcriptText(update) || extractToolSentinels(update.text).patches.some(isPersistentToolPatch);
-  return pending(base) && !pending(update) && hasContent ? update : base;
+  const chosen = pending(base) && !pending(update) && hasContent ? update : base;
+  const other = chosen === base ? update : base;
+  if (!chosen.followUpSuggestions && other.followUpSuggestions) {
+    return { ...chosen, followUpSuggestions: other.followUpSuggestions };
+  }
+  return chosen;
 }
 
 /**

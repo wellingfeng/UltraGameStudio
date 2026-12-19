@@ -122,6 +122,17 @@ export interface ProjectAutomationSettings {
   allowThirdPartyInstall: boolean;
 }
 
+/**
+ * Project-level default coding channel. New chat sessions in this project pin
+ * this channel/model/thinking as their composer gateway selection, ahead of the
+ * global coding-channel default. `null` means "follow the global setting".
+ */
+export interface ProjectCodingChannelSettings {
+  providerId: string;
+  model: string;
+  thinkingLevel?: string;
+}
+
 export interface ProjectSettings {
   schemaVersion: 1;
   engine: ProjectEngineKind | 'auto';
@@ -142,6 +153,7 @@ export interface ProjectSettings {
   sprite: ProjectSpriteSettings;
   uiDesign: ProjectUiDesignSettings;
   automation: ProjectAutomationSettings;
+  codingChannel: ProjectCodingChannelSettings | null;
   updatedAt?: string;
 }
 
@@ -183,6 +195,24 @@ function isProjectGameExpertEngine(value: unknown): value is ProjectGameExpertEn
 
 function isProjectSpriteMode(value: unknown): value is ProjectSpriteMode {
   return value === 'commercial' || value === 'local-open';
+}
+
+export function normalizeProjectCodingChannel(
+  value: unknown,
+): ProjectCodingChannelSettings | null {
+  if (!isRecord(value)) return null;
+  const providerId = typeof value.providerId === 'string' ? value.providerId.trim() : '';
+  const model = typeof value.model === 'string' ? value.model.trim() : '';
+  if (!providerId || !model) return null;
+  const thinkingLevel =
+    typeof value.thinkingLevel === 'string' && value.thinkingLevel.trim()
+      ? value.thinkingLevel.trim()
+      : undefined;
+  return {
+    providerId,
+    model,
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+  };
 }
 
 export function isGameProjectEngine(
@@ -313,6 +343,7 @@ export function emptyProjectSettings(): ProjectSettings {
       autoStartMcp: false,
       allowThirdPartyInstall: false,
     },
+    codingChannel: null,
   };
 }
 
@@ -416,6 +447,7 @@ export function projectSettingsFromMetadata(
       autoStartMcp: automation.autoStartMcp === true,
       allowThirdPartyInstall: automation.allowThirdPartyInstall === true,
     },
+    codingChannel: normalizeProjectCodingChannel(raw.codingChannel),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined,
   };
 }

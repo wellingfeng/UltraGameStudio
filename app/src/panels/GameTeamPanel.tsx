@@ -1580,7 +1580,7 @@ function OrgFlowNodeCard({ data, selected }: NodeProps) {
       className={cn(
         "group relative overflow-hidden rounded-md border bg-panel/95 text-left shadow-[var(--node-shadow)] backdrop-blur transition-colors",
         selected
-          ? "border-accent bg-panel-2 shadow-[0_0_0_1px_var(--accent),0_12px_34px_-16px_var(--accent)]"
+          ? "border-accent bg-panel-2"
           : "border-border-soft hover:border-accent/55 hover:bg-panel-2",
       )}
       style={{ width: ORG_CARD_WIDTH, minHeight: ORG_CARD_HEIGHT }}

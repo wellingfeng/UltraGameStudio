@@ -127,6 +127,33 @@ export function appendAgentUsage(record: Omit<AgentUsageRecord, 'id'>): void {
   } catch { /* Usage tracking must not interrupt the model call. */ }
 }
 
+/**
+ * 近 7 天每个模型的调用次数（key 为小写模型 id），用于模型下拉的频率排序。
+ * 模型名取自调用时解析出的真实 id（route.model），与选择器选项 id 一致。
+ */
+export function modelUsageCounts(now = Date.now()): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const row of readAgentUsageHistory(now)) {
+    const key = row.model.trim().toLowerCase();
+    if (!key) continue;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * 按近 7 天调用频率降序排序；次数相同（含都没用过）保持原有相对顺序，
+ * 所以新装/清过历史时列表顺序与排序前完全一致。
+ */
+export function sortByModelUsage<T>(items: readonly T[], idOf: (item: T) => string, now = Date.now()): T[] {
+  if (items.length < 2) return [...items];
+  const counts = modelUsageCounts(now);
+  return items
+    .map((item, index) => ({ item, index, count: counts.get(idOf(item).trim().toLowerCase()) ?? 0 }))
+    .sort((a, b) => b.count - a.count || a.index - b.index)
+    .map((entry) => entry.item);
+}
+
 export function subscribeAgentUsageHistory(listener: () => void): () => void {
   if (typeof window === 'undefined') return () => {};
   const onStorage = (event: StorageEvent) => { if (event.key === HISTORY_KEY) listener(); };

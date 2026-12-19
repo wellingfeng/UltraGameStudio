@@ -17,8 +17,8 @@ import {
   Code2,
   Crosshair,
   File,
+  FileDiff,
   FilePen,
-  // FileDiff, // 工作区改动 tab 已移除，不再使用该图标。
   FileText,
   Folder,
   FolderOpen,
@@ -39,6 +39,7 @@ import GameTeamPanel, {
   OPEN_GAME_TEAM_DETAILS_EVENT,
   type OpenGameTeamDetailsEventDetail,
 } from '@/panels/GameTeamPanel';
+import WorkspaceReviewPane from '@/panels/WorkspaceReviewPane';
 import {
   OPEN_PROJECT_RIGHT_PANEL_FILE_PREVIEW_EVENT,
   OPEN_PROJECT_RIGHT_PANEL_SESSION_FILES_EVENT,
@@ -72,6 +73,9 @@ import {
   PROJECT_FILE_TREE_MIN_WIDTH,
   projectFileTreeDefaultWidth,
   projectFileTreeMaxWidth,
+  REVIEW_PANEL_MIN_WIDTH,
+  reviewPanelDefaultWidth,
+  reviewPanelMaxWidth,
 } from '@/lib/projectFileTreeSizing';
 import {
   listWorkspaceDirectory,
@@ -889,7 +893,7 @@ export default function ProjectFileTree() {
     const stored = window.localStorage.getItem(
       'ultragamestudio.projectRightPanelTab.v1',
     );
-    return stored === 'session' ? stored : 'files';
+    return stored === 'session' || stored === 'review' ? stored : 'files';
   });
   useEffect(() => {
     window.dispatchEvent(new CustomEvent(PROJECT_RIGHT_PANEL_VISIBILITY_EVENT, { detail: { open: panelOpen, tab: panelTab } }));
@@ -1177,6 +1181,13 @@ export default function ProjectFileTree() {
     max: projectFileTreeMaxWidth(),
     edge: 'left',
   });
+  const { width: reviewWidth, onResizeStart: onReviewResizeStart } = useResizableWidth({
+    storageKey: 'ultragamestudio.projectReviewPanelWidth.v1',
+    defaultWidth: reviewPanelDefaultWidth(),
+    min: REVIEW_PANEL_MIN_WIDTH,
+    max: reviewPanelMaxWidth(),
+    edge: 'left',
+  });
   const fileScrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const element = fileScrollRef.current;
@@ -1292,7 +1303,7 @@ export default function ProjectFileTree() {
   useEffect(() => {
     const selectTab = (event: Event) => {
       const tab = (event as CustomEvent<{ tab: ProjectPanelTab }>).detail?.tab;
-      if (tab !== 'files' && tab !== 'session') return;
+      if (tab !== 'files' && tab !== 'session' && tab !== 'review') return;
       const close = panelOpen && panelTab === tab && !previewRef && !teamDetailsPreview;
       setPreviewRef(null);
       setTeamDetailsPreview(null);
@@ -2244,17 +2255,22 @@ export default function ProjectFileTree() {
 
   if (!panelOpen) return null;
 
+  const isReviewTabActive = panelTab === 'review' && !previewPanelOpen;
+  const activePanelWidth = isReviewTabActive ? reviewWidth : width;
+  const activeResizeStart = isReviewTabActive ? onReviewResizeStart : onResizeStart;
+
   return (
     <>
       <aside
         ref={panelRef}
         id="ugs-project-file-panel"
         data-ugs-project-file-panel="true"
+        data-ugs-project-panel-tab={panelTab}
         className="relative flex h-full shrink-0 flex-col border-l border-border bg-panel"
-        style={{ width }}
+        style={{ width: activePanelWidth }}
       >
         <div
-          onMouseDown={onResizeStart}
+          onMouseDown={activeResizeStart}
           title={t(locale, 'common.resizeWidth')}
           data-file-preview-ignore-outside-pointer="true"
           className="group absolute -left-1 bottom-0 top-0 z-20 flex w-2 cursor-col-resize items-center justify-center"
@@ -2354,6 +2370,20 @@ export default function ProjectFileTree() {
                   </span>
                 )}
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panelTab === 'review'}
+                onClick={() => updatePanelTab('review')}
+                title={t(locale, 'review.title')}
+                className={
+                  'flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded px-2 text-xs transition-colors hover:text-fg ' +
+                  (panelTab === 'review' ? 'bg-panel-2 text-fg' : 'text-fg-faint')
+                }
+              >
+                <FileDiff size={13} className="shrink-0 text-accent" />
+                <span className="truncate">{t(locale, 'review.tab')}</span>
+              </button>
             </div>
             {panelTab === 'files' && (
               <div className="ml-auto flex shrink-0 gap-0.5 rounded-md bg-panel-2/40 p-0.5">
@@ -2405,7 +2435,7 @@ export default function ProjectFileTree() {
         {/* 工作区文件夹条：展示当前会话挂载的多个文件夹（在“项目设置 → 概览”中配置，
             新建对话自动继承）。仅 2 个及以上文件夹时显示；高度随数量增长，但最多显示
             3 个，超出可滚动。点击切换当前浏览的文件夹根。 */}
-        {panelTab === 'files' && rootFolders.length > 1 && (
+        {(panelTab === 'files' || panelTab === 'review') && rootFolders.length > 1 && (
           <div
             className="shrink-0 overflow-y-auto border-b border-border-soft px-1.5 py-1"
             style={{ maxHeight: folderBarMaxHeight }}
@@ -2440,25 +2470,41 @@ export default function ProjectFileTree() {
           </div>
         )}
 
-        <div
-          ref={fileScrollRef}
-          className={
-            'min-h-0 flex-1 ' +
-            'overflow-auto py-1 ugs-autohide-scroll'
-          }
-        >
-          {panelTab === 'session' ? (
-            renderSessionFiles()
-          ) : !selectedRootPath ? (
-            <div className="px-3 py-4 text-sm leading-relaxed text-fg-faint">
-              {t(locale, 'projectTree.empty')}
-            </div>
-          ) : viewMode === 'preview' ? (
-            renderPreviewMode()
-          ) : (
-            renderDirectory('', 0)
-          )}
-        </div>
+        {panelTab === 'review' ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <WorkspaceReviewPane
+              rootPath={selectedRootPath}
+              locale={locale}
+              panelWidth={activePanelWidth}
+              onOpenFilePreview={(ref, cwd) => {
+                setTeamDetailsPreview(null);
+                setPreviewCwd(cwd);
+                setPreviewDiffEnabled(true);
+                setPreviewRef(ref);
+              }}
+            />
+          </div>
+        ) : (
+          <div
+            ref={fileScrollRef}
+            className={
+              'min-h-0 flex-1 ' +
+              'overflow-auto py-1 ugs-autohide-scroll'
+            }
+          >
+            {panelTab === 'session' ? (
+              renderSessionFiles()
+            ) : !selectedRootPath ? (
+              <div className="px-3 py-4 text-sm leading-relaxed text-fg-faint">
+                {t(locale, 'projectTree.empty')}
+              </div>
+            ) : viewMode === 'preview' ? (
+              renderPreviewMode()
+            ) : (
+              renderDirectory('', 0)
+            )}
+          </div>
+        )}
         {/* 「会话文件」tab 的列表随消息流实时更新，无需手动刷新按钮；仅文件树 tab
             提供刷新（重新列目录）。 */}
         {panelTab === 'files' && (

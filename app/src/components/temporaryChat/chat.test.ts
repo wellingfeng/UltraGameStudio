@@ -299,4 +299,59 @@ describe('isolated temporary chat', () => {
     expect(quota.storageError).toContain('保存失败');
     write.mockRestore();
   });
+  it('propagates status progress immediately and batches rapid deltas before flushing on done', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture();
+      await f.chat.refresh();
+      f.chat.send('核实一下引擎源码');
+      f.changed.mockClear();
+
+      f.callbacks[0]({ type: 'status', label: '正在搜索「MobileBasePass」…' });
+      expect(f.chat.state.status).toBe('正在搜索「MobileBasePass」…');
+      expect(f.chat.state.turns[0].progress).toBe('正在搜索「MobileBasePass」…');
+      expect(f.changed).toHaveBeenCalledTimes(1);
+
+      f.callbacks[0]({ type: 'delta', text: '先' });
+      expect(f.chat.state.turns[0].progress).toBeUndefined();
+      expect(f.changed).toHaveBeenCalledTimes(2);
+
+      f.callbacks[0]({ type: 'delta', text: '查' });
+      f.callbacks[0]({ type: 'delta', text: '看' });
+      expect(f.chat.state.turns[0].assistant).toBe('先查看');
+      expect(f.changed).toHaveBeenCalledTimes(2);
+
+      vi.advanceTimersByTime(45);
+      expect(f.changed).toHaveBeenCalledTimes(3);
+
+      f.callbacks[0]({ type: 'delta', text: '完毕' });
+      f.callbacks[0]({ type: 'done' });
+      expect(f.changed).toHaveBeenCalledTimes(4);
+      expect(f.chat.state.turns[0]).toMatchObject({ assistant: '先查看完毕', status: 'done' });
+      expect(f.chat.state.turns[0].progress).toBeUndefined();
+      f.chat.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('trims outbound history to the most recent 10 turns while keeping all turns in UI state', async () => {
+    const f = fixture();
+    try {
+      await f.chat.refresh();
+      for (let i = 1; i <= 12; i++) {
+        f.chat.send(`问${i}`);
+        f.callbacks[i - 1]({ type: 'delta', text: `答${i}` });
+        f.callbacks[i - 1]({ type: 'done' });
+      }
+      f.chat.send('问13');
+      expect(f.chat.state.turns).toHaveLength(13);
+      const sent = f.requests[12].messages;
+      expect(sent).toHaveLength(21);
+      expect(sent[0]).toEqual({ role: 'user', content: '问3' });
+      expect(sent[1]).toEqual({ role: 'assistant', content: '答3' });
+      expect(sent.at(-1)).toEqual({ role: 'user', content: '问13' });
+    } finally {
+      f.chat.dispose();
+    }
+  });
 });

@@ -17,6 +17,7 @@ import type { OpenFileFn } from '@/components/ai/FileChip';
 import { parentDirectoryPath, type FileRef } from '@/components/ai/lib/filePath';
 import { openLocalPath } from '@/lib/tauri';
 import ScheduledTaskDialog from './ScheduledTaskDialog';
+import ScheduledTaskChannelSelect from './ScheduledTaskChannelSelect';
 import './ScheduledTasksPanel.css';
 
 const entryKey = ({ session, workspaceId }: ScheduledSession) => `${workspaceId ?? ''}/${session.id}`;
@@ -208,12 +209,15 @@ export default function ScheduledTasksPanel({ locale, onClose }: { locale: Local
                       <button type="button" disabled={pending !== null} onClick={() => void action(key, () => run(entry))} className="scheduled-task-primary"><Zap size={13} />{scheduleText(locale, 'run')}</button>
                     </div>
                   </div>
-                  <dl className="scheduled-task-metadata">
+                  <div className="scheduled-task-metadata-row">
+                    <dl className="scheduled-task-metadata">
                     <dt className="text-fg-faint">{scheduleText(locale, task.onceAt !== undefined ? 'once' : task.cronExpression ? 'cron' : 'weekly')}</dt><dd className="font-mono">{task.cronExpression ?? (task.onceAt !== undefined ? dateLabel(task.onceAt, task.timeZone) : `${task.weekdays.join(', ')} · ${task.hour.toString().padStart(2, '0')}:${task.minute.toString().padStart(2, '0')}:${task.second.toString().padStart(2, '0')}`)}</dd>
                     <dt className="text-fg-faint">{scheduleText(locale, 'last')}</dt><dd>{task.lastRunAt ? dateLabel(task.lastRunAt, task.timeZone) : '—'}</dd>
                     <dt className="text-fg-faint">{scheduleText(locale, 'next')}</dt><dd>{task.enabled ? next ? dateLabel(next, task.timeZone) : '—' : scheduleText(locale, 'paused')}</dd>
                     <dt className="text-fg-faint">{scheduleText(locale, 'timeZone')}</dt><dd>{task.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone}</dd>
-                  </dl>
+                    </dl>
+                    <ScheduledTaskChannelSelect sessionKey={{ workspaceId, sessionId: session.id }} locale={locale} disabled={pending !== null} />
+                  </div>
                   <h3 className="scheduled-task-label">{scheduleText(locale, 'prompt')}</h3>
                   <p className="scheduled-task-prompt">{task.reminderText}</p>
                   {task.lastError && <p className="mb-3 break-words text-xs text-status-error">{task.lastError}</p>}

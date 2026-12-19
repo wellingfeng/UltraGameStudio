@@ -89,6 +89,7 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
       if (!disposed.current) setError(reason instanceof Error ? reason.message : String(reason));
     });
   }, []);
+  const lastInitialUrl = useRef<string | undefined>(undefined);
   const navigate = useCallback((input: string) => {
     const next = browserAddress(input);
     if (!next) return;
@@ -98,6 +99,7 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
       return;
     }
     showingFile.current = false;
+    lastInitialUrl.current = next;
     setAddress(next);
     setUrl(next);
     useFilePreviewTabs.getState().setBrowserLocation(browserId, next, true);
@@ -111,11 +113,11 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
     });
   }, [bounds, browserId, desktop, enqueue]);
 
-  const initialNavigated = useRef(false);
   useEffect(() => {
-    if (initialNavigated.current || file || !initialUrl?.trim()) return;
-    initialNavigated.current = true;
-    navigate(initialUrl);
+    const next = initialUrl?.trim();
+    if (file || !next || next === lastInitialUrl.current) return;
+    lastInitialUrl.current = next;
+    navigate(next);
   }, [file, initialUrl, navigate]);
 
   useEffect(() => {
@@ -127,6 +129,7 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
     if (desktop) {
       void listen<{ browserId: string; url: string }>('ugs:browser-location', ({ payload }) => {
         if (payload.browserId !== browserId || showingFile.current) return;
+        lastInitialUrl.current = payload.url;
         if (!editing.current) setAddress(payload.url);
         setUrl(payload.url);
         useFilePreviewTabs.getState().setBrowserLocation(browserId, payload.url);

@@ -135,7 +135,7 @@ if (-not $SkipModel) {
 if (-not $NoLaunch) {
   $launch = if (Test-Path -LiteralPath $RunBat) { $RunBat } else { $RunCpuBat }
   Write-Step "启动 ComfyUI 服务（127.0.0.1:8188）..."
-  Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$launch`"" -WorkingDirectory $RuntimeDir
+  Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$launch`"" -WorkingDirectory $RuntimeDir -WindowStyle Hidden
   for ($i = 0; $i -lt 60; $i++) {
     Start-Sleep -Seconds 2
     try {

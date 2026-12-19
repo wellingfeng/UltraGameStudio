@@ -281,3 +281,50 @@ it('拖拽输入区顶部调整高度，并在输入、窗口变化和取消拖�
   listeners.get('resize')!(new win.Event('resize'));
   expect(inputHeight()).toBe(114);
 });
+
+it('运行态持续展示工具进度并隐藏复制按钮，且增量更新时不重建历史回合 DOM', () => {
+  const { doc, publish } = mount();
+  const base = {
+    models: [{ providerId: 'p', model: 'm', label: '测试' }],
+    selected: 0,
+    busy: true,
+    status: '正在搜索「MobileBasePass」…',
+    error: '',
+    storageError: '',
+    sessionId: 's1',
+    sessions: [{ id: 's1', title: '测试', updatedAt: 1 }],
+  };
+  publish({
+    ...base,
+    turns: [
+      { user: '历史问题', assistant: '历史回答', status: 'done' },
+      { user: '核实源码', assistant: '我先去引擎源码里核实。', status: 'running', progress: '正在搜索「MobileBasePass」…' },
+    ],
+  });
+  const firstTurnBefore = doc.querySelectorAll('.turn')[0];
+  expect(doc.querySelector('.turn-progress')?.textContent).toContain('正在搜索「MobileBasePass」…');
+  expect(doc.querySelectorAll('.turn')[1].querySelector('[aria-label="复制回答 2"]')).toBeNull();
+
+  publish({
+    ...base,
+    turns: [
+      { user: '历史问题', assistant: '历史回答', status: 'done' },
+      { user: '核实源码', assistant: '我先去引擎源码里核实。\n\n已确认。', status: 'running', progress: '正在读取 MobileBasePass.cpp…' },
+    ],
+  });
+  expect(doc.querySelectorAll('.turn')[0]).toBe(firstTurnBefore);
+  expect(doc.querySelector('.turn-progress')?.textContent).toContain('正在读取 MobileBasePass.cpp…');
+
+  publish({
+    ...base,
+    busy: false,
+    status: '可以继续追问',
+    turns: [
+      { user: '历史问题', assistant: '历史回答', status: 'done' },
+      { user: '核实源码', assistant: '我先去引擎源码里核实。\n\n已确认。', status: 'done' },
+    ],
+  });
+  expect(doc.querySelectorAll('.turn')[0]).toBe(firstTurnBefore);
+  expect(doc.querySelector('.turn-progress')).toBeNull();
+  expect(doc.querySelectorAll('.turn')[1].querySelector('[aria-label="复制回答 2"]')).not.toBeNull();
+});

@@ -16,9 +16,34 @@ export function registerVisibleSource(source: ContextSource): () => void {
   window.dispatchEvent(new Event(SOURCE_CHANGED_EVENT));
   return () => { visibleSources.delete(id); window.dispatchEvent(new Event(SOURCE_CHANGED_EVENT)); };
 }
-const LIMIT = 60000;
+const LIMIT = 20000;
+const SESSION_FILE_CACHE_TTL_MS = 30_000;
+const SESSION_FILE_CACHE_MAX = 64;
+type CachedSessionFile = { at: number; path: string; text: string; truncated?: boolean };
+const sessionFileCache = new Map<string, CachedSessionFile>();
+
+async function readSessionTextFile(path: string, cwd: string): Promise<CachedSessionFile | undefined> {
+  const key = `${cwd}\0${path}`;
+  const now = Date.now();
+  const cached = sessionFileCache.get(key);
+  if (cached && now - cached.at < SESSION_FILE_CACHE_TTL_MS) return cached;
+  try {
+    const file = await previewLocalFile(path, { cwd });
+    if (file.kind !== 'text' || file.text == null) return undefined;
+    const entry: CachedSessionFile = { at: now, path: file.path, text: file.text, truncated: file.truncated };
+    if (sessionFileCache.size >= SESSION_FILE_CACHE_MAX) {
+      const oldest = sessionFileCache.keys().next().value;
+      if (oldest !== undefined) sessionFileCache.delete(oldest);
+    }
+    sessionFileCache.set(key, entry);
+    return entry;
+  } catch {
+    return undefined;
+  }
+}
+
 function limited(text: string): { text: string; note?: string } {
-  return text.length > LIMIT ? { text: text.slice(0, LIMIT), note: '内容过长，仅引用前 6 万字' } : { text };
+  return text.length > LIMIT ? { text: text.slice(0, LIMIT), note: '内容过长，仅引用前 2 万字' } : { text };
 }
 
 export function fileSource(ref: FileRef, cwd?: string): ContextSource {
@@ -104,17 +129,23 @@ export function sessionSource(sessionId: string, workspace: string): ContextSour
     if (header.length + transcript.length > LIMIT) {
       const marker = '……（更早的记录已省略）\n\n';
       transcript = marker + transcript.slice(-(LIMIT - header.length - marker.length));
-      notes.push('会话过长，仅引用最近 6 万字');
+      notes.push('会话过长，仅引用最近 2 万字');
     }
     let text = header + transcript;
     const omitted: string[] = [];
-    for (const entry of extractSessionFiles(messages)) {
-      if (text.length >= LIMIT) { omitted.push(entry.basename); continue; }
-      try {
-        const file = await previewLocalFile(entry.path, { cwd: state.composer.workspace });
-        if (file.kind !== 'text' || file.text == null) { omitted.push(entry.basename); continue; }
-        text += `\n\n会话文件：${file.path}\n${file.text}${file.truncated ? '\n（文件已截断）' : ''}`;
-      } catch { omitted.push(entry.basename); }
+    const entries = extractSessionFiles(messages);
+    if (entries.length) {
+      if (text.length >= LIMIT) {
+        omitted.push(...entries.map(entry => entry.basename));
+      } else {
+        const files = await Promise.all(entries.map(entry => readSessionTextFile(entry.path, state.composer.workspace)));
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          const file = files[i];
+          if (text.length >= LIMIT || !file) { omitted.push(entry.basename); continue; }
+          text += `\n\n会话文件：${file.path}\n${file.text}${file.truncated ? '\n（文件已截断）' : ''}`;
+        }
+      }
     }
     const result = limited(text);
     if (result.note) notes.push('会话文件内容过长，已截断');

@@ -100,6 +100,7 @@ function main() {
     cwd: opts.cwd,
     stdio: 'inherit',
     shell: false,
+    windowsHide: true,
   });
 
   const manifest = {

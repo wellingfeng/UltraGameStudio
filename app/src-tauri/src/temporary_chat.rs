@@ -21,6 +21,19 @@ type Tasks = HashMap<String, tauri::async_runtime::JoinHandle<()>>;
 static TASKS: OnceLock<Mutex<Tasks>> = OnceLock::new();
 fn tasks() -> &'static Mutex<Tasks> { TASKS.get_or_init(Default::default) }
 
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .pool_max_idle_per_host(4)
+            .build()
+            .map_err(|_| "无法初始化聊天连接".to_string())
+    }).as_ref().map_err(Clone::clone)
+}
+
 fn require_app(window: &tauri::Webview) -> Result<(), String> {
     let url = window.url().map_err(|_| "无法验证聊天请求来源")?;
     let trusted = matches!(url.as_str().split('/').take(3).collect::<Vec<_>>().join("/").as_str(),
@@ -202,9 +215,14 @@ enum ChatThinking {
     AnthropicDisabled,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
-pub enum ChatEvent { Delta { text: String }, Done, Error { message: String } }
+pub enum ChatEvent {
+    Delta { text: String },
+    Status { label: String },
+    Done,
+    Error { message: String },
+}
 
 fn listed_models(provider: &Provider, cache: &Value) -> Vec<String> {
     // Match providerModelOptions and providerModelCacheKey in modelLists.ts.
@@ -232,7 +250,28 @@ fn listed_models(provider: &Provider, cache: &Value) -> Vec<String> {
         .collect()
 }
 
+/// 渠道列表每次发送都要读盘并解密凭据，缓存 30 秒降低窗口打开与发送延迟；
+/// 设置变更后最多 30 秒生效，与手动刷新的体感一致。
+type ProviderCache = Option<(std::time::Instant, Vec<(Provider, Vec<String>)>)>;
+static PROVIDER_CACHE: OnceLock<Mutex<ProviderCache>> = OnceLock::new();
+fn provider_cache() -> &'static Mutex<ProviderCache> { PROVIDER_CACHE.get_or_init(Default::default) }
+
 async fn providers() -> Result<Vec<(Provider, Vec<String>)>, String> {
+    if let Ok(guard) = provider_cache().lock() {
+        if let Some((at, cached)) = &*guard {
+            if at.elapsed() < std::time::Duration::from_secs(30) {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let loaded = load_providers().await?;
+    if let Ok(mut guard) = provider_cache().lock() {
+        *guard = Some((std::time::Instant::now(), loaded.clone()));
+    }
+    Ok(loaded)
+}
+
+async fn load_providers() -> Result<Vec<(Provider, Vec<String>)>, String> {
     let settings = crate::storage_paths::global_root()?.join("settings");
     let raw = std::fs::read_to_string(settings.join("providers.v1.json")).map_err(|_| "请先在设置中配置模型渠道".to_string())?;
     let mut providers: Vec<Provider> = serde_json::from_str(&raw).map_err(|_| "模型渠道配置格式错误".to_string())?;
@@ -364,19 +403,33 @@ fn body(request: &ChatRequest, protocol: ChatProtocol, project: Option<&project:
     let anthropic = protocol == ChatProtocol::Anthropic;
     let mut conversation: Vec<Value> = request.messages.iter().map(|m| json!(m)).collect();
     if let Some(context) = &request.context {
-        let last = conversation.last_mut().expect("validated request");
-        let prompt = shared_prompt(context, &request.messages.last().unwrap().content);
+        // 固定附加在首条 user 消息，保持多轮追问时的前缀稳定以命中服务端 Prompt Cache。
+        let first = conversation.first_mut().expect("validated request");
+        let prompt = shared_prompt(context, &request.messages.first().expect("validated request").content);
         if let Some(image) = &context.image {
-            last["content"] = if anthropic {
-                json!([{ "type": "image", "source": { "type": "base64", "media_type": image.mime, "data": image.base64 } }, { "type": "text", "text": prompt }])
+            first["content"] = if anthropic {
+                json!([
+                    { "type": "image", "source": { "type": "base64", "media_type": image.mime, "data": image.base64 } },
+                    { "type": "text", "text": prompt, "cache_control": { "type": "ephemeral" } }
+                ])
             } else {
                 json!([{ "type": "text", "text": prompt }, { "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", image.mime, image.base64) } }])
             };
-        } else { last["content"] = json!(prompt); }
+        } else if anthropic {
+            first["content"] = json!([{ "type": "text", "text": prompt, "cache_control": { "type": "ephemeral" } }]);
+        } else {
+            first["content"] = json!(prompt);
+        }
     }
-    let mut payload = if anthropic { json!({ "model": request.model, "stream": true, "max_tokens": 4096,
-        "system": system, "messages": conversation }) }
-    else {
+    let mut payload = if anthropic {
+        json!({
+            "model": request.model,
+            "stream": true,
+            "max_tokens": 4096,
+            "system": [{ "type": "text", "text": system, "cache_control": { "type": "ephemeral" } }],
+            "messages": conversation
+        })
+    } else {
         let mut messages = vec![json!({"role":"system", "content":system})];
         messages.extend(conversation);
         json!({"model":request.model, "stream":true, "messages":messages})
@@ -409,11 +462,20 @@ struct StreamParser {
     pending: Vec<u8>, data: Vec<String>, done: bool, text: String, bytes: usize,
     text_prefix: String,
     raw_tool_text: Option<String>,
+    thinking_notified: bool,
     protocol: ChatProtocol,
     tools: Option<tools::ToolRound>,
 }
 impl StreamParser {
-    fn emit_text(&mut self, text: &str, emit: &mut impl FnMut(String) -> Result<(), String>) -> Result<(), String> {
+    fn emit_thinking(&mut self, emit: &mut impl FnMut(ChatEvent) -> Result<(), String>) -> Result<(), String> {
+        if self.thinking_notified {
+            return Ok(());
+        }
+        self.thinking_notified = true;
+        emit(ChatEvent::Status { label: "正在思考…".into() })
+    }
+
+    fn emit_text(&mut self, text: &str, emit: &mut impl FnMut(ChatEvent) -> Result<(), String>) -> Result<(), String> {
         if let Some(raw) = self.raw_tool_text.as_mut() {
             if raw.len() + text.len() > tools::MAX_DSML_BYTES {
                 return Err("渠道返回的工具调用过大".into());
@@ -441,18 +503,20 @@ impl StreamParser {
             }
             return self.flush_text_prefix(emit);
         }
+        self.thinking_notified = false;
         self.text.push_str(text);
-        emit(text.into())
+        emit(ChatEvent::Delta { text: text.into() })
     }
 
-    fn flush_text_prefix(&mut self, emit: &mut impl FnMut(String) -> Result<(), String>) -> Result<(), String> {
+    fn flush_text_prefix(&mut self, emit: &mut impl FnMut(ChatEvent) -> Result<(), String>) -> Result<(), String> {
         if self.text_prefix.is_empty() { return Ok(()); }
         let text = std::mem::take(&mut self.text_prefix);
+        self.thinking_notified = false;
         self.text.push_str(&text);
-        emit(text)
+        emit(ChatEvent::Delta { text })
     }
 
-    fn frame(&mut self, emit: &mut impl FnMut(String) -> Result<(), String>) -> Result<(), String> {
+    fn frame(&mut self, emit: &mut impl FnMut(ChatEvent) -> Result<(), String>) -> Result<(), String> {
         if self.data.is_empty() { return Ok(()); }
         let data = std::mem::take(&mut self.data).join("\n");
         if data.trim() == "[DONE]" { self.done = true; return Ok(()); }
@@ -466,10 +530,12 @@ impl StreamParser {
                 } else if part.get("functionCall").is_some() {
                     return Err("已拒绝渠道的工具调用，当前未启用项目读取".into());
                 }
-                if part["thought"] != true {
-                    if let Some(text) = part["text"].as_str().filter(|s| !s.is_empty()) {
-                        self.emit_text(text, emit)?;
+                if part["thought"] == true {
+                    if part["text"].as_str().is_some_and(|s| !s.is_empty()) {
+                        self.emit_thinking(emit)?;
                     }
+                } else if let Some(text) = part["text"].as_str().filter(|s| !s.is_empty()) {
+                    self.emit_text(text, emit)?;
                 }
             }
             self.done = gemini::finished(&v, candidate)?;
@@ -484,6 +550,13 @@ impl StreamParser {
                 !c["delta"]["function_call"].is_null() || c["finish_reason"] == "tool_calls" || c["finish_reason"] == "function_call")) {
             return Err("已拒绝渠道的工具调用，当前未启用项目读取".into());
         }
+        let is_thinking = v["choices"][0]["delta"]["reasoning_content"].as_str().is_some_and(|s| !s.is_empty())
+            || (v["type"] == "content_block_start" && matches!(v["content_block"]["type"].as_str(), Some("thinking" | "redacted_thinking")))
+            || (v["type"] == "content_block_delta" && v["delta"]["type"] == "thinking_delta"
+                && v["delta"]["thinking"].as_str().is_some_and(|s| !s.is_empty()));
+        if is_thinking {
+            self.emit_thinking(emit)?;
+        }
         let text = v["choices"][0]["delta"]["content"].as_str().or_else(||
             if v["type"] == "content_block_delta" && v["delta"]["type"] == "text_delta" {
                 v["delta"]["text"].as_str()
@@ -495,7 +568,7 @@ impl StreamParser {
         }
         Ok(())
     }
-    fn push(&mut self, bytes: &[u8], emit: &mut impl FnMut(String) -> Result<(), String>) -> Result<(), String> {
+    fn push(&mut self, bytes: &[u8], emit: &mut impl FnMut(ChatEvent) -> Result<(), String>) -> Result<(), String> {
         self.bytes += bytes.len();
         if self.bytes > 2 * 1024 * 1024 { return Err("渠道响应过大".into()); }
         self.pending.extend_from_slice(bytes);
@@ -516,6 +589,72 @@ impl StreamParser {
         }
         Ok(())
     }
+}
+
+fn trailing_newlines(prev: usize, text: &str) -> usize {
+    let mut count = prev;
+    for ch in text.chars() {
+        if ch == '\n' {
+            count = (count + 1).min(2);
+        } else if ch != '\r' {
+            count = 0;
+        }
+    }
+    count
+}
+
+fn separator_before(trailing_nl: usize, next_text: &str) -> Option<&'static str> {
+    let leading_nl = next_text.chars().take_while(|ch| *ch == '\n').count();
+    match trailing_nl + leading_nl {
+        0 => Some("\n\n"),
+        1 => Some("\n"),
+        _ => None,
+    }
+}
+
+fn describe_gemini_account_tool(event: &Value) -> String {
+    let name = event["tool_name"].as_str().unwrap_or_default();
+    let params = &event["parameters"];
+    let path = params["Path"]
+        .as_str()
+        .or_else(|| params["path"].as_str())
+        .or_else(|| params["file_path"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let short_path = |raw: &str| {
+        let normalized = raw.replace('\\', "/");
+        let parts: Vec<_> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+        let compact = if parts.len() > 2 {
+            format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+        } else {
+            normalized
+        };
+        if compact.chars().count() <= 48 {
+            compact
+        } else {
+            format!("{}…", compact.chars().take(47).collect::<String>())
+        }
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("read") || lower.contains("view") {
+        if let Some(path) = path {
+            return format!("正在读取 {}…", short_path(path));
+        }
+        return "正在读取项目文件…".into();
+    }
+    if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
+        return "正在搜索项目代码…".into();
+    }
+    if lower.contains("list") || lower.contains("dir") {
+        return "正在查看项目目录…".into();
+    }
+    if lower.contains("command") || lower.contains("shell") || lower.contains("bash") {
+        return "正在检索项目源码…".into();
+    }
+    if !name.is_empty() {
+        return format!("正在执行工具 {name}…");
+    }
+    "正在检索项目内容…".into()
 }
 
 async fn stream_gemini_account(
@@ -562,16 +701,12 @@ async fn stream_gemini_account(
         use std::process::{Command, Stdio};
 
         let mut cmd = Command::new(&binary);
+        crate::hide_console(&mut cmd);
         cmd.args(&args)
             .current_dir(&work_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
         crate::gemini_account::configure(&mut cmd, &Default::default())?;
 
         let mut child = cmd
@@ -606,6 +741,8 @@ async fn stream_gemini_account(
         let mut line = String::new();
         let mut total_text = 0usize;
         let mut received = false;
+        let mut trailing_nl = 0usize;
+        let mut need_separator = false;
         let mut stream_error: Option<String> = None;
         let mut last_tool_error: Option<String> = None;
 
@@ -630,26 +767,54 @@ async fn stream_gemini_account(
                 match event["type"].as_str() {
                     Some("message") if event["role"].as_str() == Some("assistant") => {
                         if let Some(text) = event["content"].as_str().filter(|s| !s.is_empty()) {
+                            if need_separator {
+                                need_separator = false;
+                                if let Some(sep) = separator_before(trailing_nl, text) {
+                                    total_text += sep.len();
+                                    trailing_nl = trailing_newlines(trailing_nl, sep);
+                                    if events.send(ChatEvent::Delta { text: sep.to_owned() }).is_err() {
+                                        stream_error = Some("聊天窗口已关闭".into());
+                                        break;
+                                    }
+                                }
+                            }
                             total_text += text.len();
                             if total_text > 60_000 {
                                 stream_error = Some("回复过长，已停止接收，请缩小问题范围".into());
                                 break;
                             }
                             received = true;
+                            trailing_nl = trailing_newlines(trailing_nl, text);
                             if events.send(ChatEvent::Delta { text: text.to_owned() }).is_err() {
                                 stream_error = Some("聊天窗口已关闭".into());
                                 break;
                             }
                         }
                     }
-                    Some("tool_result") if event["status"].as_str() == Some("error") => {
-                        if let Some(msg) = event["output"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            last_tool_error =
-                                Some(msg.lines().next().unwrap_or(msg).chars().take(240).collect());
+                    Some("tool_use") => {
+                        if received {
+                            need_separator = true;
+                        }
+                        let label = describe_gemini_account_tool(&event);
+                        if events.send(ChatEvent::Status { label }).is_err() {
+                            stream_error = Some("聊天窗口已关闭".into());
+                            break;
+                        }
+                    }
+                    Some("tool_result") => {
+                        if event["status"].as_str() == Some("error") {
+                            if let Some(msg) = event["output"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                last_tool_error =
+                                    Some(msg.lines().next().unwrap_or(msg).chars().take(240).collect());
+                            }
+                        }
+                        if events.send(ChatEvent::Status { label: "正在整理分析结果…".into() }).is_err() {
+                            stream_error = Some("聊天窗口已关闭".into());
+                            break;
                         }
                     }
                     Some("result") => {
@@ -885,8 +1050,7 @@ async fn stream(request: ChatRequest, events: &Channel<ChatEvent>) -> Result<(),
     }
     let protocol = ChatProtocol::for_provider(&p);
     let endpoint = endpoint(&p, protocol, &request.model)?;
-    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(30)).build().map_err(|_| "无法初始化聊天连接")?;
+    let client = http_client()?;
     let mut req = client.post(endpoint).header("Content-Type", "application/json").header("Accept", "text/event-stream");
     req = match protocol {
         ChatProtocol::Anthropic => req.header("x-api-key", &p.api_key).header("anthropic-version", "2023-06-01"),
@@ -894,14 +1058,17 @@ async fn stream(request: ChatRequest, events: &Channel<ChatEvent>) -> Result<(),
         ChatProtocol::OpenAi => req.bearer_auth(&p.api_key),
     };
     let payload = body(&request, protocol, project.as_ref());
-    stream_rounds(req, payload, protocol, project, |text| {
-        events.send(ChatEvent::Delta { text }).map_err(|_| "聊天窗口已关闭".into())
+    let tx = events.clone();
+    stream_rounds(req, payload, protocol, project, move |event| {
+        tx.send(event).map_err(|_| "聊天窗口已关闭".into())
     }).await
 }
 
 async fn stream_rounds(req: reqwest::RequestBuilder, mut payload: Value, protocol: ChatProtocol, project: Option<project::Project>,
-    mut emit: impl FnMut(String) -> Result<(), String>) -> Result<(), String> {
+    emit: impl Fn(ChatEvent) -> Result<(), String> + Send + Sync + Clone + 'static) -> Result<(), String> {
     let mut total_text = 0;
+    let mut trailing_nl = 0usize;
+    let mut need_separator = false;
     let mut calls_seen = 0;
     loop {
         let mut response = req.try_clone().ok_or("无法初始化聊天请求")?.body(payload.to_string()).send().await
@@ -914,10 +1081,22 @@ async fn stream_rounds(req: reqwest::RequestBuilder, mut payload: Value, protoco
         }
         let mut parser = StreamParser { protocol, tools: payload.get("tools").map(|_| tools::ToolRound::default()), ..Default::default() };
         while let Some(chunk) = response.chunk().await.map_err(|_| "连接中断，已保留收到的文本，可重试")? {
-            parser.push(&chunk, &mut |text| {
-                total_text += text.len();
-                if total_text > 60_000 { return Err("回复过长，已停止接收，请缩小问题范围".into()); }
-                emit(text)
+            parser.push(&chunk, &mut |event| match event {
+                ChatEvent::Delta { text } => {
+                    if need_separator {
+                        need_separator = false;
+                        if let Some(sep) = separator_before(trailing_nl, &text) {
+                            total_text += sep.len();
+                            trailing_nl = trailing_newlines(trailing_nl, sep);
+                            emit(ChatEvent::Delta { text: sep.into() })?;
+                        }
+                    }
+                    total_text += text.len();
+                    if total_text > 60_000 { return Err("回复过长，已停止接收，请缩小问题范围".into()); }
+                    trailing_nl = trailing_newlines(trailing_nl, &text);
+                    emit(ChatEvent::Delta { text })
+                }
+                other => emit(other),
             })?;
             if parser.done { break; }
         }
@@ -928,10 +1107,17 @@ async fn stream_rounds(req: reqwest::RequestBuilder, mut payload: Value, protoco
             }
             let calls = tools.call_count(protocol)?;
             if calls > 0 {
+                if total_text > 0 {
+                    need_separator = true;
+                }
                 let project = project.clone();
+                let status_emit = emit.clone();
                 let messages = tauri::async_runtime::spawn_blocking(move || {
-                    tools.execute(protocol, parser.text, &project)
+                    tools.execute(protocol, parser.text, &project, |label| {
+                        let _ = status_emit(ChatEvent::Status { label });
+                    })
                 }).await.map_err(|_| "项目文件读取失败")?;
+                emit(ChatEvent::Status { label: "已获取项目内容，正在继续分析…".into() })?;
                 calls_seen += calls;
                 let messages_key = if protocol == ChatProtocol::Gemini { "contents" } else { "messages" };
                 payload[messages_key].as_array_mut().expect("valid request messages").extend(messages);
@@ -951,8 +1137,14 @@ pub fn temporary_chat_start(window: tauri::Webview, request: ChatRequest, on_eve
     let id = request.request_id.clone();
     let task_id = id.clone();
     let handle = tauri::async_runtime::spawn(async move {
-        let event = match stream(request, &on_event).await {
-            Ok(()) => ChatEvent::Done, Err(message) => ChatEvent::Error { message },
+        // 任务 panic 时 JoinHandle 无人 await，前端会永远等不到终态事件；
+        // catch_unwind 兜底，保证任何内部错误都落成 Error 事件通知界面。
+        use futures_util::FutureExt;
+        let event = match std::panic::AssertUnwindSafe(stream(request, &on_event)).catch_unwind().await
+        {
+            Ok(Ok(())) => ChatEvent::Done,
+            Ok(Err(message)) => ChatEvent::Error { message },
+            Err(_) => ChatEvent::Error { message: "聊天任务内部错误，请重试".into() },
         };
         let _ = on_event.send(event);
         if let Ok(mut active) = tasks().lock() { active.remove(&id); }
@@ -1002,7 +1194,7 @@ mod tests {
         let account = gemini_account_prompt(&request, None);
         for prompt in [
             openai["messages"][0]["content"].as_str().unwrap(),
-            anthropic["system"].as_str().unwrap(),
+            anthropic["system"][0]["text"].as_str().unwrap(),
             gemini["systemInstruction"]["parts"][0]["text"].as_str().unwrap(),
             account.as_str(),
         ] {
@@ -1057,14 +1249,30 @@ mod tests {
     #[test] fn sse_handles_split_unicode_and_crlf() {
         let mut p = StreamParser::default(); let mut output = String::new();
         let wire = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\ndata: [DONE]\n\n";
-        for byte in wire.as_bytes() { p.push(&[*byte], &mut |s| {output.push_str(&s); Ok(())}).unwrap(); }
+        for byte in wire.as_bytes() { p.push(&[*byte], &mut |e| { if let ChatEvent::Delta { text } = e { output.push_str(&text); } Ok(()) }).unwrap(); }
         assert_eq!(output,"你好"); assert!(p.done);
     }
     #[test] fn rejects_tool_events_and_accepts_anthropic_text() {
         let mut p = StreamParser::default(); let mut output = String::new();
-        p.push(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n", &mut |s| {output.push_str(&s); Ok(())}).unwrap();
+        p.push(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n", &mut |e| { if let ChatEvent::Delta { text } = e { output.push_str(&text); } Ok(()) }).unwrap();
         assert_eq!(output,"OK"); assert!(p.done);
         assert!(StreamParser::default().push(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{}]}}]}\n\n", &mut |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn emits_thinking_status_once_before_text() {
+        let mut events = Vec::new();
+        let mut p = StreamParser { protocol: ChatProtocol::Gemini, ..Default::default() };
+        p.push(
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"a\"}]}}]}\n\n\
+              data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"b\"}]}}]}\n\n\
+              data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\xE7\xAD\x94\xE6\xA1\x88\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+            &mut |e| { events.push(e); Ok(()) },
+        ).unwrap();
+        assert_eq!(events, vec![
+            ChatEvent::Status { label: "正在思考…".into() },
+            ChatEvent::Delta { text: "答案".into() },
+        ]);
     }
 
     #[test]
@@ -1076,7 +1284,7 @@ mod tests {
                 ..Default::default()
             };
             let mut visible = String::new();
-            let mut emit = |text: String| { visible.push_str(&text); Ok(()) };
+            let mut emit = |event: ChatEvent| { if let ChatEvent::Delta { text } = event { visible.push_str(&text); } Ok(()) };
             let frame = |text| {
                 let event = match protocol {
                     ChatProtocol::OpenAi => json!({"choices":[{"delta":{"content":text}}]}),
@@ -1209,11 +1417,12 @@ mod tests {
             });
             let response = tauri::async_runtime::block_on(async {
                 let req = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap().post(address);
-                let mut output = String::new();
-                stream_rounds(req, body(&request(), protocol, Some(&project)), protocol, Some(project), |text| {
-                    output.push_str(&text);
+                let output = std::sync::Arc::new(Mutex::new(String::new()));
+                let out = output.clone();
+                stream_rounds(req, body(&request(), protocol, Some(&project)), protocol, Some(project), move |event| {
+                    if let ChatEvent::Delta { text } = event { out.lock().unwrap().push_str(&text); }
                     Ok(())
-                }).await.map(|()| output)
+                }).await.map(|()| output.lock().unwrap().clone())
             });
             let served_both_rounds = transport.join().unwrap();
             assert_eq!(response.unwrap(), "最终回答");
@@ -1332,13 +1541,23 @@ mod tests {
             });
             let response = tauri::async_runtime::block_on(async move {
                 let req = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap().post(address);
-                let mut output = String::new();
-                stream_rounds(req, body(&request(), protocol, Some(&project)), protocol, Some(project), |text| {
-                    output.push_str(&text);
+                let output = std::sync::Arc::new(Mutex::new(String::new()));
+                let statuses = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+                let out = output.clone();
+                let st = statuses.clone();
+                stream_rounds(req, body(&request(), protocol, Some(&project)), protocol, Some(project), move |event| {
+                    match event {
+                        ChatEvent::Delta { text } => out.lock().unwrap().push_str(&text),
+                        ChatEvent::Status { label } => st.lock().unwrap().push(label),
+                        _ => {}
+                    }
                     Ok(())
-                }).await.map(|()| output)
+                }).await.map(|()| (output.lock().unwrap().clone(), statuses.lock().unwrap().clone()))
             });
-            assert_eq!(response.unwrap(), "读到了");
+            let (text, statuses) = response.unwrap();
+            assert_eq!(text, "读到了");
+            assert!(statuses.iter().any(|s| s.contains("source.txt")), "{protocol:?}: {statuses:?}");
+            assert!(statuses.iter().any(|s| s.contains("已获取项目内容")), "{protocol:?}: {statuses:?}");
             let bodies = transport.join().unwrap();
             if protocol == ChatProtocol::Gemini {
                 let definitions = bodies[0]["tools"][0]["functionDeclarations"].as_array().unwrap();
@@ -1424,11 +1643,12 @@ mod tests {
             });
             let response = tauri::async_runtime::block_on(async move {
                 let req = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap().post(address);
-                let mut output = String::new();
-                stream_rounds(req, body(&request(), protocol, Some(&project)), protocol, Some(project), |text| {
-                    output.push_str(&text);
+                let output = std::sync::Arc::new(Mutex::new(String::new()));
+                let out = output.clone();
+                stream_rounds(req, body(&request(), protocol, Some(&project)), protocol, Some(project), move |event| {
+                    if let ChatEvent::Delta { text } = event { out.lock().unwrap().push_str(&text); }
                     Ok(())
-                }).await.map(|()| output)
+                }).await.map(|()| output.lock().unwrap().clone())
             });
             let bodies = transport.join().unwrap();
             assert_eq!(response, Ok("已根据项目文件回答".into()), "{protocol:?}");
@@ -1544,5 +1764,36 @@ mod tests {
         };
         assert!(!uses_grok_account(&keyed));
         assert!(provider_supported(&keyed));
+    }
+
+    #[test]
+    fn pins_context_to_first_turn_with_prompt_cache_and_disables_gemini_thinking() {
+        let mut r = request();
+        r.messages = vec![
+            ChatMessage { role: "user".into(), content: "第一问".into() },
+            ChatMessage { role: "assistant".into(), content: "第一答".into() },
+            ChatMessage { role: "user".into(), content: "第二问".into() },
+        ];
+        r.context = Some(ChatContext { text: "稳定参考资料".into(), image: None });
+
+        let openai = body(&r, ChatProtocol::OpenAi, None);
+        assert!(openai["messages"][1]["content"].as_str().unwrap().contains("稳定参考资料"));
+        assert_eq!(openai["messages"][3]["content"], "第二问");
+
+        let anthropic = body(&r, ChatProtocol::Anthropic, None);
+        assert_eq!(anthropic["system"][0]["cache_control"], json!({"type": "ephemeral"}));
+        assert!(anthropic["messages"][0]["content"][0]["text"].as_str().unwrap().contains("稳定参考资料"));
+        assert_eq!(anthropic["messages"][0]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(anthropic["messages"][2]["content"], "第二问");
+
+        r.thinking = Some(ChatThinking::OpenaiDisabled);
+        let gemini = body(&r, ChatProtocol::Gemini, None);
+        assert!(gemini["contents"][0]["parts"][0]["text"].as_str().unwrap().contains("稳定参考资料"));
+        assert_eq!(gemini["contents"][2]["parts"][0]["text"], "第二问");
+        assert_eq!(gemini["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+
+        r.thinking = Some(ChatThinking::OpenaiEffort { effort: "off".into() });
+        let gemini_off = body(&r, ChatProtocol::Gemini, None);
+        assert_eq!(gemini_off["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
     }
 }

@@ -29,22 +29,30 @@ pub(super) fn body(request: &ChatRequest, system: String, with_tools: bool) -> V
         })
         .collect();
     if let Some(context) = &request.context {
-        let question = &request.messages.last().expect("validated request").content;
+        let question = &request.messages.first().expect("validated request").content;
         let mut parts = vec![json!({"text":shared_prompt(context, question)})];
         if let Some(image) = &context.image {
             parts.push(json!({"inlineData":{"mimeType":image.mime,"data":image.base64}}));
         }
-        contents.last_mut().expect("validated request")["parts"] = json!(parts);
+        contents.first_mut().expect("validated request")["parts"] = json!(parts);
     }
     let mut payload = json!({"systemInstruction":{"parts":[{"text":system}]},"contents":contents});
     if with_tools {
         payload["tools"] = project::definitions(ChatProtocol::Gemini);
     }
-    if let Some(ChatThinking::OpenaiEffort { effort }) = &request.thinking {
-        let level = effort.to_ascii_uppercase();
-        if matches!(level.as_str(), "MINIMAL" | "LOW" | "MEDIUM" | "HIGH") {
-            payload["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":level}});
+    match &request.thinking {
+        Some(ChatThinking::OpenaiEffort { effort }) => {
+            let level = effort.to_ascii_uppercase();
+            if matches!(level.as_str(), "MINIMAL" | "LOW" | "MEDIUM" | "HIGH") {
+                payload["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":level}});
+            } else if matches!(level.as_str(), "NONE" | "OFF" | "DISABLED") {
+                payload["generationConfig"] = json!({"thinkingConfig":{"thinkingBudget":0}});
+            }
         }
+        Some(ChatThinking::OpenaiDisabled | ChatThinking::AnthropicDisabled) => {
+            payload["generationConfig"] = json!({"thinkingConfig":{"thinkingBudget":0}});
+        }
+        _ => {}
     }
     payload
 }

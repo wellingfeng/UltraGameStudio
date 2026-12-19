@@ -266,8 +266,8 @@ html.ugs-style-hermes-dark {
   --code-border: #303030;
   --diff-add-bg: color-mix(in oklab, #89b8a4 12%, transparent);
   --diff-del-bg: color-mix(in oklab, #d69292 12%, transparent);
-  --stream-user-bubble-bg: var(--panel);
-  --stream-user-bubble-border: var(--border);
+  --stream-user-bubble-bg: color-mix(in oklab, var(--accent) 9%, transparent);
+  --stream-user-bubble-border: color-mix(in oklab, var(--accent) 24%, transparent);
   --stream-blockquote-bg: var(--panel);
   --stream-blockquote-border: var(--border);
   --stream-tool-card-bg: var(--panel);
@@ -1231,9 +1231,7 @@ pre,
 .ugs-stream-nav-marker--active {
   border-color: var(--stream-link);
   background: var(--stream-link);
-  box-shadow:
-    0 0 0 3px color-mix(in oklab, var(--stream-link) 18%, transparent),
-    0 0 18px color-mix(in oklab, var(--stream-link) 30%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--stream-link) 22%, transparent);
   opacity: 1;
   transform: translate(-50%, -50%) scale(1.18);
 }
@@ -1483,8 +1481,7 @@ pre,
   transition: stroke-width 160ms ease, filter 160ms ease;
 }
 .react-flow__edge.selected .react-flow__edge-path {
-  stroke-width: 2.5;
-  filter: drop-shadow(0 0 6px var(--edge-glow));
+  stroke-width: 2.4;
 }
 .react-flow__attribution {
   display: none;
@@ -1929,6 +1926,20 @@ html.ugs-stream-scheme-solarized-dark {
   color: var(--fg-faint);
   transition: background 120ms, color 120ms;
 }
+.ugs-chat-header-actions > button[data-ugs-review-open-button='true'] {
+  width: auto;
+  height: 26px;
+  padding: 0 8px;
+  margin-right: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+.ugs-chat-header-actions > button[data-ugs-review-open-button='true'][aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--fg);
+}
 .ugs-chat-header-actions > button > svg {
   width: 14px;
   height: 14px;
@@ -2001,6 +2012,23 @@ html.ugs-stream-scheme-solarized-dark {
   border: 1px solid var(--stream-user-bubble-border);
   background: var(--stream-user-bubble-bg);
   color: var(--stream-user-bubble-text);
+}
+/* 内容卡片表面：实色微抬升 + 细描边 + 贴边暗投影。
+   不使用前景色或主题色外发光，避免在信息流里形成灰白/彩色光晕。 */
+.ugs-card-surface {
+  border: 1px solid color-mix(in oklab, var(--border) 88%, var(--fg) 6%);
+  background: color-mix(in oklab, var(--panel) 96%, var(--panel-2));
+  box-shadow: 0 1px 2px color-mix(in oklab, black 22%, transparent);
+}
+.ugs-card-surface.ugs-card-surface-interactive {
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.ugs-card-surface.ugs-card-surface-interactive:hover {
+  border-color: color-mix(in oklab, var(--border) 62%, var(--fg-faint));
+  background: color-mix(in oklab, var(--panel) 45%, var(--panel-2));
+}
+.ugs-card-surface.ugs-card-surface-interactive:focus-within {
+  border-color: color-mix(in oklab, var(--accent) 48%, var(--border));
 }
 .ai-markdown > :first-child { margin-top: 0; }
 .ai-markdown > :last-child { margin-bottom: 0; }

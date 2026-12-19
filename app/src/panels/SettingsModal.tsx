@@ -98,6 +98,7 @@ import {
   importDefaultChannelsConfig,
   isProviderBaseUrlValid,
   listProviders,
+  providerDisplayModel,
   providerMetadataSignature,
   updateProvider,
   type Provider,
@@ -387,6 +388,11 @@ import {
   workflowDefaultGatewaySelection,
 } from '@/lib/modelGateway/resolver';
 import { getActiveGatewaySelection } from '@/lib/gatewayConfig';
+import {
+  fastModeIsOn,
+  fastModeWire,
+  toggleFastModeModel,
+} from '@/lib/fastMode';
 import {
   loadTranslationSettings,
   saveTranslationSettings,
@@ -3076,6 +3082,51 @@ function GlobalRunControls({
     });
   };
 
+  // Fast 模式默认开关：与 AIDock 输入框模型下拉的 fast 判定同源，写回全局
+  // 默认选择的 fastModeModels。新会话经 workflowDefaultGatewaySelection 继承；
+  // 已在进行的会话保留各自的选择，不受影响。模型不支持时不显示开关。
+  const fastUi = useMemo(() => {
+    const provider = selectedDefaultProvider?.provider;
+    const model =
+      runSelection.modelOverride ??
+      (provider
+        ? providerDisplayModel(runSelection.modelClass, provider)
+        : runSelection.modelClass);
+    const transport =
+      provider?.transport === 'direct'
+        ? provider.kind === 'anthropic'
+          ? 'anthropic'
+          : 'openai-compatible'
+        : 'cli';
+    const source = {
+      adapter: selectedAdapter,
+      transport,
+      model,
+      fastModeModels: runSelection.fastModeModels,
+    };
+    return {
+      model,
+      supported: fastModeWire(source) !== null,
+      on: fastModeIsOn(runSelection.fastModeModels, model),
+    };
+  }, [
+    selectedAdapter,
+    selectedDefaultProvider,
+    runSelection.modelOverride,
+    runSelection.modelClass,
+    runSelection.fastModeModels,
+  ]);
+  const onFastChange = (on: boolean) => {
+    applyDefaultRunSelection({
+      ...runSelection,
+      fastModeModels: toggleFastModeModel(
+        runSelection.fastModeModels,
+        fastUi.model,
+        on,
+      ),
+    });
+  };
+
   return (
     <div className="rounded-lg border border-border bg-bg-alt p-4">
       <div className="mb-3 flex items-center gap-2">
@@ -3089,7 +3140,7 @@ function GlobalRunControls({
           </p>
         </div>
       </div>
-      <div className="grid w-full min-w-0 gap-3 md:grid-cols-3">
+      <div className="grid w-full min-w-0 gap-3 md:grid-cols-4">
         <label className="block min-w-0 space-y-1.5">
           <span className="text-[11px] font-semibold text-fg-dim">
             {t(locale, 'dock.channelTitle')}
@@ -3138,6 +3189,23 @@ function GlobalRunControls({
           ) : (
             <div className="rounded-md border border-border bg-bg px-3 py-2 text-xs text-fg-faint">
               {t(locale, 'dock.thinkingDefaultCli')}
+            </div>
+          )}
+        </label>
+        <label className="block min-w-0 space-y-1.5">
+          <span className="text-[11px] font-semibold text-fg-dim">
+            {t(locale, 'dock.fastTitle')}
+          </span>
+          {fastUi.supported ? (
+            <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-bg px-3 py-[7px]">
+              <span className="min-w-0 truncate text-[11px] text-fg-faint">
+                {t(locale, 'dock.fastDefaultHint')}
+              </span>
+              <SwitchControl checked={fastUi.on} onChange={onFastChange} />
+            </div>
+          ) : (
+            <div className="rounded-md border border-border bg-bg px-3 py-2 text-xs text-fg-faint">
+              {t(locale, 'dock.fastUnsupported')}
             </div>
           )}
         </label>

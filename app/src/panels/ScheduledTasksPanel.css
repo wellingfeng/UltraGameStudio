@@ -55,6 +55,9 @@
 .scheduled-tasks-page button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .scheduled-task-metadata { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 24px; margin-bottom: 24px; font-size: 11px; line-height: 18px; color: var(--fg-dim); }
 .scheduled-task-metadata dd { overflow-wrap: anywhere; }
+.scheduled-task-metadata-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 24px; }
+.scheduled-task-metadata-row .scheduled-task-metadata { flex: 1 1 auto; min-width: 0; margin-bottom: 0; }
+.scheduled-task-channel-select { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; padding-top: 1px; }
 .scheduled-task-label { margin-bottom: 8px; font-size: 11px; font-weight: 500; color: var(--fg-faint); }
 .scheduled-task-prompt { margin-bottom: 22px; border-radius: 4px; padding: 12px 14px; background: var(--task-hover); font-family: var(--ugs-mono-font-family); font-size: 12px; line-height: 1.8; color: var(--fg-dim); white-space: pre-wrap; overflow-wrap: anywhere; }
 .scheduled-task-result { min-width: 0; padding: 12px 0 18px; border-bottom: 1px solid var(--border-soft); }
@@ -76,6 +79,8 @@
   .scheduled-task-list { margin-bottom: 10px; }
   .scheduled-tasks-content { padding: 16px 14px 24px; }
   .scheduled-task-detail-header { flex-direction: column; gap: 10px; }
+  .scheduled-task-metadata-row { flex-direction: column; }
+  .scheduled-task-channel-select { align-self: flex-end; }
   .scheduled-task-actions { width: 100%; justify-content: flex-end; }
   .scheduled-tasks-footer { padding: 8px 14px; }
 }

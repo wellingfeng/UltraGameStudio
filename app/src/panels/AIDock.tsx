@@ -21,6 +21,7 @@ import { beginSessionHandoff, finishSessionHandoff, useSessionHandoffStatus } fr
 import { TitleBarActions, TitleBarContent } from "@/components/TitleBar";
 import SidebarToggleButton from "@/components/SidebarToggleButton";
 import BrowserOpenButton from "@/components/floatingTools/BrowserOpenButton";
+import ReviewOpenButton from "@/components/ReviewOpenButton";
 import PreviewFloatingTools from "@/components/floatingTools/PreviewFloatingTools";
 import { sessionSource } from "@/components/temporaryChat/context";
 import {
@@ -62,7 +63,9 @@ import SessionChangesSummary from "@/components/ai/SessionChangesSummary";
 import ChatTaskProgress from "@/components/ai/ChatTaskProgress";
 import ChatJobHistory from "@/components/ai/ChatJobHistory";
 import InteractionCard from "@/components/ai/InteractionCard";
+import FollowUpSuggestions from "@/components/ai/FollowUpSuggestions";
 import { collectChatTaskProgress } from "@/lib/chatTasks";
+import { sortByModelUsage, subscribeAgentUsageHistory } from "@/lib/agentUsageHistory";
 import { MessageArtifacts } from "@/components/ai/GeneratedArtifactsCard";
 import { collectSessionFileChanges, collectTurnFileChanges } from "@/lib/turnFileChanges";
 import type { InteractionAnswer } from "@/core/interaction";
@@ -75,6 +78,7 @@ import { RUNTIME_ADAPTERS, type RuntimeAdapterId } from "@/lib/adapters";
 import {
   getProviderRuntimeInfo,
   listProviders,
+  providerDisplayModel,
   usesGeminiGoogleAccount,
   type Provider,
 } from "@/lib/apiConfig";
@@ -295,6 +299,10 @@ import { translatePublicText } from "@/lib/publicTranslation";
 import { captureConversation } from "@/lib/sessionScreenshot";
 import { recordConversationGif } from "@/lib/sessionGif";
 import StudioRunCard from "@/panels/StudioRunCard";
+import SwarmChatCard from "@/swarm/SwarmChatCard";
+import { startSwarm } from "@/swarm/swarmEngine";
+import { useSwarmStore } from "@/swarm/useSwarmStore";
+import { getExplicitActiveGatewaySelection } from "@/lib/gatewayConfig";
 import GameTeamPanel, {
   OPEN_GAME_TEAM_DETAILS_EVENT,
 } from "@/panels/GameTeamPanel";
@@ -1224,28 +1232,6 @@ function providerSelection(provider: Provider, modelOverride?: string) {
  * channel). A tier that the channel's model list explicitly maps is a real
  * pick and stays visible.
  */
-function providerDisplayModel(
-  modelClass: string | undefined,
-  provider: Provider,
-): string {
-  const stored = modelClass?.trim();
-  const channelModel = (provider.model ?? "").trim();
-  const tierMapped =
-    !!stored &&
-    (provider.models ?? []).some(
-      (model) => model.trim().toLowerCase() === stored.toLowerCase(),
-    );
-  if (
-    stored &&
-    channelModel &&
-    !tierMapped &&
-    ["sonnet", "opus", "haiku"].includes(stored.toLowerCase())
-  ) {
-    return channelModel;
-  }
-  return stored || channelModel || "default";
-}
-
 function remoteAdapterToRuntimeAdapter(adapter: unknown): RuntimeAdapterId {
   if (adapter === "codex") return "codex";
   if (adapter === "gemini") return "gemini";
@@ -1266,6 +1252,21 @@ function uniqueModelSelectOptions(
     out.push({ id: model, label: model });
   }
   return out;
+}
+
+/**
+ * 模型下拉默认按近 7 天调用频率排序（agentUsageHistory 计数），常用模型排前；
+ * 无记录的保持原相对顺序。`default`（渠道配置模型）不是真实模型 id、永远
+ * 计 0 次，固定置顶避免沉底；带 group 的列表（Google 账号家族分组）依赖
+ * 「相邻同组」渲染组头，跨组排序会把组头打散，跳过频率排序。
+ */
+function sortModelOptionsByUsage(options: SelectOption[]): SelectOption[] {
+  if (options.length < 2 || options.some((option) => option.group)) {
+    return options;
+  }
+  const defaults = options.filter((option) => option.id === "default");
+  const rest = options.filter((option) => option.id !== "default");
+  return [...defaults, ...sortByModelUsage(rest, (option) => option.id)];
 }
 
 /**
@@ -3153,6 +3154,12 @@ export default function AIDock({
     window.addEventListener("ugs:model-list-changed", refresh);
     return () => window.removeEventListener("ugs:model-list-changed", refresh);
   }, []);
+  // 每次调用落账后 bump，让模型下拉按最新频率重排。
+  const [usageRevision, setUsageRevision] = useState(0);
+  useEffect(
+    () => subscribeAgentUsageHistory(() => setUsageRevision((n) => n + 1)),
+    [],
+  );
   useEffect(() => {
     if (!selectedFreeChannel) return;
     if (!canRefreshFreeChannelModels(selectedFreeChannel)) return;
@@ -3189,6 +3196,7 @@ export default function AIDock({
   ]);
   const modelSelectOptions = useMemo<SelectOption[]>(() => {
     void modelListRevision;
+    void usageRevision;
     const defaultModelOption = {
       id: "default",
       label: t(locale, "dock.channelSystemDefault"),
@@ -3198,7 +3206,9 @@ export default function AIDock({
         runSelection.modelOverride,
         ...freeChannelModelOptions(selectedFreeChannel),
       ]);
-      return options.length > 0 ? options : [defaultModelOption];
+      return sortModelOptionsByUsage(
+        options.length > 0 ? options : [defaultModelOption],
+      );
     }
     if (selectedDefaultProvider) {
       const provider = selectedDefaultProvider.provider;
@@ -3227,18 +3237,22 @@ export default function AIDock({
         // Gemini / Orchestrator 分组展示。
         return agyModelSelectOptions(flat, providerModelCacheKey(provider));
       }
-      return uniqueModelSelectOptions(flat);
+      return sortModelOptionsByUsage(uniqueModelSelectOptions(flat));
     }
     if (selectedAdapter === "claude-code") {
-      return uniqueModelSelectOptions([
-        runSelection.modelClass,
-        ...composerModelOptions.map((option) => option.id),
-        "sonnet",
-        "opus",
-        "haiku",
-      ]);
+      return sortModelOptionsByUsage(
+        uniqueModelSelectOptions([
+          runSelection.modelClass,
+          ...composerModelOptions.map((option) => option.id),
+          "sonnet",
+          "opus",
+          "haiku",
+        ]),
+      );
     }
-    return uniqueModelSelectOptions(["default", runSelection.modelClass]);
+    return sortModelOptionsByUsage(
+      uniqueModelSelectOptions(["default", runSelection.modelClass]),
+    );
   }, [
     locale,
     selectedFreeChannel,
@@ -3248,6 +3262,7 @@ export default function AIDock({
     runSelection.modelClass,
     composerModelOptions,
     modelListRevision,
+    usageRevision,
   ]);
   const googleAccountChannel =
     !!selectedDefaultProvider &&
@@ -3747,10 +3762,12 @@ export default function AIDock({
     [messages, workspaceCwd],
   );
   const [projectFilePanelOpen, setProjectFilePanelOpen] = useState(false);
+  const [projectFilePanelTab, setProjectFilePanelTab] = useState<string>('files');
   useEffect(() => {
     const onVisibility = (event: Event) => {
-      const detail = (event as CustomEvent<{ open: boolean }>).detail;
+      const detail = (event as CustomEvent<{ open: boolean; tab?: string }>).detail;
       setProjectFilePanelOpen(Boolean(detail?.open));
+      if (detail?.tab) setProjectFilePanelTab(detail.tab);
     };
     window.addEventListener(PROJECT_RIGHT_PANEL_VISIBILITY_EVENT, onVisibility);
     return () => window.removeEventListener(PROJECT_RIGHT_PANEL_VISIBILITY_EVENT, onVisibility);
@@ -7541,6 +7558,65 @@ export default function AIDock({
       clearDraftIfNeeded();
       return;
     }
+    const swarmMatch = /^\/swarm(?:\s+([\s\S]*))?$/i.exec(text);
+    if (swarmMatch) {
+      const swarmArg = (swarmMatch[1] ?? "").trim();
+      const swarmKey = `${activeWorkspaceId ?? ""}:${activeSessionId ?? ""}`;
+      if (/^demo$/i.test(swarmArg)) {
+        appendChatNote(text, "user");
+        useSwarmStore.getState().seedDemoSession(swarmKey, workspaceCwd ?? "");
+        appendChatNote(
+          locale === "zh-CN"
+            ? "已载入 **stats and dedupe packages** Swarm 演示会话（4 个独立 Worker + 6 条 Board 协作消息），右侧 Swarm UI 面板已打开。"
+            : "Loaded **stats and dedupe packages** Swarm demo session (4 workers + 6 board posts). The Swarm UI pane is open on the right.",
+          "assistant",
+        );
+        clearDraftIfNeeded();
+        return;
+      }
+      if (!swarmArg || /^board$/i.test(swarmArg)) {
+        const existingSwarm = useSwarmStore.getState().getSession(swarmKey);
+        if (existingSwarm) {
+          useSwarmStore.getState().openPane("board");
+        } else {
+          appendChatNote(
+            locale === "zh-CN"
+              ? "用法：`/swarm <任务描述>` 启动独立多智能体协作团队；运行后可用 `/swarm board` 打开右侧 Swarm 面板。"
+              : "Usage: `/swarm <task description>` to start a standalone multi-agent swarm. Use `/swarm board` to open the Swarm UI pane.",
+            "system",
+          );
+        }
+        clearDraftIfNeeded();
+        return;
+      }
+      appendChatNote(text, "user");
+      const selection = getExplicitActiveGatewaySelection() ?? {
+        adapter: "claude-code",
+        modelClass: "balanced",
+      };
+      const swarmLocale = locale === "zh-CN" ? "zh-CN" : "en-US";
+      void startSwarm({
+        chatSessionKey: swarmKey,
+        task: swarmArg,
+        cwd: workspaceCwd ?? "",
+        locale: swarmLocale,
+        selection,
+        onMainChatUpdate: (message, phase) => {
+          if (phase === "error") {
+            appendChatNote(
+              swarmLocale === "zh-CN"
+                ? `✗ Swarm 执行失败：${message}`
+                : `✗ Swarm failed: ${message}`,
+              "assistant",
+            );
+            return;
+          }
+          appendChatNote(message, "assistant");
+        },
+      });
+      clearDraftIfNeeded();
+      return;
+    }
     const studioMatch = /^\/studio(?:\s+([\s\S]*))?$/i.exec(text);
     if (studioMatch) {
       appendChatNote(
@@ -7671,6 +7747,16 @@ export default function AIDock({
       await ensureSessionStartupWorkspace();
       const accepted = sendPrompt(promptText);
       if (accepted) clearDraftIfNeeded();
+    })();
+  };
+
+  const handleSelectFollowUpSuggestion = (promptText: string) => {
+    const trimmed = promptText.trim();
+    if (!trimmed || aiBusy || isReadOnly || activeWaitingInput) return;
+    void (async () => {
+      if (!(await ensureSelectedLocalChannelReady())) return;
+      await ensureSessionStartupWorkspace();
+      sendPrompt(trimmed);
     })();
   };
 
@@ -8165,6 +8251,13 @@ export default function AIDock({
                     <Plus size={14} strokeWidth={1.5} />
                   </button>
                 )}
+                {isChat && (
+                  <ReviewOpenButton
+                    workspace={workspaceCwd}
+                    locale={locale}
+                    active={projectFilePanelOpen && projectFilePanelTab === 'review'}
+                  />
+                )}
                 {isChat && <BrowserOpenButton />}
                 {isChat && <TitleBarActions />}
                 {conversationActions}
@@ -8266,7 +8359,7 @@ export default function AIDock({
               onDragOver={handleStickyDragOver}
               onDragLeave={handleStickyDragLeave}
               onDrop={handleStickyDrop}
-              className={"absolute left-6 right-12 top-2 z-20 rounded-lg border bg-panel/95 shadow-xl backdrop-blur " +
+              className={"absolute left-6 right-12 top-2 z-20 rounded-lg border bg-panel/70 shadow-xl backdrop-blur " +
                 (stickyDropActive ? "border-accent" : "border-accent/25")}
               style={{ right: `${Math.max(48, chatVisibleRightInset + 24)}px` }}>
               {stickyEditing ? <UserMessageEditor value={queuedEditDraft} onChange={setQueuedEditDraft}
@@ -8691,6 +8784,24 @@ export default function AIDock({
                         </div>
                       )}
                       {memoryReviewsByAssistant.get(m.id)?.map(state => <MemoryReviewCard key={memoryReviewIdentity(state)} state={state} locale={locale} onOpenSettings={() => setMemorySettingsOpen(true)} />)}
+                      {isChat &&
+                        m.role === "assistant" &&
+                        !isSystem &&
+                        !m.localOnly &&
+                        !m.interaction &&
+                        m.id === lastAssistantId &&
+                        !aiBusy &&
+                        !activeWaitingInput &&
+                        !isReadOnly &&
+                        queuedChatMessageIds.length === 0 &&
+                        m.followUpSuggestions &&
+                        m.followUpSuggestions.items.length > 0 && (
+                          <FollowUpSuggestions
+                            suggestions={m.followUpSuggestions}
+                            locale={locale}
+                            onSelect={handleSelectFollowUpSuggestion}
+                          />
+                        )}
                       {assistantActions && (
                         <MessageActionToolbar
                           messageId={m.id}
@@ -8740,6 +8851,10 @@ export default function AIDock({
                 })}
               </ul>
             )}
+            <SwarmChatCard
+              chatSessionKey={`${activeWorkspaceId ?? ""}:${activeSessionId ?? ""}`}
+              locale={locale === "zh-CN" ? "zh-CN" : "en-US"}
+            />
           </div>
           {streamNavigation}
         </div>

@@ -74,6 +74,17 @@ export interface InteractionDraft {
   text?: string;
 }
 
+/**
+ * AI-generated clickable follow-up prompts attached to a completed assistant
+ * reply in a normal (simple) chat session.
+ */
+export interface FollowUpSuggestions {
+  /** Short lead-in line displayed above the clickable items. */
+  lead?: string;
+  /** 1-3 concise, directly sendable next prompts. */
+  items: string[];
+}
+
 export interface Message {
   id: string;
   role: MessageRole;
@@ -140,6 +151,11 @@ export interface Message {
    * rendered above the message's log text. See runtime/studioProgress.ts.
    */
   runProgress?: StudioRunProgress;
+  /**
+   * Optional AI-generated follow-up suggestions rendered below the latest
+   * assistant reply in normal chat sessions. Clicking one sends it directly.
+   */
+  followUpSuggestions?: FollowUpSuggestions;
   /**
    * Per-turn token usage for an assistant message: the snapshot delta across the
    * turn that produced it (a turn may issue several model sub-calls). Persisted

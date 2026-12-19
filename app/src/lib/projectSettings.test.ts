@@ -577,3 +577,55 @@ describe('project settings game features', () => {
     ]);
   });
 });
+
+describe('project coding channel settings', () => {
+  it('defaults to following the global coding channel', () => {
+    expect(emptyProjectSettings().codingChannel).toBeNull();
+    expect(projectSettingsFromMetadata({ projectSettings: {} }).codingChannel).toBeNull();
+    expect(
+      projectSettingsFromMetadata({ projectSettings: { codingChannel: null } }).codingChannel,
+    ).toBeNull();
+  });
+
+  it('normalizes and roundtrips the pinned channel, model and thinking level', () => {
+    const settings = projectSettingsFromMetadata({
+      projectSettings: {
+        codingChannel: {
+          providerId: ' kuro-deepseek ',
+          model: ' deepseek-v4.1-flash ',
+          thinkingLevel: 'high',
+        },
+      },
+    });
+    expect(settings.codingChannel).toEqual({
+      providerId: 'kuro-deepseek',
+      model: 'deepseek-v4.1-flash',
+      thinkingLevel: 'high',
+    });
+    expect(
+      projectSettingsFromMetadata(projectSettingsPatch(settings)).codingChannel,
+    ).toEqual(settings.codingChannel);
+  });
+
+  it('drops incomplete or malformed coding channel entries', () => {
+    for (const codingChannel of [
+      'deepseek',
+      42,
+      {},
+      { providerId: '', model: 'deepseek-v4.1-flash' },
+      { providerId: 'kuro-deepseek' },
+      { providerId: 'kuro-deepseek', model: '   ' },
+    ]) {
+      expect(
+        projectSettingsFromMetadata({ projectSettings: { codingChannel } }).codingChannel,
+      ).toBeNull();
+    }
+    expect(
+      projectSettingsFromMetadata({
+        projectSettings: {
+          codingChannel: { providerId: 'kuro-deepseek', model: 'deepseek-v4.1-flash', thinkingLevel: '  ' },
+        },
+      }).codingChannel,
+    ).toEqual({ providerId: 'kuro-deepseek', model: 'deepseek-v4.1-flash' });
+  });
+});

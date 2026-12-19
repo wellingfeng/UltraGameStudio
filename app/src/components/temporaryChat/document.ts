@@ -52,8 +52,8 @@ svg{display:block;width:17px;height:17px;fill:none;stroke:currentColor;stroke-wi
 .zoom-controls{display:flex;flex-shrink:0;align-items:center;gap:4px;padding-left:5px;border-left:1px solid #303033;color:#b8b8bf;font-size:12px}
 .zoom-controls button{width:24px;height:24px;border-radius:4px}.zoom-controls button:disabled{background:transparent;color:inherit;opacity:.4;cursor:default}
 .zoom-controls svg{width:13px;height:13px;stroke-width:2}.zoom-controls output{width:40px;text-align:center;font-variant-numeric:tabular-nums}
-.message{white-space:pre-wrap;font-size:13px;line-height:1.7}.user{margin:0 0 14px 28px;background:#29292d;border-radius:14px 14px 3px 14px;padding:8px 12px}.assistant{margin:0 0 4px;padding:0 4px}.turn{margin-bottom:18px}.turn-actions{display:flex;gap:8px;align-items:center}.turn-actions button{display:inline-block;width:auto;height:24px;border-radius:6px;font-size:11px;padding:0 6px;color:#a3a3aa}.error{color:#e5a9a5;font-size:11px;white-space:pre-wrap;margin:6px 4px}.stopped{color:#96969c;font-size:11px}.global-error{flex-shrink:0;max-height:60px;overflow:auto}.send:not(:disabled){background:#a8c7fa;color:#15243e}
-.assistant{white-space:normal}.assistant>:first-child{margin-top:0}.assistant>:last-child{margin-bottom:0}.assistant p,.assistant ul,.assistant ol,.assistant pre,.assistant blockquote,.assistant .table{margin:0 0 10px}.assistant h1,.assistant h2,.assistant h3,.assistant h4,.assistant h5,.assistant h6{color:#ececef;font-weight:600;line-height:1.45;margin:14px 0 6px}.assistant h1{font-size:17px}.assistant h2{font-size:16px}.assistant h3{font-size:15px}.assistant h4,.assistant h5,.assistant h6{font-size:13px}.assistant ul,.assistant ol{padding-left:20px}.assistant li{margin:3px 0}.assistant li>ul,.assistant li>ol,.assistant li>p{margin:4px 0}.assistant strong{color:#f1f1f4;font-weight:600}.assistant code{font:12px/1.5 Consolas,"Cascadia Mono",monospace;background:#2a2a2e;border-radius:4px;padding:1px 4px}.assistant pre{background:#1d1d20;border:1px solid #303033;border-radius:8px;padding:8px 10px;overflow:auto;white-space:pre}.assistant pre code{background:none;padding:0}.assistant blockquote{border-left:3px solid #44444a;padding-left:10px;color:#b4b4ba}.assistant hr{border:0;border-top:1px solid #333337;margin:14px 0}.assistant .table{overflow:auto}.assistant table{border-collapse:collapse;font-size:12px}.assistant th,.assistant td{border:1px solid #3a3a3f;padding:4px 8px;text-align:left}.assistant th{background:#232326}.assistant .link{color:#a8c7fa;text-decoration:underline}
+.message{white-space:pre-wrap;font-size:14px;line-height:1.75}.user{margin:0 0 14px 28px;background:#29292d;border-radius:14px 14px 3px 14px;padding:10px 14px}.assistant{margin:0 0 4px;padding:0 4px}.turn{margin-bottom:22px}.turn-progress{display:flex;align-items:center;gap:7px;margin:4px 4px 2px;color:#9ea3b0;font-size:12px;line-height:1.5}.turn-progress-dot{width:6px;height:6px;border-radius:50%;background:#a8c7fa;flex-shrink:0;animation:turn-pulse 1.2s ease-in-out infinite}@keyframes turn-pulse{0%,100%{opacity:.35;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}.turn-actions{display:flex;gap:8px;align-items:center}.turn-actions button{display:inline-block;width:auto;height:24px;border-radius:6px;font-size:11px;padding:0 6px;color:#a3a3aa}.error{color:#e5a9a5;font-size:11px;white-space:pre-wrap;margin:6px 4px}.stopped{color:#96969c;font-size:11px}.global-error{flex-shrink:0;max-height:60px;overflow:auto}.send:not(:disabled){background:#a8c7fa;color:#15243e}
+.assistant{white-space:normal}.assistant>:first-child{margin-top:0}.assistant>:last-child{margin-bottom:0}.assistant p,.assistant ul,.assistant ol,.assistant pre,.assistant blockquote,.assistant .table{margin:0 0 12px}.assistant h1,.assistant h2,.assistant h3,.assistant h4,.assistant h5,.assistant h6{color:#ececef;font-weight:600;line-height:1.45;margin:18px 0 8px}.assistant h1{font-size:18px}.assistant h2{font-size:16px}.assistant h3{font-size:15px}.assistant h4,.assistant h5,.assistant h6{font-size:14px}.assistant ul,.assistant ol{padding-left:24px}.assistant ul ul,.assistant ul ol,.assistant ol ul,.assistant ol ol{list-style-type:circle}.assistant li{margin:6px 0}.assistant li>ul,.assistant li>ol,.assistant li>p{margin:6px 0}.assistant strong{color:#fff;font-weight:600}.assistant code{font:12.5px/1.5 Consolas,"Cascadia Mono",monospace;background:#303134;border-radius:6px;padding:1.5px 5px}.assistant pre{background:#1d1d20;border:1px solid #303033;border-radius:8px;padding:10px 12px;overflow:auto;white-space:pre}.assistant pre code{background:none;padding:0}.assistant blockquote{border-left:3px solid #44444a;padding-left:12px;color:#b4b4ba}.assistant hr{border:0;border-top:1px solid #333337;margin:16px 0}.assistant .table{overflow:auto}.assistant table{border-collapse:collapse;font-size:13px}.assistant th,.assistant td{border:1px solid #3a3a3f;padding:5px 9px;text-align:left}.assistant th{background:#232326}.assistant .link{color:#a8c7fa;text-decoration:underline}
 .assistant math{font-family:"Cambria Math","STIX Two Math",math}.assistant .math-display{display:block;overflow-x:auto;overflow-y:hidden;margin:8px 0}.assistant .math-display math{min-width:100%}
 </style></head><body>
 <div class="session-toolbar">
@@ -128,6 +128,8 @@ let wasHidden=false;
 let openPicker=null;
 let thinkingModel=null;
 let pickerSignature='';
+let renderedTurns=[];
+let showingEmpty=true;
 const post=(type,extra={})=>parent.postMessage({scope:'ugs-temporary-chat',type,...extra},'*');
 function restoreScroll(){
   if(!main.clientHeight){wasHidden=true;return;}
@@ -313,23 +315,52 @@ function renderSessions(){
   sessionTitle.textContent=state.sessions.find(session=>session.id===state.sessionId)?.title||'新会话';
   sessionTitle.title=sessionTitle.textContent;
 }
+function progressNode(text){
+  const row=textNode('div','turn-progress','');
+  row.setAttribute('role','status');
+  const dot=textNode('span','turn-progress-dot','');
+  dot.setAttribute('aria-hidden','true');
+  row.append(dot,textNode('span','',text));
+  return row;
+}
+function buildTurnNode(turn,index,total){
+  const block=textNode('section','turn','');
+  block.append(textNode('div','message user',turn.user));
+  if(turn.assistant)block.append(markdownNode('message assistant',turn.assistant));
+  if(turn.status==='running')block.append(progressNode(turn.progress||(turn.assistant?'正在回复…':'正在思考…')));
+  if(turn.status==='error')block.append(textNode('div','error',turn.error?'回答失败：'+turn.error:'回答失败'));
+  const actions=textNode('div','turn-actions','');
+  if(turn.assistant&&turn.status!=='running'){const button=textNode('button','','复制');button.setAttribute('aria-label','复制回答 '+(index+1));button.onclick=()=>copy(turn.assistant,button);actions.append(button);}
+  if(turn.status==='stopped')actions.append(textNode('span','stopped','已停止'));
+  if(index===total-1&&!state.busy&&(turn.status==='error'||turn.status==='stopped')){const button=textNode('button','','重试');button.setAttribute('aria-label','重试');button.onclick=()=>post('retry');actions.append(button);}
+  block.append(actions);
+  return block;
+}
+function turnKey(turn,index,total){
+  const canRetry=index===total-1&&!state.busy&&(turn.status==='error'||turn.status==='stopped');
+  return JSON.stringify([turn.user,turn.assistant,turn.status,turn.error||'',turn.progress||'',canRetry]);
+}
 function render(sessionChanged=false){
   const visible=main.clientHeight>0&&!wasHidden;
   const nearBottom=visible&&main.scrollHeight-main.scrollTop-main.clientHeight<64;
   const previousScroll=visible?main.scrollTop:visibleScroll;
   const nextScroll=sessionChanged?(typeof state.scrollTop==='number'?state.scrollTop:'bottom'):(pendingScroll!==null?pendingScroll:nearBottom?'bottom':previousScroll);
-  if(state.turns.length){main.replaceChildren();state.turns.forEach((turn,index)=>{
-    const block=textNode('section','turn','');
-    block.append(textNode('div','message user',turn.user));
-    if(turn.assistant)block.append(markdownNode('message assistant',turn.assistant));
-    else if(turn.status==='running')block.append(textNode('div','message assistant','正在思考…'));
-    if(turn.status==='error')block.append(textNode('div','error',turn.error?'回答失败：'+turn.error:'回答失败'));
-    const actions=textNode('div','turn-actions','');
-    if(turn.assistant){const button=textNode('button','','复制');button.setAttribute('aria-label','复制回答 '+(index+1));button.onclick=()=>copy(turn.assistant,button);actions.append(button);}
-    if(turn.status==='stopped')actions.append(textNode('span','stopped','已停止'));
-    if(index===state.turns.length-1&&!state.busy&&(turn.status==='error'||turn.status==='stopped')){const button=textNode('button','','重试');button.setAttribute('aria-label','重试');button.onclick=()=>post('retry');actions.append(button);}
-    block.append(actions);main.append(block);
-  });}else{main.replaceChildren(textNode('h1','','有什么想聊的？'),textNode('p','',${JSON.stringify(fileTab ? '当前文件的会话会保存在本地。' : '当前内容的会话会保存在本地。')}));}
+  if(state.turns.length){
+    if(sessionChanged||showingEmpty){main.replaceChildren();renderedTurns=[];showingEmpty=false;}
+    const total=state.turns.length;
+    for(let index=0;index<total;index++){
+      const turn=state.turns[index];
+      const key=turnKey(turn,index,total);
+      const existing=renderedTurns[index];
+      if(existing&&existing.key===key)continue;
+      const block=buildTurnNode(turn,index,total);
+      if(existing){existing.node.replaceWith(block);renderedTurns[index]={key,node:block};}
+      else{main.append(block);renderedTurns.push({key,node:block});}
+    }
+    while(renderedTurns.length>total){renderedTurns.pop().node.remove();}
+  }else{
+    if(!showingEmpty||sessionChanged){main.replaceChildren(textNode('h1','','有什么想聊的？'),textNode('p','',${JSON.stringify(fileTab ? '当前文件的会话会保存在本地。' : '当前内容的会话会保存在本地。')}));renderedTurns=[];showingEmpty=true;}
+  }
   renderPickers();
   document.querySelector('#refresh').disabled=state.busy;
   const error=document.querySelector('.global-error');error.textContent=state.error;error.hidden=!state.error;

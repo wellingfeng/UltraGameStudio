@@ -24,6 +24,7 @@ mod dsh_log;
 mod free_proxy;
 mod gemini_kuro_proxy;
 mod floating_browser;
+mod floating_browser_bridge;
 mod history;
 mod kimi_log;
 mod mcode_stream;
@@ -1191,6 +1192,12 @@ struct WorkspaceChangeFile {
     binary: bool,
     truncated: bool,
     lines: Vec<WorkspaceChangeLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    added_lines: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed_lines: Option<u32>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -8464,6 +8471,9 @@ fn snapshot_file_to_change(
             .as_deref()
             .map(|content| lines_from_snapshot(content, kind, use_old_line))
             .unwrap_or_default(),
+        staged: None,
+        added_lines: None,
+        removed_lines: None,
     }
 }
 
@@ -8593,6 +8603,9 @@ fn diff_snapshot_file(
             binary: old.binary || new.binary,
             truncated: old.truncated || new.truncated || content_unavailable,
             lines: Vec::new(),
+            staged: None,
+            added_lines: None,
+            removed_lines: None,
         });
     }
 
@@ -8609,6 +8622,9 @@ fn diff_snapshot_file(
         binary: false,
         truncated: old.truncated || new.truncated || diff_truncated,
         lines,
+        staged: None,
+        added_lines: None,
+        removed_lines: None,
     })
 }
 
@@ -8626,6 +8642,9 @@ fn snapshot_file_to_modified_marker(file: &WorkspaceChangeSnapshotFile) -> Works
         binary: file.binary,
         truncated: true,
         lines: Vec::new(),
+        staged: None,
+        added_lines: None,
+        removed_lines: None,
     }
 }
 
@@ -8810,6 +8829,54 @@ fn normalize_vcs_status_path(path: &str) -> String {
         .trim_start_matches("./")
         .trim_start_matches('/')
         .to_string()
+}
+
+/// 版本管理 Review / VCS 状态扫描统一排除的目录（大小写不敏感，按路径段匹配）。
+/// `.ultragamestudio` 是 UGS 自身的临时/缓存/备份目录，不能进入 Git/SVN/P4 的变更审阅，
+/// 也不该把它的 `p4 .../...` 查询发给集中式服务器。
+const VCS_STATUS_EXCLUDED_DIRS: &[&str] = &[".ultragamestudio", ".git", ".svn", ".hg"];
+
+fn vcs_status_path_excluded(path: &str) -> bool {
+    normalize_vcs_status_path(path).split('/').any(|segment| {
+        VCS_STATUS_EXCLUDED_DIRS
+            .iter()
+            .any(|dir| segment.eq_ignore_ascii_case(dir))
+    })
+}
+
+/// Git pathspec excludes for VCS scans. Applied directly to `git status` / `git diff`
+/// commands so `.ultragamestudio` is never traversed even when the repository has no
+/// `.gitignore` entry (or the ignore file was removed / the project moved elsewhere).
+fn git_vcs_exclude_pathspecs() -> Vec<String> {
+    let mut specs = Vec::with_capacity(VCS_STATUS_EXCLUDED_DIRS.len() * 2);
+    for dir in VCS_STATUS_EXCLUDED_DIRS {
+        specs.push(format!(":(exclude,icase,glob)**/{dir}"));
+        specs.push(format!(":(exclude,icase,glob)**/{dir}/**"));
+    }
+    specs
+}
+
+/// Run a git status/diff scan command with VCS exclude pathspecs appended.
+/// Callers must pass a command line ending in `-- <pathspecs...>`.
+fn run_git_workspace_scan_command(
+    root: &Path,
+    args: &[&str],
+) -> Result<WorkspaceStatusCommandOutput, String> {
+    let mut full_args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+    full_args.extend(git_vcs_exclude_pathspecs());
+    let arg_refs: Vec<&str> = full_args.iter().map(String::as_str).collect();
+    run_workspace_status_command(root, "git", &arg_refs)
+}
+
+fn filter_excluded_workspace_changes(mut changes: WorkspaceChanges) -> WorkspaceChanges {
+    changes.files.retain(|file| {
+        !vcs_status_path_excluded(&file.path)
+            && !file
+                .old_path
+                .as_deref()
+                .is_some_and(vcs_status_path_excluded)
+    });
+    changes
 }
 
 fn strip_git_workspace_prefix(path: &str, prefix: &str) -> String {
@@ -9137,7 +9204,10 @@ fn workspace_change_file_from_status(
     old_path: Option<String>,
     status: &str,
 ) -> Option<WorkspaceChangeFile> {
-    if path.trim().is_empty() {
+    if path.trim().is_empty() || vcs_status_path_excluded(&path) {
+        return None;
+    }
+    if old_path.as_deref().is_some_and(vcs_status_path_excluded) {
         return None;
     }
     Some(WorkspaceChangeFile {
@@ -9147,6 +9217,9 @@ fn workspace_change_file_from_status(
         binary: false,
         truncated: true,
         lines: Vec::new(),
+        staged: None,
+        added_lines: None,
+        removed_lines: None,
     })
 }
 
@@ -9182,6 +9255,8 @@ fn parse_git_workspace_changes(stdout: &str, prefix: &str) -> Vec<WorkspaceChang
             index += 1;
             continue;
         };
+        let x_char = xy.as_bytes().first().copied().unwrap_or(b' ') as char;
+        let is_staged = x_char != ' ' && x_char != '?';
         let path = strip_git_workspace_prefix(&record[3..], prefix);
         let mut old_path = None;
         if status == "renamed" {
@@ -9190,7 +9265,8 @@ fn parse_git_workspace_changes(stdout: &str, prefix: &str) -> Vec<WorkspaceChang
                 index += 1;
             }
         }
-        if let Some(file) = workspace_change_file_from_status(path, old_path, status) {
+        if let Some(mut file) = workspace_change_file_from_status(path, old_path, status) {
+            file.staged = Some(is_staged);
             files.push(file);
         }
         index += 1;
@@ -9260,6 +9336,15 @@ fn flush_git_diff_file(
     let Some(mut file) = current.take() else {
         return;
     };
+    if vcs_status_path_excluded(&file.path)
+        || file
+            .old_path
+            .as_deref()
+            .is_some_and(vcs_status_path_excluded)
+    {
+        hunk.clear();
+        return;
+    }
     flush_change_hunk(&mut file.lines, hunk);
     if !file.path.trim().is_empty() {
         files.push(file);
@@ -9290,6 +9375,9 @@ fn parse_git_diff_workspace_changes(stdout: &str, prefix: &str) -> Vec<Workspace
                 binary: false,
                 truncated: false,
                 lines: Vec::new(),
+                staged: None,
+                added_lines: None,
+                removed_lines: None,
             });
             in_hunk = false;
             continue;
@@ -9450,9 +9538,8 @@ fn git_workspace_diff_changes(
     root: &Path,
     prefix: &str,
 ) -> Result<Vec<WorkspaceChangeFile>, String> {
-    let head_diff = run_workspace_status_command(
+    let head_diff = run_git_workspace_scan_command(
         root,
-        "git",
         &[
             "diff",
             "--no-ext-diff",
@@ -9492,7 +9579,7 @@ fn git_workspace_diff_changes(
             ".",
         ][..],
     ] {
-        let output = run_workspace_status_command(root, "git", args)
+        let output = run_git_workspace_scan_command(root, args)
             .map_err(|err| format!("Git diff 读取失败: {err}"))?;
         if output.timed_out {
             return Err("Git diff 读取超时".to_string());
@@ -9696,6 +9783,19 @@ fn parse_unified_workspace_diff_lines(stdout: &str) -> (Vec<WorkspaceChangeLine>
     (out, binary)
 }
 
+fn count_workspace_change_lines(lines: &[WorkspaceChangeLine]) -> (u32, u32) {
+    let mut added: u32 = 0;
+    let mut removed: u32 = 0;
+    for line in lines {
+        match line.kind.as_str() {
+            "added" | "replacedAdded" => added = added.saturating_add(1),
+            "deleted" | "replacedDeleted" => removed = removed.saturating_add(1),
+            _ => {}
+        }
+    }
+    (added, removed)
+}
+
 fn workspace_change_file_from_unified_diff(
     path: &str,
     status: &str,
@@ -9705,6 +9805,7 @@ fn workspace_change_file_from_unified_diff(
         return None;
     }
     let (lines, binary) = parse_unified_workspace_diff_lines(stdout);
+    let (added_lines, removed_lines) = count_workspace_change_lines(&lines);
     Some(WorkspaceChangeFile {
         path: normalize_vcs_status_path(path),
         old_path: None,
@@ -9712,6 +9813,9 @@ fn workspace_change_file_from_unified_diff(
         binary,
         truncated: binary,
         lines,
+        staged: None,
+        added_lines: if binary { None } else { Some(added_lines) },
+        removed_lines: if binary { None } else { Some(removed_lines) },
     })
 }
 
@@ -9729,7 +9833,7 @@ fn git_workspace_file_diff_changes(
         "--",
         relative_path,
     ];
-    let head_diff = run_workspace_status_command(root, "git", &head_args)
+    let head_diff = run_git_workspace_scan_command(root, &head_args)
         .map_err(|err| format!("Git diff 读取失败: {err}"))?;
     if head_diff.timed_out {
         return Err("Git diff 读取超时".to_string());
@@ -9760,7 +9864,7 @@ fn git_workspace_file_diff_changes(
         ],
     ];
     for args in arg_sets {
-        let output = run_workspace_status_command(root, "git", &args)
+        let output = run_git_workspace_scan_command(root, &args)
             .map_err(|err| format!("Git diff 读取失败: {err}"))?;
         if output.timed_out {
             return Err("Git diff 读取超时".to_string());
@@ -9810,7 +9914,7 @@ fn git_workspace_file_change(
         "--",
         relative_path,
     ];
-    let status = match run_workspace_status_command(root, "git", &status_args) {
+    let status = match run_git_workspace_scan_command(root, &status_args) {
         Ok(output) => output,
         Err(err) => return Some(Err(format!("Git 状态读取失败: {err}"))),
     };
@@ -9948,6 +10052,9 @@ fn vcs_workspace_file_change(
     root: &Path,
     relative_path: &str,
 ) -> Result<Option<WorkspaceChangeFile>, String> {
+    if vcs_status_path_excluded(relative_path) {
+        return Ok(None);
+    }
     if let Some(result) = git_workspace_file_change(root, relative_path) {
         return result;
     }
@@ -9966,7 +10073,18 @@ fn workspace_file_diff_blocking(
 ) -> Result<Option<WorkspaceChangeFile>, String> {
     let (root, _) = workspace_tree_resolve_dir(&root_path, "")?;
     let (diff_root, relative_path) = workspace_file_diff_root_and_relative_path(&root, &path)?;
-    vcs_workspace_file_change(&diff_root, &relative_path)
+    if vcs_status_path_excluded(&relative_path) {
+        return Ok(None);
+    }
+    let mut result = vcs_workspace_file_change(&diff_root, &relative_path)?;
+    if let Some(file) = result.as_mut() {
+        if !file.binary && (file.added_lines.is_none() || file.removed_lines.is_none()) {
+            let (added, removed) = count_workspace_change_lines(&file.lines);
+            file.added_lines = Some(added);
+            file.removed_lines = Some(removed);
+        }
+    }
+    Ok(result)
 }
 
 fn p4_collect_opened_count(stdout: &str) -> usize {
@@ -9990,6 +10108,9 @@ fn p4_collect_to_pending_list_blocking(
     let mut seen = HashSet::new();
     for path in paths {
         let relative = workspace_file_diff_relative_path(&root, &path)?;
+        if vcs_status_path_excluded(&relative) {
+            continue;
+        }
         if seen.insert(relative.clone()) {
             specs.push(relative);
         }
@@ -10168,6 +10289,9 @@ fn p4_child_specs_for_dir(root: &Path, relative_dir: &str) -> Vec<String> {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
+        if vcs_status_path_excluded(&relative) {
+            continue;
+        }
         if file_type.is_dir() {
             specs.push(format!("{relative}/..."));
         } else if file_type.is_file() {
@@ -10195,6 +10319,9 @@ fn p4_workspace_status_specs(root: &Path) -> Vec<String> {
             continue;
         };
         if file_type.is_dir() {
+            if vcs_status_path_excluded(&p4_normalize_file_spec(&name)) {
+                continue;
+            }
             dir_specs.push(format!("{}/...", p4_normalize_file_spec(&name)));
         }
     }
@@ -10443,6 +10570,16 @@ fn workspace_changes_from_status_files(
     source_truncated: bool,
     scan_scope: &str,
 ) -> WorkspaceChanges {
+    let files: Vec<_> = files
+        .into_iter()
+        .filter(|file| {
+            !vcs_status_path_excluded(&file.path)
+                && !file
+                    .old_path
+                    .as_deref()
+                    .is_some_and(vcs_status_path_excluded)
+        })
+        .collect();
     let mut files = dedupe_workspace_status_files(files);
     let truncated = truncate_workspace_changes(&mut files);
     WorkspaceChanges {
@@ -10496,9 +10633,8 @@ fn git_workspace_status_files(
         Ok(output) if output.success => output.stdout.trim().to_string(),
         _ => String::new(),
     };
-    let status = match run_workspace_status_command(
+    let status = match run_git_workspace_scan_command(
         root,
-        "git",
         &[
             "status",
             "--porcelain=v1",
@@ -10527,11 +10663,139 @@ fn git_workspace_status_files(
     )))
 }
 
+const GIT_UNTRACKED_LINE_COUNT_MAX_BYTES: u64 = 256 * 1024;
+
+fn parse_git_numstat_z_output(
+    stdout: &str,
+    prefix: &str,
+) -> HashMap<String, (Option<u32>, Option<u32>, bool)> {
+    let mut stats: HashMap<String, (Option<u32>, Option<u32>, bool)> = HashMap::new();
+    let parts: Vec<&str> = stdout.split('\0').collect();
+    let mut index = 0;
+    while index < parts.len() {
+        let entry = parts[index];
+        if entry.is_empty() {
+            index += 1;
+            continue;
+        }
+        let mut fields = entry.splitn(3, '\t');
+        let Some(added_str) = fields.next() else {
+            index += 1;
+            continue;
+        };
+        let Some(removed_str) = fields.next() else {
+            index += 1;
+            continue;
+        };
+        let Some(path_field) = fields.next() else {
+            index += 1;
+            continue;
+        };
+
+        let raw_path = if path_field.is_empty() {
+            // Rename record in `git diff --numstat -z`: empty 3rd field followed by old\0new\0
+            let next_new = parts.get(index + 2).copied().unwrap_or_default();
+            index += 2;
+            next_new
+        } else {
+            path_field
+        };
+
+        let normalized = strip_git_workspace_prefix(raw_path, prefix);
+        if !normalized.is_empty() {
+            if added_str == "-" || removed_str == "-" {
+                stats.insert(normalized, (None, None, true));
+            } else if let (Ok(added), Ok(removed)) =
+                (added_str.parse::<u32>(), removed_str.parse::<u32>())
+            {
+                let entry_val = stats.entry(normalized).or_insert((Some(0), Some(0), false));
+                if !entry_val.2 {
+                    entry_val.0 = Some(entry_val.0.unwrap_or(0).saturating_add(added));
+                    entry_val.1 = Some(entry_val.1.unwrap_or(0).saturating_add(removed));
+                }
+            }
+        }
+        index += 1;
+    }
+    stats
+}
+
+fn count_small_local_file_lines(root: &Path, relative_path: &str) -> Option<(u32, bool)> {
+    let full = root.join(relative_path);
+    let meta = std::fs::metadata(&full).ok()?;
+    if !meta.is_file() || meta.len() > GIT_UNTRACKED_LINE_COUNT_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&full).ok()?;
+    if bytes.iter().take(4096).any(|b| *b == 0) {
+        return Some((0, true));
+    }
+    if bytes.is_empty() {
+        return Some((0, false));
+    }
+    let mut newlines = bytes.iter().filter(|b| **b == b'\n').count() as u32;
+    if *bytes.last().unwrap_or(&b'\n') != b'\n' {
+        newlines = newlines.saturating_add(1);
+    }
+    Some((newlines, false))
+}
+
+fn git_apply_numstat_to_files(root: &Path, prefix: &str, files: &mut [WorkspaceChangeFile]) {
+    let mut stats: HashMap<String, (Option<u32>, Option<u32>, bool)> = HashMap::new();
+    let head_numstat = run_git_workspace_scan_command(
+        root,
+        &["diff", "--numstat", "-z", "HEAD", "--", "."],
+    );
+    match head_numstat {
+        Ok(output) if output.success && !output.timed_out => {
+            stats = parse_git_numstat_z_output(&output.stdout, prefix);
+        }
+        _ => {
+            for args in [
+                &["diff", "--numstat", "-z", "--cached", "--", "."][..],
+                &["diff", "--numstat", "-z", "--", "."][..],
+            ] {
+                if let Ok(output) = run_git_workspace_scan_command(root, args) {
+                    if output.success && !output.timed_out {
+                        for (path, (a, r, bin)) in parse_git_numstat_z_output(&output.stdout, prefix)
+                        {
+                            let slot = stats.entry(path).or_insert((Some(0), Some(0), false));
+                            if bin {
+                                *slot = (None, None, true);
+                            } else if !slot.2 {
+                                slot.0 = Some(slot.0.unwrap_or(0).saturating_add(a.unwrap_or(0)));
+                                slot.1 = Some(slot.1.unwrap_or(0).saturating_add(r.unwrap_or(0)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for file in files.iter_mut() {
+        if let Some((added, removed, binary)) = stats.get(&file.path) {
+            file.binary = *binary;
+            file.added_lines = *added;
+            file.removed_lines = *removed;
+        } else if file.status == "added" && file.staged != Some(true) {
+            if let Some((line_count, binary)) = count_small_local_file_lines(root, &file.path) {
+                file.binary = binary;
+                if !binary {
+                    file.added_lines = Some(line_count);
+                    file.removed_lines = Some(0);
+                }
+            }
+        }
+    }
+}
+
 fn git_workspace_vcs_status(root: &Path) -> Option<Result<WorkspaceChanges, String>> {
-    let (_, files) = match git_workspace_status_files(root)? {
+    let (prefix, mut files) = match git_workspace_status_files(root)? {
         Ok(result) => result,
         Err(err) => return Some(Err(err)),
     };
+    git_apply_numstat_to_files(root, &prefix, &mut files);
     Some(Ok(workspace_changes_from_status_files(
         root, "git", files, false, "full",
     )))
@@ -10583,25 +10847,59 @@ fn svn_workspace_changes(root: &Path) -> Option<Result<WorkspaceChanges, String>
         return None;
     }
 
-    let status = match run_workspace_status_command(root, "svn", &["status", "--ignore-externals"])
-    {
-        Ok(output) => output,
-        Err(err) => return Some(Err(format!("SVN 状态读取失败: {err}"))),
+    // Pass only non-excluded workspace root entries as explicit targets so SVN never
+    // scans UGS runtime directories (e.g. `.ultragamestudio`), independent of any
+    // project ignore configuration.
+    let targets = svn_workspace_status_targets(root);
+    let files = if targets.is_empty() {
+        Vec::new()
+    } else {
+        let mut args = vec!["status", "--ignore-externals", "--"];
+        let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+        args.extend(target_refs);
+        let status = match run_workspace_status_command(root, "svn", &args) {
+            Ok(output) => output,
+            Err(err) => return Some(Err(format!("SVN 状态读取失败: {err}"))),
+        };
+        if status.timed_out {
+            return Some(Err("SVN 状态收集超时".to_string()));
+        }
+        if !status.success {
+            return Some(Err(format!(
+                "SVN 状态读取失败: {}",
+                workspace_status_error(&status)
+            )));
+        }
+        parse_svn_workspace_changes(&status.stdout)
     };
-    if status.timed_out {
-        return Some(Err("SVN 状态收集超时".to_string()));
-    }
-    if !status.success {
-        return Some(Err(format!(
-            "SVN 状态读取失败: {}",
-            workspace_status_error(&status)
-        )));
-    }
-
-    let files = parse_svn_workspace_changes(&status.stdout);
     Some(Ok(workspace_changes_from_status_files(
         root, "svn", files, false, "full",
     )))
+}
+
+/// Workspace root entries that SVN status should recurse into, excluding
+/// UGS runtime/VCS metadata directories at collection time.
+fn svn_workspace_status_targets(root: &Path) -> Vec<String> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+    let mut targets = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let normalized = normalize_vcs_status_path(&name);
+        if normalized.is_empty() || vcs_status_path_excluded(&normalized) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() || file_type.is_file() {
+            targets.push(normalized);
+        }
+    }
+    targets.sort();
+    targets
 }
 
 fn svn_workspace_changes_shallow(root: &Path) -> Option<Result<WorkspaceChanges, String>> {
@@ -10898,7 +11196,8 @@ async fn workspace_vcs_status_cached(
 ) -> Result<Option<WorkspaceChanges>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cache_file = workspace_vcs_status_cache_file(&root_path, &cache_key);
-        Ok(read_json_cache::<WorkspaceChanges>(&cache_file))
+        Ok(read_json_cache::<WorkspaceChanges>(&cache_file)
+            .map(filter_excluded_workspace_changes))
     })
     .await
     .map_err(|e| format!("VCS 状态缓存读取任务失败: {e}"))?
@@ -18682,12 +18981,23 @@ async fn ai_cli_runtime(
     tauri::async_runtime::spawn_blocking(move || -> Result<AiCliResult, String> {
         let _cancel_owner = cancel_owner;
         // Resolve the shipped CLI here: the agent's cwd need not be the UGS repository.
-        if let Some(env) = env_vars.as_mut().filter(|env| env.contains_key("UGS_TOOL_CATALOG_SCOPE")) {
-            if let Ok(path) = locate_ugs_cli(cwd.as_deref(), &app) {
-                env.insert("UGS_TOOLS_CLI".into(), path.to_string_lossy().into_owned());
-                if let Ok(root) = storage_paths::global_root() {
-                    env.insert("UGS_HOME".into(), root.to_string_lossy().into_owned());
+        let bridge_info = floating_browser_bridge::info();
+        if env_vars.is_none() && bridge_info.is_some() {
+            env_vars = Some(std::collections::HashMap::new());
+        }
+        if let Some(env) = env_vars.as_mut() {
+            let needs_cli = env.contains_key("UGS_TOOL_CATALOG_SCOPE") || bridge_info.is_some();
+            if needs_cli {
+                if let Ok(path) = locate_ugs_cli(cwd.as_deref(), &app) {
+                    env.insert("UGS_TOOLS_CLI".into(), path.to_string_lossy().into_owned());
+                    if let Ok(root) = storage_paths::global_root() {
+                        env.insert("UGS_HOME".into(), root.to_string_lossy().into_owned());
+                    }
                 }
+            }
+            if let Some(bridge) = bridge_info {
+                env.insert("UGS_BROWSER_BRIDGE_URL".into(), bridge.url);
+                env.insert("UGS_BROWSER_BRIDGE_TOKEN".into(), bridge.token);
             }
         }
         let prompt = tools::agent_access::guidance(env_vars.as_ref())
@@ -25150,6 +25460,9 @@ requires_openai_auth = true\n";
                 binary: false,
                 truncated: false,
                 lines: Vec::new(),
+                staged: None,
+                added_lines: None,
+                removed_lines: None,
             })
             .collect();
 
@@ -25344,6 +25657,183 @@ requires_openai_auth = true\n";
         assert_eq!(files[2].status, "deleted");
         assert_eq!(files[3].path, "Source/ClientEdit.cpp");
         assert_eq!(files[3].status, "modified");
+    }
+
+    #[test]
+    fn vcs_status_parsers_exclude_ultragamestudio_temp_dir() {
+        let p4_root = Path::new("E:/Depot/Client");
+        let mappings =
+            parse_p4_where_mappings(p4_root, "//depot/... //client/... E:\\Depot\\Client\\...\n");
+        let p4_files = parse_p4_workspace_changes(
+            p4_root,
+            "//depot/.ultragamestudio/backup/pacing.h#1 - opened for add\n\
+             //depot/.UltraGameStudio/temp/scratch.cpp#2 - opened for edit\n\
+             //client/Source/Keep.cpp#3 - opened for edit\n\
+             E:\\Depot\\Client\\.ultragamestudio\\backup\\pacing.h - opened for add\n",
+            &mappings,
+        );
+        assert_eq!(p4_files.len(), 1);
+        assert_eq!(p4_files[0].path, "Source/Keep.cpp");
+
+        let git_files = parse_git_workspace_changes(
+            "?? .ultragamestudio/backup/pacing.h\0 M Source/Keep.cpp\0?? .UltraGameStudio/temp\\x.cpp\0",
+            "",
+        );
+        assert_eq!(git_files.len(), 1);
+        assert_eq!(git_files[0].path, "Source/Keep.cpp");
+
+        let svn_files = parse_svn_workspace_changes(
+            "?       .ultragamestudio\\backup\\pacing.h\nM       Source/Keep.cpp\n?       .UltraGameStudio/temp/x.cpp\n",
+        );
+        assert_eq!(svn_files.len(), 1);
+        assert_eq!(svn_files[0].path, "Source/Keep.cpp");
+    }
+
+    #[test]
+    fn git_diff_parser_skips_ultragamestudio_and_keeps_next_file_clean() {
+        let diff = "diff --git a/.ultragamestudio/backup/a.txt b/.ultragamestudio/backup/a.txt\n\
+--- /dev/null\n\
++++ b/.ultragamestudio/backup/a.txt\n\
+@@ -0,0 +1 @@\n\
++ignored line\n\
+diff --git a/Source/Keep.cpp b/Source/Keep.cpp\n\
+--- a/Source/Keep.cpp\n\
++++ b/Source/Keep.cpp\n\
+@@ -1 +1 @@\n\
+-old\n\
++new\n";
+        let files = parse_git_diff_workspace_changes(diff, "");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "Source/Keep.cpp");
+        assert_eq!(files[0].lines.len(), 2);
+    }
+
+    #[test]
+    fn p4_status_specs_skip_ultragamestudio_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "ultragamestudio-p4-specs-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(root.join(".ultragamestudio").join("backup")).unwrap();
+        std::fs::create_dir_all(root.join("Source")).unwrap();
+        std::fs::write(root.join(".ultragamestudio").join("backup").join("a.txt"), "x").unwrap();
+        std::fs::write(root.join("Source").join("Keep.cpp"), "x").unwrap();
+
+        let specs = p4_workspace_status_specs(&root);
+        assert!(specs.iter().all(|spec| !spec
+            .to_ascii_lowercase()
+            .contains(".ultragamestudio")));
+        assert!(specs.iter().any(|spec| spec == "Source/..."));
+
+        let child_specs = p4_child_specs_for_dir(&root, "");
+        assert!(child_specs
+            .iter()
+            .all(|spec| !spec.to_ascii_lowercase().contains(".ultragamestudio")));
+        assert!(child_specs.iter().any(|spec| spec == "Source/..."));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn svn_workspace_status_targets_skip_ultragamestudio_and_vcs_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "ultragamestudio-svn-targets-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(root.join(".ultragamestudio").join("backup")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("Source")).unwrap();
+        std::fs::write(root.join("README.md"), "x").unwrap();
+        std::fs::write(root.join("Source").join("Keep.cpp"), "x").unwrap();
+
+        assert_eq!(
+            svn_workspace_status_targets(&root),
+            vec!["README.md".to_string(), "Source".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_vcs_exclude_pathspecs_cover_excluded_dirs() {
+        let specs = git_vcs_exclude_pathspecs();
+        for dir in VCS_STATUS_EXCLUDED_DIRS {
+            assert!(specs
+                .iter()
+                .any(|spec| spec == &format!(":(exclude,icase,glob)**/{dir}")));
+            assert!(specs
+                .iter()
+                .any(|spec| spec == &format!(":(exclude,icase,glob)**/{dir}/**")));
+        }
+    }
+
+    #[test]
+    fn git_status_collection_skips_ultragamestudio_without_gitignore() {
+        let root = std::env::temp_dir().join(format!(
+            "ultragamestudio-git-skip-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let init = match run_workspace_status_command(&root, "git", &["init", "-q"]) {
+            Ok(output) if output.success => output,
+            _ => {
+                let _ = std::fs::remove_dir_all(&root);
+                return;
+            }
+        };
+        assert!(init.success);
+
+        std::fs::create_dir_all(root.join(".ultragamestudio").join("backup")).unwrap();
+        std::fs::create_dir_all(root.join("Source").join(".ultragamestudio").join("tmp")).unwrap();
+        std::fs::write(root.join(".ultragamestudio").join("backup").join("a.txt"), "x").unwrap();
+        std::fs::write(
+            root.join("Source").join(".ultragamestudio").join("tmp").join("b.txt"),
+            "x",
+        )
+        .unwrap();
+        std::fs::write(root.join("Source").join("Keep.cpp"), "x").unwrap();
+
+        let (_, files) = git_workspace_status_files(&root)
+            .expect("git should be detected")
+            .expect("git status should succeed");
+        let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["Source/Keep.cpp"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filter_excluded_workspace_changes_drops_ultragamestudio_entries() {
+        let make_file = |path: &str, old_path: Option<&str>| WorkspaceChangeFile {
+            path: path.to_string(),
+            old_path: old_path.map(str::to_string),
+            status: "modified".to_string(),
+            binary: false,
+            truncated: true,
+            lines: Vec::new(),
+            staged: None,
+            added_lines: None,
+            removed_lines: None,
+        };
+        let changes = WorkspaceChanges {
+            root_path: "E:/RepoP4".to_string(),
+            generated_at_ms: 1,
+            source: "p4".to_string(),
+            files: vec![
+                make_file("Source/Keep.cpp", None),
+                make_file(".ultragamestudio/backup/a.h", None),
+                make_file("Source/Moved.cpp", Some(".UltraGameStudio/temp/b.cpp")),
+            ],
+            truncated: false,
+            scan_scope: None,
+        };
+
+        let filtered = filter_excluded_workspace_changes(changes);
+        assert_eq!(filtered.files.len(), 1);
+        assert_eq!(filtered.files[0].path, "Source/Keep.cpp");
     }
 
     #[test]
@@ -25552,6 +26042,9 @@ requires_openai_auth = true\n";
             binary: false,
             truncated: true,
             lines: Vec::new(),
+            staged: None,
+            added_lines: None,
+            removed_lines: None,
         };
 
         let files = root_workspace_status_files(vec![
@@ -26018,10 +26511,18 @@ pub fn run() {
         std::env::set_var(WEBVIEW2_ARGS_VAR, merged);
     }
 
-    let builder =
+    let allow_multi_instance = std::env::var("UGS_ALLOW_MULTI_INSTANCE")
+        .ok()
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        .unwrap_or(false);
+
+    let builder = if allow_multi_instance {
+        tauri::Builder::default()
+    } else {
         tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             show_main_window(app);
-        }));
+        }))
+    };
 
     builder
         .plugin(tauri_plugin_dialog::init())
@@ -26042,6 +26543,7 @@ pub fn run() {
             init_vcs_scan_service(app.handle().clone());
             cache_cleanup::spawn_startup_cache_cleanup();
             autosave::spawn_autosave_service();
+            floating_browser_bridge::start(app.handle().clone());
 
             if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
                 #[cfg(windows)]
@@ -26253,6 +26755,11 @@ pub fn run() {
             floating_browser::floating_browser_page_context,
             floating_browser::floating_browser_close,
             floating_browser::floating_browser_open_system_file,
+            floating_browser::floating_browser_eval,
+            floating_browser::floating_browser_cdp,
+            floating_browser::floating_browser_screenshot,
+            floating_browser::floating_browser_console,
+            floating_browser::floating_browser_bridge_info,
             preview_window::preview_window_open,
             preview_window::preview_window_get_payload,
             preview_window::preview_window_get_state,

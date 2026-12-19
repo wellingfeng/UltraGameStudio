@@ -498,6 +498,18 @@ export interface WorkspaceChangeFile {
   binary: boolean;
   truncated: boolean;
   lines: WorkspaceChangeLine[];
+  staged?: boolean | null;
+  addedLines?: number | null;
+  removedLines?: number | null;
+}
+
+export interface WorkspaceVcsScanProgress {
+  rootPath: string;
+  phase: 'scanning' | 'done' | 'error' | string;
+  scannedSpecs: number;
+  foundItems: number;
+  truncated: boolean;
+  message?: string | null;
 }
 
 export interface WorkspaceChanges {
@@ -1790,6 +1802,49 @@ export async function readWorkspaceChangesCache(
   return invoke<WorkspaceChanges | null>('workspace_changes_cached', {
     rootPath,
     cacheKey,
+  });
+}
+
+/** Read the last persisted VCS status snapshot (git/svn/p4) without triggering a scan. */
+export async function readWorkspaceVcsStatusCached(
+  rootPath: string,
+  cacheKey: string,
+): Promise<WorkspaceChanges | null> {
+  if (!tauriAvailable()) {
+    return null;
+  }
+  const invoke = await getInvoke();
+  return invoke<WorkspaceChanges | null>('workspace_vcs_status_cached', {
+    rootPath,
+    cacheKey,
+  });
+}
+
+/** Enqueue a background VCS status scan (git/svn/p4). Progress is emitted via `workspace-vcs-scan-progress`. */
+export async function scanWorkspaceVcsStatus(
+  rootPath: string,
+  cacheKey: string,
+): Promise<void> {
+  if (!tauriAvailable()) {
+    throw new Error('NO_BACKEND');
+  }
+  const invoke = await getInvoke();
+  await invoke<void>('workspace_vcs_status_scan', {
+    rootPath,
+    cacheKey,
+  });
+}
+
+/** Cancel an in-flight background VCS status scan for a root path. */
+export async function cancelWorkspaceVcsStatusScan(
+  rootPath: string,
+): Promise<void> {
+  if (!tauriAvailable()) {
+    return;
+  }
+  const invoke = await getInvoke();
+  await invoke<void>('workspace_vcs_status_cancel', {
+    rootPath,
   });
 }
 

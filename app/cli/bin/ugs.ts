@@ -309,6 +309,25 @@ program.command('tools <action> [query-or-tool-id]')
     const { runTools } = await import('../commands/tools'); return runTools(action, tool, opts);
   }));
 
+program.command('browser <action> [arg1] [arg2]')
+  .description('控制 UGS 内置实时测试浏览器：open / state / text / eval / click / fill / wait / screenshot / console / cdp / reload / back / forward / close')
+  .option('--id <browserId>', '指定内置浏览器实例 ID（默认当前活跃测试浏览器）')
+  .option('-o, --out <path>', 'screenshot 输出 PNG 路径')
+  .option('--expanded', 'open 时在信息流标签页展开（默认右侧分屏）')
+  .option('--clear', 'console 读取后清空缓冲')
+  .option('--no-clear', 'fill 追加输入而非先清空')
+  .option('--limit <count>', 'console 最多返回条数', '100')
+  .option('--timeout <ms>', 'wait 超时毫秒数', '5000')
+  .option('--text <substring>', 'wait 期望包含的文本')
+  .option('--wait-ms <ms>', 'open 等待页面就绪毫秒数', '6000')
+  .option('--bridge-url <url>', '覆盖 UGS_BROWSER_BRIDGE_URL')
+  .option('--bridge-token <token>', '覆盖 UGS_BROWSER_BRIDGE_TOKEN')
+  .option('--format <format>', 'json / text', 'json')
+  .action((action: string, arg1: string | undefined, arg2: string | undefined, opts: import('../commands/browser').BrowserOptions) => dispatch(async () => {
+    const { runBrowser } = await import('../commands/browser');
+    return runBrowser(action, arg1, arg2, withGlobals(opts));
+  }));
+
 program.parseAsync(process.argv).catch((err) => {
   process.stderr.write(`ugs: ${err instanceof Error ? err.message : String(err)}\n`);
   process.exitCode = 1;

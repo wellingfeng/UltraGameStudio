@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ preview: vi.fn(), thumbnail: vi.fn(), invoke: vi.fn() }));
 vi.mock('@/lib/tauri', async (importOriginal) => ({ ...await importOriginal<typeof import('@/lib/tauri')>(), tauriAvailable: () => false, previewLocalFile: mocks.preview, readImageThumbnail: mocks.thumbnail, previewOfficeDocument: vi.fn() }));
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({ ...await importOriginal<typeof import('@tauri-apps/api/core')>(), invoke: mocks.invoke, convertFileSrc: (path: string) => path }));
+import { encodeToolPatch } from '@/components/ai/lib/toolEvent';
 import { browserSource, currentSource, fileSource, observeCurrentSource, registerVisibleSource, sessionSource } from './context';
 import { useStore } from '@/store/useStore';
 
@@ -66,5 +67,36 @@ describe('temporary chat source snapshots', () => {
     const current = await currentSource();
     await vi.waitFor(() => expect(updates.mock.lastCall?.[0].key).toBe(current?.key));
     stop();
+  });
+  it('reads session files concurrently and reuses cached content on subsequent loads', async () => {
+    const message = (id: string, role: 'user' | 'assistant', text: string) => ({ id, role, text, ts: 0 }) as never;
+    useStore.setState({
+      activeSessionId: 's-cache',
+      sessions: [{ id: 's-cache', title: '文件缓存' }] as never,
+      messages: [message('m1', 'assistant', [
+        encodeToolPatch({ id: 't1', name: 'read_file', status: 'done', args: { path: 'E:/Game/a.ts' } }),
+        encodeToolPatch({ id: 't2', name: 'read_file', status: 'done', args: { path: 'E:/Game/b.ts' } }),
+        '已读取两个文件',
+      ].join('\n'))],
+    });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    mocks.preview.mockImplementation(async (path: string) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      inFlight -= 1;
+      return { path, kind: 'text', text: `内容:${path}` };
+    });
+    const source = sessionSource('s-cache', 'E:/Game');
+    const first = await source.load();
+    expect(maxInFlight).toBe(2);
+    expect(first?.text).toContain('内容:E:/Game/a.ts');
+    expect(first?.text).toContain('内容:E:/Game/b.ts');
+    expect(mocks.preview).toHaveBeenCalledTimes(2);
+
+    const second = await source.load();
+    expect(second?.text).toBe(first?.text);
+    expect(mocks.preview).toHaveBeenCalledTimes(2);
   });
 });

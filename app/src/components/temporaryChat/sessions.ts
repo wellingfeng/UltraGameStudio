@@ -9,10 +9,12 @@ const PREFIX = 'ultragamestudio.temporaryChat.sessions.v1:';
 const shared = new Map<string, ChatSessions>();
 
 function restoreTurn(turn: ChatTurn): ChatTurn {
-  if (turn.assistant.trimStart().startsWith('<｜｜DSML｜｜')) {
-    return { ...turn, assistant: '', status: 'error', error: '项目工具调用未执行。' };
+  const clean = { ...turn };
+  delete clean.progress;
+  if (clean.assistant.trimStart().startsWith('<｜｜DSML｜｜')) {
+    return { ...clean, assistant: '', status: 'error', error: '项目工具调用未执行。' };
   }
-  return turn.status === 'running' ? { ...turn, status: 'stopped' } : turn;
+  return clean.status === 'running' ? { ...clean, status: 'stopped' } : clean;
 }
 
 function newSession(): ChatSession {
@@ -37,7 +39,7 @@ export class ChatSessions {
   loading = false;
   readonly ready: Promise<void>;
   readonly running = new Map<string, Running>();
-  private listeners = new Set<() => void>();
+  private listeners = new Set<(throttled?: boolean) => void>();
   private canWrite = true;
   private desktop = false;
   private relPath = '';
@@ -103,8 +105,10 @@ export class ChatSessions {
     const version = ++this.writeVersion;
     this.unsaved = true;
     // Rust's JSON parser rejects unpaired UTF-16 surrogates in streamed text.
-    const json = JSON.stringify({ sessions: this.sessions, selectedId: this.selectedId }, (_key, value) =>
-      typeof value === 'string' ? value.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD') : value);
+    const json = JSON.stringify({ sessions: this.sessions, selectedId: this.selectedId }, (key, value) => {
+      if (key === 'progress') return undefined;
+      return typeof value === 'string' ? value.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD') : value;
+    });
     this.writes = this.writes.then(async () => {
       try {
         await invoke('history_write_json', { relPath: this.relPath, json });
@@ -122,15 +126,15 @@ export class ChatSessions {
     return this.writes;
   }
 
-  subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
-  private emit() { this.listeners.forEach(listener => listener()); }
-  notify(save = false) {
+  subscribe(listener: (throttled?: boolean) => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
+  private emit(throttled = false) { this.listeners.forEach(listener => listener(throttled)); }
+  notify(save = false, throttled = false) {
     if (save && this.key && this.canWrite && !this.loading) {
       if (this.scrollSaveTimer) { clearTimeout(this.scrollSaveTimer); this.scrollSaveTimer = undefined; }
       if (this.desktop) void this.saveDesktop();
       else {
         try {
-          localStorage.setItem(PREFIX + encodeURIComponent(this.key), JSON.stringify({ sessions: this.sessions, selectedId: this.selectedId }));
+          localStorage.setItem(PREFIX + encodeURIComponent(this.key), JSON.stringify({ sessions: this.sessions, selectedId: this.selectedId }, (key, value) => key === 'progress' ? undefined : value));
           this.unsaved = false; this.storageError = '';
         } catch (error) {
           this.storageError = error instanceof DOMException && error.name === 'QuotaExceededError'
@@ -138,7 +142,7 @@ export class ChatSessions {
         }
       }
     }
-    this.emit();
+    this.emit(throttled);
   }
   async flush() { await this.ready; if (this.scrollSaveTimer) this.notify(true); await this.writes; }
   hasUnsavedChanges() { return this.unsaved; }

@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.6.3"
+version = "0.6.4"
 description = "UltraGameStudio - AI coding studio for game development"
 authors = ["UltraGameStudio"]
 license = ""
@@ -30,6 +30,7 @@ getrandom = "0.2"
 keyring = "2"
 log = "0.4"
 tokio = { version = "1", features = ["sync", "time", "rt-multi-thread"] }
+futures-util = "0.3"
 tauri = { version = "2.11.2", features = ["tray-icon", "protocol-asset", "unstable"] }
 tauri-plugin-log = "2"
 tauri-plugin-dialog = "2"
