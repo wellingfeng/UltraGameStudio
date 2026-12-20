@@ -3,6 +3,7 @@ import { ArrowUpRight, BarChart3, RefreshCw, Search } from 'lucide-react';
 import { openExternal } from '@/lib/tauri';
 import type { Locale } from '@/lib/i18n';
 import { INTELLIGENCE_SOURCE, modelRankings } from '@/lib/modelRankings';
+import { setBrowserOverlayOpen } from '@/lib/browserOverlay';
 import './ModelRankings.css';
 
 function price(value: number): string {
@@ -20,6 +21,11 @@ export default function ModelRankings({ locale = 'zh-CN' }: { locale?: Locale })
   const current = state.intelligence;
   const refreshing = current.loading;
   const showLoadError = current.error && current.entries.length === 0;
+
+  useEffect(() => {
+    setBrowserOverlayOpen('model-rankings', open);
+    return () => setBrowserOverlayOpen('model-rankings', false);
+  }, [open]);
 
   useEffect(() => {
     modelRankings.start();

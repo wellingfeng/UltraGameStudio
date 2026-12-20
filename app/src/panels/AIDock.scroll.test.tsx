@@ -227,6 +227,8 @@ describe('AIDock stream scroll state', () => {
       const trigger = view.container.querySelector<HTMLButtonElement>(
         'button[title="模型版本"]',
       );
+      expect(trigger?.className).toContain('overflow-hidden');
+      expect(trigger?.textContent).not.toContain('low / medium / high / xhigh');
       expect(trigger).toBeInstanceOf(HTMLButtonElement);
       expect(trigger?.textContent).toContain('默认');
       expect(view.container.querySelector('button[title="思考深度"]')).toBeNull();
@@ -239,8 +241,12 @@ describe('AIDock stream scroll state', () => {
         '[role="listbox"] button[role="option"][aria-selected="true"]',
       );
       expect(selectedModel).toBeInstanceOf(HTMLButtonElement);
+      const submenuTrigger = selectedModel?.parentElement?.querySelector<HTMLButtonElement>(
+        'button[aria-haspopup="menu"]:not([role="option"])',
+      );
+      expect(submenuTrigger).toBeInstanceOf(HTMLButtonElement);
       await act(async () => {
-        selectedModel?.click();
+        submenuTrigger?.click();
       });
 
       const labels = Array.from(
@@ -289,7 +295,11 @@ describe('AIDock stream scroll state', () => {
       const opus = Array.from(view.container.querySelectorAll<HTMLButtonElement>('[role="option"]'))
         .find((option) => option.textContent?.toLowerCase().includes('opus'));
       expect(opus).toBeInstanceOf(HTMLButtonElement);
-      await act(async () => { opus?.click(); });
+      const opusLevels = opus?.parentElement?.querySelector<HTMLButtonElement>(
+        'button[aria-haspopup="menu"]:not([role="option"])',
+      );
+      expect(opusLevels).toBeInstanceOf(HTMLButtonElement);
+      await act(async () => { opusLevels?.click(); });
       const levels = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]'));
       expect(levels.some((option) => option.textContent?.startsWith('低'))).toBe(false);
       const high = levels.find((option) => option.textContent?.startsWith('高'));
@@ -302,6 +312,26 @@ describe('AIDock stream scroll state', () => {
     } finally {
       await view.cleanup();
       useStore.setState({ thinkingLevelOverrides: previousOverrides });
+    }
+  });
+
+  it('clicking a model name uses default thinking without picking a level', async () => {
+    resetChatSession('s_model_default_thinking', []);
+    const view = await renderChatDock();
+    try {
+      const trigger = view.container.querySelector<HTMLButtonElement>('button[title="模型版本"]');
+      await act(async () => { trigger?.click(); });
+      const opus = Array.from(view.container.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+        .find((option) => option.textContent?.toLowerCase().includes('opus'));
+      expect(opus).toBeInstanceOf(HTMLButtonElement);
+      await act(async () => { opus?.click(); });
+      expect(document.querySelector('[role="menu"]')).toBeNull();
+      const selection = useStore.getState().workflow.meta.gateway?.defaults;
+      expect(selection?.modelClass?.toLowerCase()).toContain('opus');
+      expect(selection?.thinkingLevel).toBeUndefined();
+      expect(trigger?.textContent).toContain('默认');
+    } finally {
+      await view.cleanup();
     }
   });
 

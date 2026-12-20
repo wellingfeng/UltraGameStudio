@@ -352,4 +352,36 @@ describe('image channel survives modal remount', () => {
     });
     container.remove();
   });
+
+  it('shows Google account login on the Gemini image channel without the Claude preset', async () => {
+    useStore.setState({
+      locale: 'zh-CN',
+      workflow: defaultBlueprint('wf'),
+      composer: defaultComposer,
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+
+    await act(async () => {
+      root.render(<SettingsModal onClose={vi.fn()} />);
+    });
+
+    await openImageTab(container);
+    const card = imageProviderCard(container, 'Google Nano Banana / Gemini Image');
+    expect(card.textContent).toContain('登录 Google 账号');
+    expect(card.textContent).toContain(
+      'API 密钥留空时使用与编程渠道相同的 Google 账号登录态',
+    );
+    expect(
+      card.querySelector<HTMLInputElement>('input[placeholder="留空则使用 Google 账号"]'),
+    ).toBeInstanceOf(HTMLInputElement);
+    expect(card.textContent).not.toContain('另存为 Claude 快捷渠道');
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
 });

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { generateCloudflareImage, tauriAvailable } from '@/lib/tauri';
+import { generateCloudflareImage, generateGeminiAccountImage, tauriAvailable } from '@/lib/tauri';
 import {
   DEFAULT_IMAGE_GENERATION_SETTINGS,
   IMAGE_PROVIDERS,
@@ -18,12 +18,14 @@ import {
 vi.mock('@/lib/tauri', async () => ({
   ...(await vi.importActual<object>('@/lib/tauri')),
   generateCloudflareImage: vi.fn(),
+  generateGeminiAccountImage: vi.fn(),
   tauriAvailable: vi.fn(() => false),
 }));
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.mocked(generateCloudflareImage).mockReset();
+  vi.mocked(generateGeminiAccountImage).mockReset();
   vi.mocked(tauriAvailable).mockReset();
   vi.mocked(tauriAvailable).mockReturnValue(false);
 });
@@ -126,6 +128,7 @@ describe('image generation settings and routing', () => {
     };
     expect(imageProviderReady('cloudflare', settings)).toBe(false);
     expect(imageProviderReady('pollinations', settings)).toBe(false);
+    expect(imageProviderReady('google-gemini-image', settings)).toBe(true);
     expect(preferredReadyImageProviderId(settings)).toBe('ai-horde');
   });
 
@@ -361,6 +364,81 @@ describe('image generation settings and routing', () => {
       prompt: '海岛猫带领同伴准备战斗',
     });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('routes Google Gemini image generation through the Google account when the key is empty', async () => {
+    vi.mocked(tauriAvailable).mockReturnValue(true);
+    vi.mocked(generateGeminiAccountImage).mockResolvedValue('data:image/jpeg;base64,aW1hZ2U=');
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+
+    const result = await generateImage(
+      {
+        prompt: '/image a tiny red cube',
+        providerId: 'google-gemini-image',
+      },
+      {
+        ...DEFAULT_IMAGE_GENERATION_SETTINGS,
+        providerKeys: {},
+        providerAccountIds: {},
+        providerBaseUrls: {},
+        providerModels: { 'google-gemini-image': 'gemini-3.1-flash-image' },
+      },
+    );
+
+    expect(result.images).toEqual(['data:image/jpeg;base64,aW1hZ2U=']);
+    expect(generateGeminiAccountImage).toHaveBeenCalledWith({
+      model: 'gemini-3.1-flash-image',
+      prompt: 'a tiny red cube',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the Gemini API key path when a Google image key is present', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'image/png',
+                      data: 'aW1hZ2U=',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+    );
+
+    const result = await generateImage(
+      {
+        prompt: '/image a tiny red cube',
+        providerId: 'google-gemini-image',
+      },
+      {
+        ...DEFAULT_IMAGE_GENERATION_SETTINGS,
+        providerKeys: { 'google-gemini-image': 'test-key' },
+        providerAccountIds: {},
+        providerBaseUrls: {},
+        providerModels: {},
+      },
+    );
+
+    expect(result.images[0]).toMatch(/^data:image\/png;base64,/);
+    expect(generateGeminiAccountImage).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/models/gemini-3.1-flash-image:generateContent?key=test-key'),
+      expect.objectContaining({ method: 'POST' }),
+    );
   });
 
   it('parses Google Imagen base64 predictions', async () => {

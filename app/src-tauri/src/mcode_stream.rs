@@ -81,6 +81,9 @@ pub struct McodeParser {
     requesting_sent: bool,
     /// Item id → text already emitted, so a later full snapshot is not repeated.
     seen: HashMap<String, String>,
+    /// Latest single-step input token count from `turn.completed`, preserved
+    /// when `exec.completed` emits a cumulative multi-turn total.
+    last_context_input_tokens: Option<u64>,
 }
 
 impl McodeParser {
@@ -105,16 +108,41 @@ impl McodeParser {
             "item.started" | "item.updated" | "item.completed" => {
                 self.on_item(kind, event.get("item").unwrap_or(&Value::Null))
             }
-            "turn.completed" => McodeStep {
-                usage: event.get("usage").and_then(usage_json),
-                ..McodeStep::default()
-            },
-            "turn.failed" => McodeStep {
-                error: Some(failure_text(event.get("error"), "MiniMax Code 本轮失败")),
-                usage: event.get("usage").and_then(usage_json),
-                finished: true,
-                ..McodeStep::default()
-            },
+            "turn.completed" => {
+                let usage = event.get("usage").and_then(|raw| {
+                    let mut parsed = usage_json(raw)?;
+                    if let Some(input) = parsed.get("input_tokens").and_then(Value::as_u64) {
+                        if input > 0 {
+                            self.last_context_input_tokens = Some(input);
+                            parsed["context_input_tokens"] = Value::from(input);
+                        }
+                    }
+                    Some(parsed)
+                });
+                McodeStep {
+                    usage,
+                    ..McodeStep::default()
+                }
+            }
+            "turn.failed" => {
+                let usage = event.get("usage").and_then(|raw| {
+                    let mut parsed = usage_json(raw)?;
+                    if let Some(input) = self
+                        .last_context_input_tokens
+                        .or_else(|| parsed.get("input_tokens").and_then(Value::as_u64))
+                        .filter(|n| *n > 0)
+                    {
+                        parsed["context_input_tokens"] = Value::from(input);
+                    }
+                    Some(parsed)
+                });
+                McodeStep {
+                    error: Some(failure_text(event.get("error"), "MiniMax Code 本轮失败")),
+                    usage,
+                    finished: true,
+                    ..McodeStep::default()
+                }
+            }
             "exec.completed" => self.on_completed(event.get("result").unwrap_or(&Value::Null)),
             _ => McodeStep::default(),
         }
@@ -176,11 +204,22 @@ impl McodeParser {
             None
         };
         let output = result.get("output").and_then(output_text);
+        let usage = result.get("usage").and_then(|raw| {
+            let mut parsed = usage_json(raw)?;
+            if let Some(input) = self
+                .last_context_input_tokens
+                .or_else(|| parsed.get("input_tokens").and_then(Value::as_u64))
+                .filter(|n| *n > 0)
+            {
+                parsed["context_input_tokens"] = Value::from(input);
+            }
+            Some(parsed)
+        });
         McodeStep {
             progress,
             output,
             error,
-            usage: result.get("usage").and_then(usage_json),
+            usage,
             tool: None,
             finished: true,
         }
@@ -239,7 +278,26 @@ fn failure_text(error: Option<&Value>, fallback: &str) -> String {
 
 fn usage_json(usage: &Value) -> Option<Value> {
     let mut out = Map::new();
-    copy_u64(usage, "inputTokens", &mut out, "input_tokens");
+    let input_raw = usage.get("inputTokens").and_then(Value::as_u64);
+    let output = usage.get("outputTokens").and_then(Value::as_u64);
+    let total = usage.get("totalTokens").and_then(Value::as_u64);
+    let cache_read = usage.get("cacheReadTokens").and_then(Value::as_u64);
+    let cache_write = usage.get("cacheWriteTokens").and_then(Value::as_u64);
+    // If `totalTokens` matches input + cacheRead + cacheWrite + output (Anthropic
+    // style), fold cache tokens into `input_tokens`; otherwise keep `inputTokens`
+    // as-is so inclusive OpenAI-style counters are never double-counted.
+    let cache_sum = cache_read.unwrap_or(0).saturating_add(cache_write.unwrap_or(0));
+    let input = match (input_raw, output, total) {
+        (Some(inp), Some(out_tok), Some(tot))
+            if cache_sum > 0 && inp.saturating_add(out_tok).saturating_add(cache_sum) == tot =>
+        {
+            Some(inp.saturating_add(cache_sum))
+        }
+        _ => input_raw,
+    };
+    if let Some(count) = input {
+        out.insert("input_tokens".to_string(), Value::from(count));
+    }
     copy_u64(usage, "outputTokens", &mut out, "output_tokens");
     copy_u64(usage, "totalTokens", &mut out, "total_tokens");
     copy_u64(usage, "reasoningTokens", &mut out, "reasoning_tokens");
@@ -358,6 +416,22 @@ mod tests {
         assert_eq!(last.output.as_deref(), Some("你好"));
         assert!(last.error.is_none());
         assert_eq!(last.usage.as_ref().unwrap()["input_tokens"], 3);
+        assert_eq!(last.usage.as_ref().unwrap()["context_input_tokens"], 3);
+    }
+
+    #[test]
+    fn preserves_last_step_context_and_folds_exclusive_cache() {
+        let mut parser = McodeParser::default();
+        let step1 = parser
+            .push_line(r#"{"type":"turn.completed","usage":{"inputTokens":2000,"outputTokens":100,"cacheReadTokens":180000,"totalTokens":182100}}"#)
+            .unwrap();
+        assert_eq!(step1.usage.as_ref().unwrap()["input_tokens"], 182000);
+        assert_eq!(step1.usage.as_ref().unwrap()["context_input_tokens"], 182000);
+        let done = parser
+            .push_line(r#"{"type":"exec.completed","result":{"status":"succeeded","output":"ok","usage":{"inputTokens":4000,"outputTokens":200,"cacheReadTokens":5000000,"totalTokens":5004200}}}"#)
+            .unwrap();
+        assert_eq!(done.usage.as_ref().unwrap()["input_tokens"], 5004000);
+        assert_eq!(done.usage.as_ref().unwrap()["context_input_tokens"], 182000);
     }
 
     #[test]

@@ -156,7 +156,26 @@ pub(crate) fn grok_account_status() -> GrokAccountStatus {
         .unwrap_or_default()
 }
 
-/// `grok models` 的输出（1.0.104）：
+/// `~/.grok/auth.json` 里当前登录会话的 OAuth access token（`key` 字段），
+/// 供用量面板查询官方 billing 接口。token 只在本机 Rust 侧使用，不外传前端。
+pub(crate) fn access_token() -> Option<String> {
+    let raw = std::fs::read_to_string(auth_file()?).ok()?;
+    parse_access_token(&raw)
+}
+
+fn parse_access_token(raw: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(raw).ok()?;
+    let entries = value.as_object()?;
+    entries
+        .values()
+        .find_map(|entry| entry.get("key").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+}
+
+/// `grok models` 的输出（1.0.104 只有 Grok 自家模型；统一版 2.x 会在同一
+/// 列表或后续分组里带上订阅里的 Claude / GPT / Gemini）：
 ///
 /// ```text
 /// You are logged in with grok.com.
@@ -166,10 +185,14 @@ pub(crate) fn grok_account_status() -> GrokAccountStatus {
 /// Available models:
 ///   * grok-4.6 (default)
 ///   - grok-4.5
+///
+/// Third-party models:
+///   - claude-opus-5-5
+///   - gpt-6.2-sol
 /// ```
 ///
-/// 只认 `Available models:` 之后的项目符号行，避免把 "Default model:" 或
-/// 提示语当成模型 id。
+/// 从 `Available models:` 起收项目符号行；分组标题（以 `:` 结尾）跳过，
+/// 其它非列表行视为列表结束，避免把 usage 提示里的 `-m` 当成模型 id。
 fn parse_models(output: &str) -> Vec<String> {
     let mut in_list = false;
     let mut models: Vec<String> = Vec::new();
@@ -184,21 +207,76 @@ fn parse_models(output: &str) -> Vec<String> {
             }
             continue;
         }
-        if !(trimmed.starts_with('*') || trimmed.starts_with('-')) {
-            // 列表结束（后续通常是 usage 提示）。
-            break;
-        }
-        let rest = trimmed.trim_start_matches(['*', '-']).trim();
-        let Some(id) = rest.split_whitespace().next() else {
+        if is_model_bullet_line(trimmed) {
+            let rest = trimmed.trim_start_matches(['*', '-', '•']).trim();
+            if let Some(id) = rest.split_whitespace().next() {
+                push_model_id(&mut models, id);
+            }
             continue;
-        };
-        let valid = !id.is_empty()
-            && id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"-._/".contains(&c));
-        if valid && !models.iter().any(|known| known == id) {
-            models.push(id.to_string());
         }
+        if trimmed.ends_with(':') {
+            continue;
+        }
+        break;
+    }
+    models
+}
+
+fn is_model_bullet_line(trimmed: &str) -> bool {
+    trimmed.starts_with('*') || trimmed.starts_with('-') || trimmed.starts_with('•')
+}
+
+fn is_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._/".contains(&c))
+}
+
+fn push_model_id(models: &mut Vec<String>, id: &str) {
+    if is_model_id(id) && !models.iter().any(|known| known == id) {
+        models.push(id.to_string());
+    }
+}
+
+/// `~/.grok/models_cache.json`：CLI 向 `cli-chat-proxy.grok.com/v1/models`
+/// 拉目录后的本地缓存。统一版 2.x 会把第三方模型也写进来；`grok models`
+/// 文本漏了时作为补集。
+fn models_cache_file() -> Option<PathBuf> {
+    let root = std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| crate::storage_paths::user_home_dir().map(|home| home.join(".grok")))?;
+    Some(root.join("models_cache.json"))
+}
+
+fn parse_models_cache(raw: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(models) = value.get("models").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for (key, entry) in models {
+        let info = entry.get("info").unwrap_or(entry);
+        if info.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let id = info
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or(key)
+            .trim();
+        push_model_id(&mut out, id);
+    }
+    out
+}
+
+fn merge_model_ids(primary: Vec<String>, extra: Vec<String>) -> Vec<String> {
+    let mut models = primary;
+    for id in extra {
+        push_model_id(&mut models, &id);
     }
     models
 }
@@ -219,7 +297,11 @@ fn account_models(binary: &Path) -> Result<Vec<String>, String> {
             crate::summarize_command_failure(&outcome)
         ));
     }
-    let models = parse_models(&outcome.text);
+    let cached = models_cache_file()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|raw| parse_models_cache(&raw))
+        .unwrap_or_default();
+    let models = merge_model_ids(parse_models(&outcome.text), cached);
     if models.is_empty() {
         return Err(format!("没有获取到 Grok 账号模型。{LOGIN_HINT}"));
     }
@@ -357,6 +439,40 @@ mod tests {
     }
 
     #[test]
+    fn parses_third_party_section_after_available_models() {
+        let output = "You are logged in with grok.com.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.6\n\nThird-party models:\n  - claude-opus-5-5\n  - gpt-6.2-sol\n  - gemini-4-carbon\n\nUsage:\n  grok -m claude-opus-5-5\n";
+        assert_eq!(
+            parse_models(output),
+            vec![
+                "grok-4.7",
+                "grok-4.6",
+                "claude-opus-5-5",
+                "gpt-6.2-sol",
+                "gemini-4-carbon",
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_models_cache_skipping_hidden_entries() {
+        let raw = r#"{
+            "models": {
+                "grok-4.7": { "info": { "id": "grok-4.7", "hidden": false } },
+                "claude-opus-5-5": { "info": { "id": "claude-opus-5-5", "name": "Claude Opus 5.5" } },
+                "ghost": { "info": { "id": "ghost-model", "hidden": true } }
+            }
+        }"#;
+        assert_eq!(
+            parse_models_cache(raw),
+            vec!["claude-opus-5-5", "grok-4.7"]
+        );
+        assert_eq!(
+            merge_model_ids(vec!["grok-4.7".into()], parse_models_cache(raw)),
+            vec!["grok-4.7", "claude-opus-5-5"]
+        );
+    }
+
+    #[test]
     fn ignores_preamble_when_model_list_is_missing() {
         let output = "You are logged in with grok.com.\nDefault model: grok-4.6\n";
         assert!(parse_models(output).is_empty());
@@ -383,6 +499,24 @@ mod tests {
     fn empty_auth_file_is_logged_out() {
         assert_eq!(parse_auth("{}"), GrokAccountStatus::default());
         assert_eq!(parse_auth("not json"), GrokAccountStatus::default());
+    }
+
+    #[test]
+    fn extracts_access_token_from_oidc_auth_file() {
+        let raw = r#"{
+            "https://auth.x.ai::client": {
+                "key": "  token-abc  ",
+                "auth_mode": "oidc",
+                "email": "a@b.c",
+                "refresh_token": "r"
+            }
+        }"#;
+        assert_eq!(parse_access_token(raw).as_deref(), Some("token-abc"));
+        assert_eq!(parse_access_token("{}"), None);
+        assert_eq!(
+            parse_access_token(r#"{"https://auth.x.ai::c":{"key":" ","refresh_token":"r"}}"#),
+            None
+        );
     }
 
     #[test]

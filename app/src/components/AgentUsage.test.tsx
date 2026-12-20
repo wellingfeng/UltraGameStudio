@@ -2,12 +2,13 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { appendAgentUsage, startActiveAgentUsage, updateActiveAgentUsage, finishActiveAgentUsage } from '@/lib/agentUsageHistory';
+import { isBrowserOverlayOpen, resetBrowserOverlaysForTests } from '@/lib/browserOverlay';
 import AgentUsage from './AgentUsage';
 
 let host: HTMLDivElement;
 let root: Root;
 const now = new Date(2026, 10, 10, 12).getTime();
-beforeEach(() => { localStorage.clear(); vi.useFakeTimers(); vi.setSystemTime(now); host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
+beforeEach(() => { localStorage.clear(); resetBrowserOverlaysForTests(); vi.useFakeTimers(); vi.setSystemTime(now); host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.useRealTimers(); });
 
 it('opens on hover, defaults to today, switches dates, reacts to new calls and closes on leave', async () => {
@@ -21,6 +22,7 @@ it('opens on hover, defaults to today, switches dates, reacts to new calls and c
   expect(host.textContent).toContain('$0.0450');
   expect(host.textContent).toContain('≈4.0 tok/s');
   expect(host.textContent).not.toContain('昨天模型');
+  expect(isBrowserOverlayOpen()).toBe(true);
   const select = host.querySelector<HTMLSelectElement>('select')!;
   await act(async () => { select.value = '2026-11-09'; select.dispatchEvent(new Event('change', { bubbles: true })); });
   expect(host.textContent).toContain('昨天模型');
@@ -30,6 +32,7 @@ it('opens on hover, defaults to today, switches dates, reacts to new calls and c
   await act(async () => wrapper.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })));
   await act(async () => vi.advanceTimersByTime(180));
   expect(host.querySelector('#ugs-agent-usage-panel')).toBeNull();
+  expect(isBrowserOverlayOpen()).toBe(false);
   await act(async () => wrapper.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })));
   expect(host.querySelector<HTMLSelectElement>('select')!.value).toBe('today');
 });

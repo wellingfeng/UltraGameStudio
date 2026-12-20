@@ -11,6 +11,7 @@ import { PreviewChatResizeHandle, usePreviewChatWidth } from '@/components/tempo
 import { useFilePreviewTabs, type BrowserPreviewTab } from '@/store/filePreviewTabs';
 import '@/components/ai/FilePreviewTabs.css';
 import { browserSource, fileSource, registerVisibleSource } from '@/components/temporaryChat/context';
+import { useBrowserOverlayOpen } from '@/lib/browserOverlay';
 import { clearProjectFileDragData, hasProjectFileDragData, projectFilePathsFromDataTransfer, setProjectFileDragAccepted } from '@/lib/projectFileDrag';
 import { openExternal, openLocalPath, tauriAvailable } from '@/lib/tauri';
 import { useResizableWidth } from '@/lib/useResizableWidth';
@@ -56,7 +57,11 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
   const [fileVersion, setFileVersion] = useState(0);
   const pageUrl = file ? '' : url;
   const modelFile = file && canPreviewModelUrl(file.path);
-  const showNative = visible && !file && !projectDragging;
+  const overlayOpen = useBrowserOverlayOpen();
+  const nativeEligible = visible && !file && !projectDragging;
+  const [snapshot, setSnapshot] = useState('');
+  const [suppressed, setSuppressed] = useState(false);
+  const showNative = nativeEligible && !suppressed;
   const hasContent = !!(file || pageUrl);
   const source = () => file ? fileSource(file) : browserSource(pageUrl, browserId);
   const chatOpen = useFilePreviewTabs((state) => state.chatOpen);
@@ -64,6 +69,30 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
   const [chatStarted, setChatStarted] = useState(false);
   const { width: chatWidth, resize: resizeChat } = usePreviewChatWidth();
   useEffect(() => { if (expanded && visible && chatOpen && hasContent) setChatStarted(true); }, [expanded, visible, chatOpen, hasContent]);
+
+  // 桌面端内置浏览器是原生子 WebView，会盖住标题栏下拉浮窗等 HTML 浮层。
+  // 浮层打开时先抓一张浏览器画面作垫图，再隐藏原生视图，关闭后恢复。
+  useEffect(() => {
+    if (!desktop || !nativeEligible || !overlayOpen) {
+      setSuppressed(false);
+      setSnapshot('');
+      return;
+    }
+    let cancelled = false;
+    setSnapshot('');
+    void invoke<{ dataUrl?: string }>('floating_browser_snapshot', { browserId })
+      .then((result) => {
+        if (cancelled) return;
+        setSnapshot(result?.dataUrl ?? '');
+        setSuppressed(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setSnapshot('');
+        setSuppressed(true);
+      });
+    return () => { cancelled = true; };
+  }, [browserId, desktop, nativeEligible, overlayOpen]);
 
   useLayoutEffect(() => {
     showingFile.current = !!file;
@@ -257,6 +286,7 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
           ? <ModelViewer key={`${file.path}:${fileVersion}`} src={file.path} label={file.basename} />
           : <FilePreviewDrawer key={`${file.path}:${fileVersion}`} refData={file} variant="browser" active={visible} onClose={onClose} />)}
         {!desktop && pageUrl && <iframe title="浏览器页面" src={pageUrl} sandbox="allow-scripts allow-forms allow-popups" />}
+        {desktop && suppressed && snapshot && <img className="ugs-browser-snapshot" src={snapshot} alt="" aria-hidden="true" draggable={false} />}
         {visible && projectDragging && <div className="ugs-browser-drop-target"><span>{hasContent ? '松开后在新标签页预览' : '松开后预览文件'}</span></div>}
       </div>
       {!desktop && floatingTools}

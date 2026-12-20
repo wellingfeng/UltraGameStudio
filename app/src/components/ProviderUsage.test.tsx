@@ -2,6 +2,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { providerUsage } from '@/lib/providerUsage';
+import { isBrowserOverlayOpen, resetBrowserOverlaysForTests } from '@/lib/browserOverlay';
 import ProviderUsage from './ProviderUsage';
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -39,12 +40,26 @@ const usageEntries = [{
   groups: [],
   balance: { currency: 'CNY', total: '110.00', granted: '10.00', toppedUp: '100.00', available: true },
   fetchedAt: 1,
+}, {
+  id: 'grok-account',
+  title: 'Grok',
+  subtitle: 'xAI 账号',
+  status: 'ok',
+  error: null,
+  groups: [{
+    name: 'Grok 额度',
+    description: '',
+    buckets: [{ name: '每周限额', window: 'weekly', remainingFraction: 0.92, resetTime: '2026-12-27T09:30:11.273+00:00' }],
+  }],
+  balance: null,
+  fetchedAt: 1,
 }] as const;
 
 let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
   localStorage.clear();
+  resetBrowserOverlaysForTests();
   providerUsage.resetForTests();
   ipc.invoke.mockReset();
   ipc.invoke.mockResolvedValue(usageEntries);
@@ -75,6 +90,14 @@ it('renders quota rings, countdowns and the DeepSeek balance for official channe
   expect(host.textContent).toContain('¥110.00');
   expect(host.textContent).toContain('余额可用');
   expect(host.textContent).toContain('MyDeepSeekHarness');
+  expect(host.textContent).toContain('Grok');
+  expect(host.textContent).toContain('xAI 账号');
+  expect(host.textContent).toContain('Grok 额度');
+  expect(host.textContent).toContain('92% 剩余');
+  expect(isBrowserOverlayOpen()).toBe(true);
+  await act(async () => host.querySelector('.ugs-provider-usage')!.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })));
+  await act(async () => vi.advanceTimersByTime(180));
+  expect(isBrowserOverlayOpen()).toBe(false);
 });
 
 it('shows the empty state and explains relays are hidden', async () => {

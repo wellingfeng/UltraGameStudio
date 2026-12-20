@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  mergeUsageReports,
   preferRicherSnapshot,
   readUsageMeterSnapshot,
   rebuildSnapshotFromTurns,
@@ -448,5 +449,63 @@ describe('usage meter', () => {
     ]);
     expect(preferRicherSnapshot(live, rebuilt)).toBe(rebuilt);
     expect(preferRicherSnapshot(rebuilt, live)).toBe(rebuilt);
+  });
+
+  it('extracts context_input_tokens and context_window_tokens without double-counting inclusive cache_read_tokens', () => {
+    const inclusive = usageReportFromCliUsage({
+      input_tokens: 1000,
+      output_tokens: 50,
+      total_tokens: 1050,
+      cache_read_tokens: 600,
+      context_input_tokens: 400,
+      context_window_tokens: 475_000,
+    });
+    expect(inclusive).toMatchObject({
+      inputTokens: 1000,
+      outputTokens: 50,
+      totalTokens: 1050,
+      cacheReadInputTokens: 600,
+      contextInputTokens: 400,
+      contextWindowTokens: 475_000,
+    });
+
+    const zeroTotal = usageReportFromCliUsage({
+      input_tokens: 200,
+      output_tokens: 40,
+      total_tokens: 0,
+      cached_input_tokens: 100,
+    });
+    expect(zeroTotal?.totalTokens).toBe(240);
+  });
+
+  it('does not splice stale cache counters onto a fresh input snapshot when merging', () => {
+    const merged = mergeUsageReports(
+      {
+        inputTokens: 1000,
+        outputTokens: 10,
+        cacheReadInputTokens: 900,
+        contextInputTokens: 1000,
+      },
+      {
+        inputTokens: 2000,
+        outputTokens: 20,
+      },
+    );
+    expect(merged?.inputTokens).toBe(2000);
+    expect(merged?.cacheReadInputTokens).toBeUndefined();
+    expect(merged?.contextInputTokens).toBe(1000);
+
+    // Partial delta (output only) still preserves prior input & cache.
+    const partial = mergeUsageReports(
+      {
+        inputTokens: 1000,
+        outputTokens: 10,
+        cacheReadInputTokens: 900,
+      },
+      { outputTokens: 25 },
+    );
+    expect(partial?.inputTokens).toBe(1000);
+    expect(partial?.cacheReadInputTokens).toBe(900);
+    expect(partial?.outputTokens).toBe(25);
   });
 });

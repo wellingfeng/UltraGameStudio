@@ -2,9 +2,18 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const LOGIN_HINT: &str = "请在 Gemini 渠道点「登录 Google 账号」，完成登录后重试。";
+const IMAGE_LOGIN_HINT: &str = "请在生图渠道点「登录 Google 账号」，完成登录后重试。";
+const IMAGE_DEFAULT_MODEL: &str = "gemini-3.1-flash-image";
+const IMAGE_PROJECT: &str = "aicode-consumers";
+const IMAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+const IMAGE_HOSTS: [&str; 2] = [
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+    "https://cloudcode-pa.googleapis.com/v1internal:generateContent",
+];
 
 #[cfg(windows)]
 fn default_binary_path() -> Option<PathBuf> {
@@ -620,7 +629,12 @@ impl Stream {
                     }
                     let mut stats = result["usage"].clone();
                     if stats.is_object() {
-                        stats["cached"] = stats["cache_read_tokens"].clone();
+                        if let Some(cached) = stats
+                            .get("cache_read_tokens")
+                            .and_then(Value::as_u64)
+                        {
+                            stats["cached"] = json!(cached);
+                        }
                     }
                     events[1] = Some(json!({"type":"result","stats":stats}));
                 } else {
@@ -637,9 +651,571 @@ impl Stream {
     }
 }
 
+fn system_https_proxy(origin: &str) -> Option<String> {
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.trim().is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    let endpoint = origin.parse().ok()?;
+    hyper_util::client::proxy::matcher::Matcher::from_system()
+        .intercept(&endpoint)
+        .map(|proxy| proxy.uri().to_string())
+}
+
+fn google_https_agent(timeout: Duration) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new().timeout(timeout);
+    if let Some(proxy) = system_https_proxy("https://daily-cloudcode-pa.googleapis.com") {
+        builder = builder.proxy(
+            ureq::Proxy::new(&proxy).map_err(|err| format!("配置系统代理失败：{err}"))?,
+        );
+    }
+    Ok(builder.build())
+}
+
+fn image_user_agent() -> String {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    let version = VERSION.get_or_init(|| {
+        let Some(path) = installed_binary() else {
+            return "1.6.1".into();
+        };
+        let mut cmd = Command::new(path);
+        crate::hide_console(&mut cmd);
+        cmd.arg("--version");
+        crate::command_outcome_with_timeout(cmd, Duration::from_secs(5))
+            .ok()
+            .and_then(|out| {
+                out.text.lines().next().map(|line| line.trim().to_string())
+            })
+            .filter(|line| {
+                !line.is_empty() && line.chars().all(|c| c.is_ascii_digit() || c == '.')
+            })
+            .unwrap_or_else(|| "1.6.1".into())
+    });
+    let os_name = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "amd64"
+    };
+    format!(
+        "antigravity/cli/{version} (aidev_client; os_type={os_name}; arch={arch}; cl=1005016104; auth_method=consumer)"
+    )
+}
+
+fn token_file_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(home) = crate::storage_paths::user_home_dir() {
+        out.push(home.join(".gemini/jetski-standalone-oauth-token"));
+        out.push(home.join(".gemini/antigravity-cli/antigravity-oauth-token"));
+    }
+    out
+}
+
+fn windows_account_entry_specs() -> &'static [(&'static str, &'static str, &'static str)] {
+    &[
+        // agy stores a Generic credential whose Windows target is exactly this string.
+        ("gemini:antigravity", "gemini:antigravity", "antigravity"),
+        // keyring 2's default Windows target is `{user}.{service}`.
+        ("antigravity.gemini:antigravity", "gemini:antigravity", "antigravity"),
+    ]
+}
+
+fn decode_account_token_blob(blob: &[u8]) -> Option<Value> {
+    let parse = |text: &str| serde_json::from_str::<Value>(text.trim_end_matches('\0').trim()).ok();
+    if let Ok(text) = std::str::from_utf8(blob) {
+        if let Some(value) = parse(text) {
+            return Some(value);
+        }
+    }
+    if blob.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        if let Ok(text) = std::str::from_utf8(&blob[3..]) {
+            if let Some(value) = parse(text) {
+                return Some(value);
+            }
+        }
+    }
+    if blob.len() >= 2 && blob.len() % 2 == 0 {
+        let units: Vec<u16> = blob
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        if let Ok(text) = String::from_utf16(&units) {
+            if let Some(value) = parse(&text) {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn read_windows_generic_credential_blob(target: &str) -> Result<Option<Vec<u8>>, String> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
+    use windows_sys::Win32::Security::Credentials::{CredFree, CredReadW, CRED_TYPE_GENERIC};
+
+    let target_w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut cred = std::ptr::null_mut();
+    let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_NOT_FOUND {
+            return Ok(None);
+        }
+        return Err(format!("读取 Google 账号凭据失败：Win32 {err}"));
+    }
+    if cred.is_null() {
+        return Err("读取 Google 账号凭据失败：空指针".into());
+    }
+    let blob = unsafe {
+        let size = (*cred).CredentialBlobSize as usize;
+        let ptr = (*cred).CredentialBlob;
+        let bytes = if ptr.is_null() || size == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(ptr, size).to_vec()
+        };
+        CredFree(cred.cast());
+        bytes
+    };
+    Ok(Some(blob))
+}
+
+fn read_account_token_json() -> Result<Value, String> {
+    #[cfg(windows)]
+    {
+        let mut format_error = None;
+        for &(target, service, user) in windows_account_entry_specs() {
+            match read_windows_generic_credential_blob(target) {
+                Ok(Some(blob)) => {
+                    if let Some(value) = decode_account_token_blob(&blob) {
+                        return Ok(value);
+                    }
+                    format_error = Some(format!("Google 账号凭据格式错误（{target}）"));
+                }
+                Ok(None) => {}
+                Err(err) => return Err(err),
+            }
+            if let Ok(entry) = keyring::Entry::new_with_target(target, service, user) {
+                if let Ok(raw) = entry.get_password() {
+                    if let Ok(value) = serde_json::from_str(&raw) {
+                        return Ok(value);
+                    }
+                }
+            }
+        }
+        if let Some(err) = format_error {
+            for path in token_file_candidates() {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Ok(value) = serde_json::from_str(&raw) {
+                        return Ok(value);
+                    }
+                }
+            }
+            return Err(err);
+        }
+    }
+    for path in token_file_candidates() {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str(&raw) {
+                return Ok(value);
+            }
+        }
+    }
+    Err(IMAGE_LOGIN_HINT.into())
+}
+
+fn nested_token_map(data: &Value) -> &Value {
+    data.get("token").filter(|value| value.is_object()).unwrap_or(data)
+}
+
+fn access_token_from(data: &Value) -> String {
+    let nested = nested_token_map(data);
+    for key in ["access_token", "accessToken", "token"] {
+        if let Some(value) = nested.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
+            return value.to_string();
+        }
+    }
+    for key in ["access_token", "accessToken"] {
+        if let Some(value) = data.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
+            return value.to_string();
+        }
+    }
+    String::new()
+}
+
+fn refresh_token_from(data: &Value) -> String {
+    let nested = nested_token_map(data);
+    nested
+        .get("refresh_token")
+        .or_else(|| nested.get("refreshToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn find_agy_oauth(bytes: &[u8]) -> Option<(String, String)> {
+    const SUFFIX: &[u8] = b".apps.googleusercontent.com";
+    const SECRET_PREFIX: &[u8] = b"GOCSPX-";
+    let client_id = bytes.windows(SUFFIX.len()).position(|window| window == SUFFIX).and_then(|end| {
+        let mut start = end;
+        while start > 0 {
+            let byte = bytes[start - 1];
+            if byte.is_ascii_digit() || byte.is_ascii_lowercase() || byte == b'-' {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        (end > start).then(|| String::from_utf8_lossy(&bytes[start..end + SUFFIX.len()]).into_owned())
+    })?;
+    let secret = bytes.windows(SECRET_PREFIX.len()).position(|window| window == SECRET_PREFIX).and_then(|start| {
+        let body = start + SECRET_PREFIX.len();
+        let end = body + 28;
+        (end <= bytes.len()
+            && bytes[body..end]
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_'))
+        .then(|| String::from_utf8_lossy(&bytes[start..end]).into_owned())
+    })?;
+    Some((client_id, secret))
+}
+
+fn agy_oauth_client() -> Result<(String, String), String> {
+    static CACHED: OnceLock<Result<(String, String), String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let path = installed_binary().ok_or_else(|| IMAGE_LOGIN_HINT.to_string())?;
+            let bytes = std::fs::read(&path).map_err(|err| format!("读取 Antigravity CLI 失败：{err}"))?;
+            find_agy_oauth(&bytes).ok_or_else(|| "Antigravity CLI 中没有找到可用的 Google 登录凭据。".into())
+        })
+        .clone()
+}
+
+fn refresh_access_token(data: &Value) -> Result<String, String> {
+    let refresh = refresh_token_from(data);
+    if refresh.is_empty() {
+        return Err(IMAGE_LOGIN_HINT.into());
+    }
+    let (client_id, client_secret) = agy_oauth_client()?;
+    let body = serde_urlencoded_refresh(&client_id, &client_secret, &refresh);
+    let agent = google_https_agent(Duration::from_secs(30))?;
+    let response = agent
+        .post("https://oauth2.googleapis.com/token")
+        .set("content-type", "application/x-www-form-urlencoded")
+        .send_string(&body);
+    let response = match response {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = resp.into_string().unwrap_or_default();
+            return Err(format!("刷新 Google 账号令牌失败（HTTP {code}）：{detail}"));
+        }
+        Err(err) => return Err(format!("刷新 Google 账号令牌失败：{err}")),
+    };
+    let payload: Value = response
+        .into_json()
+        .map_err(|err| format!("刷新 Google 账号令牌失败：{err}"))?;
+    payload
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "刷新 Google 账号令牌失败：响应里没有 access_token。".into())
+}
+
+fn serde_urlencoded_refresh(client_id: &str, client_secret: &str, refresh: &str) -> String {
+    let mut body = format!(
+        "client_id={}&refresh_token={}&grant_type=refresh_token",
+        urlencoding_component(client_id),
+        urlencoding_component(refresh)
+    );
+    if !client_secret.is_empty() {
+        body.push_str("&client_secret=");
+        body.push_str(&urlencoding_component(client_secret));
+    }
+    body
+}
+
+fn urlencoding_component(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn resolve_access_token(force_refresh: bool) -> Result<String, String> {
+    let data = read_account_token_json()?;
+    if force_refresh {
+        return refresh_access_token(&data);
+    }
+    let access = access_token_from(&data);
+    if !access.is_empty() {
+        return Ok(access);
+    }
+    refresh_access_token(&data)
+}
+
+fn validate_image_model(model: &str) -> Result<String, String> {
+    let trimmed = model.trim();
+    let trimmed = if trimmed.is_empty() {
+        IMAGE_DEFAULT_MODEL
+    } else {
+        trimmed
+    };
+    if trimmed.len() > 128 {
+        return Err("模型名称过长。".into());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("模型名称只能包含字母、数字、点、下划线和短横线。".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn image_request_id() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::getrandom(&mut bytes);
+    format!("image_gen/{millis}/{}/1", hex::encode(bytes))
+}
+
+fn image_request_body(model: &str, prompt: &str) -> Value {
+    json!({
+        "project": IMAGE_PROJECT,
+        "requestId": image_request_id(),
+        "request": {
+            "contents": [{
+                "role": "user",
+                "parts": [{ "text": prompt }]
+            }],
+            "generationConfig": {
+                "candidateCount": 1,
+                "imageConfig": { "aspectRatio": "1:1" }
+            }
+        },
+        "model": model,
+        "userAgent": "antigravity",
+        "requestType": "image_gen"
+    })
+}
+
+fn find_inline_image(value: &Value) -> Option<(String, String)> {
+    match value {
+        Value::Array(items) => items.iter().find_map(find_inline_image),
+        Value::Object(map) => {
+            for key in ["inlineData", "inline_data"] {
+                if let Some(blob) = map.get(key).and_then(Value::as_object) {
+                    if let Some(data) = blob.get("data").and_then(Value::as_str).filter(|data| !data.is_empty()) {
+                        let mime = blob
+                            .get("mimeType")
+                            .or_else(|| blob.get("mime_type"))
+                            .and_then(Value::as_str)
+                            .filter(|mime| !mime.is_empty())
+                            .unwrap_or("image/png");
+                        return Some((mime.to_string(), data.to_string()));
+                    }
+                }
+            }
+            map.values().find_map(find_inline_image)
+        }
+        _ => None,
+    }
+}
+
+fn image_data_url(mime: &str, data: &str) -> String {
+    if data.starts_with("data:") {
+        return data.to_string();
+    }
+    format!("data:{mime};base64,{data}")
+}
+
+fn summarize_google_error(status: u16, payload: &Value) -> String {
+    let error = payload.get("error").unwrap_or(payload);
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Google 账号生图失败");
+    let reason = error
+        .get("details")
+        .and_then(Value::as_array)
+        .and_then(|details| {
+            details.iter().find_map(|item| {
+                item.get("reason").and_then(Value::as_str)
+            })
+        })
+        .unwrap_or("");
+    if reason.is_empty() {
+        format!("Google 账号生图返回 HTTP {status}：{message}")
+    } else {
+        format!("Google 账号生图返回 HTTP {status}：{message}（{reason}）")
+    }
+}
+
+fn post_account_json(url: &str, body: &Value, access: &str) -> Result<(u16, Value), String> {
+    let agent = google_https_agent(IMAGE_REQUEST_TIMEOUT)?;
+    let result = agent
+        .post(url)
+        .set("authorization", &format!("Bearer {access}"))
+        .set("content-type", "application/json")
+        .set("user-agent", &image_user_agent())
+        .send_json(body.clone());
+    match result {
+        Ok(response) => {
+            let status = response.status();
+            let payload = response
+                .into_json()
+                .map_err(|err| format!("Google 账号生图响应不是有效 JSON：{err}"))?;
+            Ok((status, payload))
+        }
+        Err(ureq::Error::Status(code, response)) => {
+            let payload = response
+                .into_json()
+                .unwrap_or_else(|_| json!({ "message": "Google 账号生图失败" }));
+            Ok((code, payload))
+        }
+        Err(err) => Err(format!("Google 账号生图请求失败：{err}")),
+    }
+}
+
+fn generate_account_image_blocking(model: String, prompt: String) -> Result<String, String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return Err("生图提示词不能为空。".into());
+    }
+    let model = validate_image_model(&model)?;
+    let body = image_request_body(&model, prompt);
+    let mut access = resolve_access_token(false)?;
+    let mut last_error = String::new();
+    for url in IMAGE_HOSTS {
+        let (mut status, mut payload) = post_account_json(url, &body, &access)?;
+        if status == 401 {
+            access = resolve_access_token(true)?;
+            (status, payload) = post_account_json(url, &body, &access)?;
+        }
+        if status == 200 && payload.get("error").is_none() {
+            let (mime, data) = find_inline_image(&payload)
+                .ok_or_else(|| "Google 账号生图成功，但响应里没有图片。".to_string())?;
+            return Ok(image_data_url(&mime, &data));
+        }
+        last_error = summarize_google_error(status, &payload);
+        if matches!(status, 400 | 403 | 429) {
+            break;
+        }
+    }
+    if last_error.is_empty() {
+        Err(IMAGE_LOGIN_HINT.into())
+    } else {
+        Err(last_error)
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn generate_gemini_account_image(
+    model: String,
+    prompt: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || generate_account_image_blocking(model, prompt))
+        .await
+        .map_err(|err| format!("Google 账号生图任务失败：{err}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_inline_image_from_cloud_code_wrapper() {
+        let payload = json!({
+            "metadata": {"foo": 1},
+            "response": {
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"text": "here"},
+                            {"inlineData": {"mimeType": "image/jpeg", "data": "abcd"}}
+                        ]
+                    }
+                }]
+            },
+            "traceId": "t"
+        });
+        assert_eq!(
+            find_inline_image(&payload),
+            Some(("image/jpeg".into(), "abcd".into()))
+        );
+    }
+
+    #[test]
+    fn scans_oauth_client_from_agy_like_bytes() {
+        let bytes = b"xxxx30060185654-mu1nfoqpkum2abcd.apps.googleusercontent.comyyyyGOCSPX-abcdefghijklmnopqrstuvwxyz12zzzz";
+        let (id, secret) = find_agy_oauth(bytes).unwrap();
+        assert!(id.ends_with(".apps.googleusercontent.com"));
+        assert!(secret.starts_with("GOCSPX-"));
+        assert_eq!(secret.len(), 7 + 28);
+    }
+
+    #[test]
+    fn account_image_body_uses_image_gen_envelope() {
+        let body = image_request_body("gemini-3.1-flash-image", "a red cube");
+        assert_eq!(body["project"], IMAGE_PROJECT);
+        assert_eq!(body["model"], "gemini-3.1-flash-image");
+        assert_eq!(body["requestType"], "image_gen");
+        assert_eq!(body["userAgent"], "antigravity");
+        assert_eq!(
+            body["request"]["generationConfig"]["imageConfig"]["aspectRatio"],
+            "1:1"
+        );
+    }
+
+    #[test]
+    fn windows_account_entries_prefer_agy_credman_target() {
+        let specs = windows_account_entry_specs();
+        assert_eq!(specs[0], ("gemini:antigravity", "gemini:antigravity", "antigravity"));
+        assert_eq!(
+            specs[1],
+            (
+                "antigravity.gemini:antigravity",
+                "gemini:antigravity",
+                "antigravity"
+            )
+        );
+    }
+
+    #[test]
+    fn decodes_utf8_and_utf16_credential_blobs() {
+        let json = r#"{"token":{"access_token":"abc"}}"#;
+        assert_eq!(
+            decode_account_token_blob(json.as_bytes()).unwrap()["token"]["access_token"],
+            "abc"
+        );
+        let utf16: Vec<u8> = json.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(
+            decode_account_token_blob(&utf16).unwrap()["token"]["access_token"],
+            "abc"
+        );
+    }
 
     #[cfg(windows)]
     #[test]

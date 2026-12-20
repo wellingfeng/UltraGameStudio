@@ -707,8 +707,10 @@ impl DshLogTracer {
         };
         let len = meta.len();
         if len < self.committed {
-            // 文件被重建/截断：从头重读。
+            // 文件被重建/截断：从头重读，同时清空累计避免双算。
             self.committed = 0;
+            self.usage_total = serde_json::json!({});
+            self.usage_steps.clear();
         }
         let mut file = match std::fs::File::open(&path) {
             Ok(file) => file,
@@ -743,6 +745,13 @@ impl DshLogTracer {
             if step.map_or(true, |step| self.usage_steps.insert(step))
                 && crate::add_cli_usage(&mut self.usage_total, &counts)
             {
+                if let Some(step_input) = counts
+                    .iter()
+                    .find_map(|(k, v)| (*k == "input_tokens").then_some(*v).flatten())
+                    .filter(|n| *n > 0)
+                {
+                    self.usage_total["context_input_tokens"] = step_input.into();
+                }
                 crate::publish_cli_usage(&self.progress.app, &self.progress.run_id, &self.usage, &self.usage_total);
             }
         }
@@ -763,7 +772,7 @@ impl DshLogTracer {
     }
 }
 
-fn assistant_usage(event: &serde_json::Value) -> Option<[(&'static str, Option<u64>); 4]> {
+fn assistant_usage(event: &serde_json::Value) -> Option<[(&'static str, Option<u64>); 5]> {
     if event["type"] != "assistant/message" {
         return None;
     }
@@ -771,11 +780,14 @@ fn assistant_usage(event: &serde_json::Value) -> Option<[(&'static str, Option<u
     let cached = usage["cacheReadTokens"].as_u64();
     let written = usage["cacheWriteTokens"].as_u64();
     let input = usage["inputTokens"].as_u64().map(|n| n.saturating_add(cached.unwrap_or(0)).saturating_add(written.unwrap_or(0)));
+    let output = usage["outputTokens"].as_u64();
+    let total = usage["totalTokens"].as_u64().or_else(|| Some(input?.saturating_add(output.unwrap_or(0))));
     Some([
         ("input_tokens", input),
-        ("output_tokens", usage["outputTokens"].as_u64()),
-        ("total_tokens", usage["totalTokens"].as_u64()),
+        ("output_tokens", output),
+        ("total_tokens", total),
         ("cached_input_tokens", cached),
+        ("cacheCreationInputTokens", written),
     ])
 }
 

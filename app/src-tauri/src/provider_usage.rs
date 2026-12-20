@@ -8,6 +8,8 @@
 //!   with the OAuth tokens from ~/.codex/auth.json.
 //! - Gemini Google account: `agy usage --json` (official Antigravity CLI
 //!   subcommand).
+//! - Grok (xAI account): GET https://cli-chat-proxy.grok.com/v1/billing?format=credits
+//!   with the OAuth token from ~/.grok/auth.json.
 //! - DeepSeek: GET https://api.deepseek.com/user/balance (documented).
 //!
 //! Entries whose credentials are missing locally are omitted entirely; entries
@@ -374,6 +376,94 @@ async fn fetch_codex_usage(client: &reqwest::Client) -> Option<ProviderUsageEntr
         let groups = codex_groups(&payload);
         if groups.is_empty() {
             return Err("Codex 用量返回为空。".to_owned());
+        }
+        Ok(groups)
+    };
+    match probe.await {
+        Ok(groups) => Some(ok_entry(id.into(), title.into(), subtitle.into(), groups, None)),
+        Err(err) => Some(error_entry(id, title, subtitle, err)),
+    }
+}
+
+/* ---------- Grok（xAI 账号 · 官方 billing 接口） ---------- */
+
+/// `grok` CLI 的 `/usage` 查询的就是这个 billing 接口：用
+/// `~/.grok/auth.json` 的 OAuth token 读取 unified billing 周期额度。
+const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
+
+fn grok_period_label(period_type: &str) -> (String, String) {
+    let normalized = period_type.trim().to_ascii_uppercase();
+    if normalized.ends_with("WEEKLY") {
+        ("每周限额".to_owned(), "weekly".to_owned())
+    } else if normalized.ends_with("MONTHLY") {
+        ("每月限额".to_owned(), "monthly".to_owned())
+    } else {
+        ("当前周期限额".to_owned(), "other".to_owned())
+    }
+}
+
+/// Parse the `/v1/billing?format=credits` payload's `config`:
+/// `currentPeriod { type, start, end }`, `creditUsagePercent` (0..100 used),
+/// and `productUsage[]` as fallback when the top-level percent is missing.
+fn grok_groups(payload: &Value) -> Vec<UsageGroup> {
+    let config = payload.get("config").unwrap_or(payload);
+    let used_percent = number_from(&config["creditUsagePercent"]).or_else(|| {
+        config["productUsage"]
+            .as_array()
+            .and_then(|products| {
+                products
+                    .iter()
+                    .find_map(|product| number_from(&product["usagePercent"]))
+            })
+    });
+    let Some(used_percent) = used_percent else {
+        return Vec::new();
+    };
+    let period = &config["currentPeriod"];
+    let (name, window) = grok_period_label(period["type"].as_str().unwrap_or_default());
+    let reset_time = period["end"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            config["billingPeriodEnd"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        });
+    vec![UsageGroup {
+        name: "Grok 额度".to_owned(),
+        description: String::new(),
+        buckets: vec![UsageBucket {
+            name,
+            window,
+            remaining_fraction: Some((1.0 - used_percent / 100.0).clamp(0.0, 1.0)),
+            reset_time,
+        }],
+    }]
+}
+
+async fn fetch_grok_usage(client: &reqwest::Client) -> Option<ProviderUsageEntry> {
+    let token = crate::grok_account::access_token()?;
+    let id = "grok-account";
+    let title = "Grok";
+    let subtitle = "xAI 账号";
+    let probe = async {
+        let response = client
+            .get(GROK_BILLING_URL)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json")
+            .timeout(HTTP_TIMEOUT)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|err| http_error("查询 Grok 用量失败", err))?;
+        let payload: Value = read_json(response, "Grok 用量").await?;
+        let groups = grok_groups(&payload);
+        if groups.is_empty() {
+            return Err("Grok 用量返回为空。".to_owned());
         }
         Ok(groups)
     };
@@ -863,6 +953,7 @@ pub(crate) async fn fetch_provider_usage(
     let gemini = gemini_google_account.then(|| std::thread::spawn(fetch_gemini_usage_blocking));
     let claude = fetch_claude_code_usage(&client);
     let codex = fetch_codex_usage(&client);
+    let grok = fetch_grok_usage(&client);
 
     let mut entries: Vec<ProviderUsageEntry> = Vec::new();
     let mut channel_entries = Vec::new();
@@ -885,6 +976,9 @@ pub(crate) async fn fetch_provider_usage(
         if let Ok(Some(entry)) = handle.join() {
             entries.push(entry);
         }
+    }
+    if let Some(entry) = grok.await {
+        entries.push(entry);
     }
     entries.extend(channel_entries);
     Ok(entries)
@@ -955,6 +1049,52 @@ mod tests {
         assert_eq!(groups[0].buckets[0].remaining_fraction, Some(0.4664));
         // The 1970 sentinel reset time is dropped.
         assert_eq!(groups[1].buckets[0].reset_time, None);
+    }
+
+    #[test]
+    fn grok_billing_maps_weekly_credit_usage() {
+        let payload = json!({
+            "config": {
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                    "start": "2026-12-20T09:30:11.273+00:00",
+                    "end": "2026-12-27T09:30:11.273+00:00"
+                },
+                "creditUsagePercent": 8.0,
+                "productUsage": [{"product": "GrokBuild", "usagePercent": 8.0}],
+                "isUnifiedBillingUser": true,
+                "prepaidBalance": {"val": 1945}
+            }
+        });
+        let groups = grok_groups(&payload);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Grok 额度");
+        let bucket = &groups[0].buckets[0];
+        assert_eq!(bucket.name, "每周限额");
+        assert_eq!(bucket.window, "weekly");
+        assert_eq!(bucket.remaining_fraction, Some(0.92));
+        assert_eq!(
+            bucket.reset_time.as_deref(),
+            Some("2026-12-27T09:30:11.273+00:00")
+        );
+    }
+
+    #[test]
+    fn grok_billing_falls_back_to_product_usage_and_monthly_period() {
+        let payload = json!({
+            "config": {
+                "currentPeriod": {"type": "USAGE_PERIOD_TYPE_MONTHLY"},
+                "productUsage": [{"product": "GrokBuild", "usagePercent": 125}],
+                "billingPeriodEnd": "2027-01-01T00:00:00Z"
+            }
+        });
+        let groups = grok_groups(&payload);
+        let bucket = &groups[0].buckets[0];
+        assert_eq!(bucket.name, "每月限额");
+        assert_eq!(bucket.window, "monthly");
+        assert_eq!(bucket.remaining_fraction, Some(0.0));
+        assert_eq!(bucket.reset_time.as_deref(), Some("2027-01-01T00:00:00Z"));
+        assert!(grok_groups(&json!({"config": {}})).is_empty());
     }
 
     #[test]

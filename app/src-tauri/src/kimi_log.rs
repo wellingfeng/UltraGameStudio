@@ -60,7 +60,9 @@ pub struct KimiTracerConfig {
 }
 
 /// Use the session ID returned by stdout so parallel runs cannot share usage.
-pub(crate) fn session_usage(id: &str) -> Option<serde_json::Value> {
+/// When `initial_offset` is provided (from a pre-spawn snapshot of a resumed
+/// session), only bytes appended during this turn are counted.
+pub(crate) fn session_usage(id: &str, initial_offset: Option<u64>) -> Option<serde_json::Value> {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return None;
     }
@@ -69,7 +71,13 @@ pub(crate) fn session_usage(id: &str) -> Option<serde_json::Value> {
         for project in projects.flatten() {
             let session = project.path().join(id);
             for path in [session.join("agents/main/wire.jsonl"), session.join("wire.jsonl")] {
-                if let Ok(file) = std::fs::File::open(path) {
+                if let Ok(mut file) = std::fs::File::open(&path) {
+                    if let Some(offset) = initial_offset.filter(|n| *n > 0) {
+                        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                        if len >= offset {
+                            let _ = file.seek(SeekFrom::Start(offset));
+                        }
+                    }
                     if let Some(usage) = wire_usage(BufReader::new(file)) {
                         return Some(usage);
                     }
@@ -80,24 +88,99 @@ pub(crate) fn session_usage(id: &str) -> Option<serde_json::Value> {
     None
 }
 
+/// Snapshot the current byte length of an existing kimi session's wire.jsonl
+/// before spawning a resumed turn, so `session_usage` only counts new records.
+pub(crate) fn session_wire_offset(id: &str) -> Option<u64> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    for root in kimi_sessions_roots() {
+        let Ok(projects) = std::fs::read_dir(root) else { continue };
+        for project in projects.flatten() {
+            let session = project.path().join(id);
+            for path in [session.join("agents/main/wire.jsonl"), session.join("wire.jsonl")] {
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    return Some(meta.len());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn wire_usage(reader: impl BufRead) -> Option<serde_json::Value> {
-    let mut total = serde_json::json!({});
+    let mut modern_total = serde_json::json!({});
+    let mut modern_last_input: Option<u64> = None;
+    let mut modern_seen = false;
+    let mut legacy_total = serde_json::json!({});
+    let mut legacy_last_input: Option<u64> = None;
+    let mut legacy_context_ratio: Option<f64> = None;
+
     for line in reader.lines().map_while(Result::ok) {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-        let (usage, input_key, read_key, write_key) = if event["type"] == "usage.record" && event["usageScope"] == "turn" {
-            (&event["usage"], "inputOther", "inputCacheRead", "inputCacheCreation")
+        if event["type"] == "usage.record" && event["usageScope"] == "turn" {
+            let usage = &event["usage"];
+            let cached = usage["inputCacheRead"].as_u64();
+            let written = usage["inputCacheCreation"].as_u64();
+            let input = usage["inputOther"]
+                .as_u64()
+                .map(|n| n.saturating_add(cached.unwrap_or(0)).saturating_add(written.unwrap_or(0)));
+            let output = usage["output"].as_u64();
+            let total_tokens = input.map(|inp| inp.saturating_add(output.unwrap_or(0)));
+            if crate::add_cli_usage(&mut modern_total, &[
+                ("input_tokens", input),
+                ("output_tokens", output),
+                ("total_tokens", total_tokens),
+                ("cached_input_tokens", cached),
+                ("cacheCreationInputTokens", written),
+            ]) {
+                modern_seen = true;
+                if let Some(inp) = input.filter(|n| *n > 0) {
+                    modern_last_input = Some(inp);
+                }
+            }
         } else if event["message"]["type"] == "StatusUpdate" {
-            (&event["message"]["payload"]["token_usage"], "input_other", "input_cache_read", "input_cache_creation")
-        } else {
-            continue;
-        };
-        let cached = usage[read_key].as_u64();
-        let input = usage[input_key].as_u64().map(|n| n.saturating_add(cached.unwrap_or(0)).saturating_add(usage[write_key].as_u64().unwrap_or(0)));
-        crate::add_cli_usage(&mut total, &[
-            ("input_tokens", input),
-            ("output_tokens", usage["output"].as_u64()),
-            ("cached_input_tokens", cached),
-        ]);
+            let payload = &event["message"]["payload"];
+            if let Some(ratio) = payload["context_usage"]
+                .as_f64()
+                .filter(|r| r.is_finite() && *r >= 0.0)
+            {
+                legacy_context_ratio = Some(ratio);
+            }
+            let usage = &payload["token_usage"];
+            let cached = usage["input_cache_read"].as_u64();
+            let written = usage["input_cache_creation"].as_u64();
+            let input = usage["input_other"]
+                .as_u64()
+                .map(|n| n.saturating_add(cached.unwrap_or(0)).saturating_add(written.unwrap_or(0)));
+            let output = usage["output"].as_u64();
+            let total_tokens = input.map(|inp| inp.saturating_add(output.unwrap_or(0)));
+            if crate::add_cli_usage(&mut legacy_total, &[
+                ("input_tokens", input),
+                ("output_tokens", output),
+                ("total_tokens", total_tokens),
+                ("cached_input_tokens", cached),
+                ("cacheCreationInputTokens", written),
+            ]) {
+                if let Some(inp) = input.filter(|n| *n > 0) {
+                    legacy_last_input = Some(inp);
+                }
+            }
+        }
+    }
+
+    // Prefer modern `usage.record` exclusively when present so mixed logs
+    // never double-count with legacy `StatusUpdate` rows.
+    let (mut total, last_input) = if modern_seen {
+        (modern_total, modern_last_input)
+    } else {
+        (legacy_total, legacy_last_input)
+    };
+    if let Some(inp) = last_input {
+        total["context_input_tokens"] = inp.into();
+    }
+    if let Some(ratio) = legacy_context_ratio {
+        total["context_usage_ratio"] = ratio.into();
     }
     total.as_object().is_some_and(|counts| !counts.is_empty()).then_some(total)
 }
@@ -106,9 +189,31 @@ fn wire_usage(reader: impl BufRead) -> Option<serde_json::Value> {
 fn reads_kimi_usage_from_both_wire_formats() {
     let modern = br#"{"type":"usage.record","usageScope":"turn","usage":{"inputOther":27047,"output":381,"inputCacheRead":512,"inputCacheCreation":8}}"#;
     let legacy = br#"{"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":27047,"output":381,"input_cache_read":512,"input_cache_creation":8}}}}"#;
-    let expected = serde_json::json!({"input_tokens":27567,"output_tokens":381,"cached_input_tokens":512});
+    let expected = serde_json::json!({
+        "input_tokens": 27567,
+        "output_tokens": 381,
+        "total_tokens": 27948,
+        "cached_input_tokens": 512,
+        "cacheCreationInputTokens": 8,
+        "context_input_tokens": 27567
+    });
     assert_eq!(wire_usage(modern.as_slice()), Some(expected.clone()));
     assert_eq!(wire_usage(legacy.as_slice()), Some(expected));
+}
+
+#[test]
+fn kimi_multi_step_keeps_last_context_and_avoids_mixed_double_count() {
+    let mixed = concat!(
+        r#"{"type":"usage.record","usageScope":"turn","usage":{"inputOther":1615,"output":481,"inputCacheRead":205903,"inputCacheCreation":0}}"#, "\n",
+        r#"{"message":{"type":"StatusUpdate","payload":{"context_usage":0.82,"token_usage":{"input_other":9999,"output":111}}}}"#, "\n",
+        r#"{"type":"usage.record","usageScope":"turn","usage":{"inputOther":1232,"output":310,"inputCacheRead":208339,"inputCacheCreation":0}}"#,
+    );
+    let usage = wire_usage(mixed.as_bytes()).expect("kimi usage");
+    assert_eq!(usage["input_tokens"], 1615 + 205903 + 1232 + 208339);
+    assert_eq!(usage["output_tokens"], 481 + 310);
+    assert_eq!(usage["cached_input_tokens"], 205903 + 208339);
+    assert_eq!(usage["context_input_tokens"], 1232 + 208339);
+    assert_eq!(usage["context_usage_ratio"], 0.82);
 }
 
 /// kimi-code runtime config file: `$KIMI_CODE_HOME/config.toml` when set,

@@ -3,7 +3,12 @@ import {
   type SettingsProfileOptions,
   writeSettingsRaw,
 } from '@/lib/generationSettingsStore';
-import { generateCloudflareImage, tauriAvailable, tauriFetch } from '@/lib/tauri';
+import {
+  generateCloudflareImage,
+  generateGeminiAccountImage,
+  tauriAvailable,
+  tauriFetch,
+} from '@/lib/tauri';
 import { APP_VERSION } from '@/lib/updateCheck';
 
 export type BuiltInImageProviderId =
@@ -367,18 +372,21 @@ export const IMAGE_PROVIDERS: ImageProviderDefinition[] = [
     label: 'Google Nano Banana / Gemini Image',
     category: 'commercial',
     apiKind: 'google-gemini-image',
-    defaultModel: 'gemini-2.5-flash-image-preview',
+    defaultModel: 'gemini-3.1-flash-image',
     models: [
+      'gemini-3.1-flash-image',
+      'gemini-3-pro-image',
       'gemini-2.5-flash-image-preview',
       'gemini-3-pro-image-preview',
     ],
-    needsKey: true,
+    needsKey: false,
     local: false,
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     supportsBaseUrl: true,
     endpointPlaceholder: 'https://generativelanguage.googleapis.com/v1beta',
     credentialUrl: 'https://aistudio.google.com/apikey',
-    note: 'Google Gemini image generation path for Nano Banana-style multi-turn image editing and strong context. Uses generateContent with IMAGE response modality.',
+    keyPlaceholder: '留空则使用 Google 账号',
+    note: 'API 密钥留空时复用编程渠道同一套 Google 账号登录态（Antigravity / Nano Banana）。填写 Key 则走 Gemini API generateContent。',
   },
   {
     id: 'google-imagen',
@@ -1304,7 +1312,17 @@ async function generateGoogleGeminiImage(
   signal?: AbortSignal,
 ): Promise<string[]> {
   const apiKey = settings.providerKeys[providerId]?.trim();
-  if (!apiKey) throw new Error('Google API key is missing.');
+  if (!apiKey) {
+    if (!tauriAvailable()) {
+      throw new Error('请在生图渠道点「登录 Google 账号」，或填写 API 密钥。');
+    }
+    return [
+      await generateGeminiAccountImage({
+        model,
+        prompt,
+      }),
+    ];
+  }
   const response = await tauriFetch(
     `${imageProviderBaseUrl(providerId, settings)}/models/${encodeURIComponent(
       model,
@@ -2004,6 +2022,7 @@ function imagesFromJson(json: Record<string, unknown>): string[] {
     'predictions',
     'generated_images',
     'generatedImages',
+    'candidates',
   ]) {
     for (const src of imagesFromUnknown(json[key])) push(src);
   }

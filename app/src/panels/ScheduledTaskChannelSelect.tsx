@@ -8,7 +8,7 @@ import type { GatewaySelection } from '@/core/ir';
 import { normalizeGatewaySelection, systemDefaultGatewaySelection } from '@/lib/modelGateway/resolver';
 import { getExplicitActiveGatewaySelection } from '@/lib/gatewayConfig';
 import { RUNTIME_ADAPTERS, type RuntimeAdapterId } from '@/lib/adapters';
-import { getProviderRuntimeInfo, listProviders, providerDisplayModel, usesGeminiGoogleAccount, type Provider } from '@/lib/apiConfig';
+import { getProviderRuntimeInfo, listProviders, providerDisplayModel, usesGeminiGoogleAccount, usesGrokAccount, type Provider } from '@/lib/apiConfig';
 import { getCliRuntimeSnapshot, isCliAdapterAvailable } from '@/lib/cliConfig';
 import { tauriAvailable } from '@/lib/tauri';
 import { isRemoteRunnerProvider, remoteRunnerProviderMatchesWorkspace } from '@/lib/remoteWorkspace';
@@ -258,7 +258,10 @@ export default function ScheduledTaskChannelSelect({ sessionKey, locale, disable
         ? [runSelection.modelOverride, runSelection.modelClass, ...composerModelOptions.map((option) => option.id), 'sonnet', 'opus', 'haiku']
         : ['default', runSelection.modelOverride, runSelection.modelClass];
       const flat = [provider.model ?? '', ...providerModelOptions(provider), ...fallback];
-      if (selectedDefaultProvider.adapter === 'gemini' && usesGeminiGoogleAccount(provider)) {
+      if (
+        (selectedDefaultProvider.adapter === 'gemini' && usesGeminiGoogleAccount(provider)) ||
+        (selectedDefaultProvider.adapter === 'grok' && usesGrokAccount(provider))
+      ) {
         return agyModelSelectOptions(flat, providerModelCacheKey(provider));
       }
       return sortModelOptionsByUsage(uniqueModelSelectOptions(flat));

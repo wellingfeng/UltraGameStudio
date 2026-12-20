@@ -53,7 +53,12 @@ describe('agyModelFamily', () => {
     expect(agyModelFamily('claude-opus-5-5-low')).toBe('claude');
     expect(agyModelFamily('gemini-4-neon-high')).toBe('gemini');
     expect(agyModelFamily('gpt-6')).toBe('gpt');
+    expect(agyModelFamily('gpt-6.2-sol')).toBe('gpt');
+    expect(agyModelFamily('codex')).toBe('gpt');
     expect(agyModelFamily('o4-mini')).toBe('gpt');
+    expect(agyModelFamily('grok-4.7')).toBe('grok');
+    expect(agyModelFamily('grok-4.7-build-fast')).toBe('grok');
+    expect(agyModelFamily('composer-2.5')).toBe('grok');
     expect(agyModelFamily('gemini-pro-orchestrator')).toBe('gemini');
     expect(agyModelFamily('something-else')).toBe('other');
   });
@@ -117,6 +122,23 @@ describe('collapseAgyModelGroups', () => {
     const gpt = groups[2];
     expect(gpt.family).toBe('gpt');
     expect(gpt.efforts).toEqual(['low']);
+  });
+
+  it('groups grok subscription catalogs with Grok first, then Claude and GPT', () => {
+    const groups = collapseAgyModelGroups([
+      'grok-4.7',
+      'grok-4.7-build-fast',
+      'claude-opus-5-5',
+      'gpt-6.2-sol',
+      'composer-2.5',
+    ]);
+    expect(groups.map((group) => [group.family, group.id])).toEqual([
+      ['grok', 'composer-2.5'],
+      ['grok', 'grok-4.7'],
+      ['grok', 'grok-4.7-build-fast'],
+      ['claude', 'claude-opus-5-5'],
+      ['gpt', 'gpt-6.2-sol'],
+    ]);
   });
 });
 

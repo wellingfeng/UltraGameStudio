@@ -4,6 +4,7 @@ import type { Locale } from '@/lib/i18n';
 import { providerUsage, type ProviderUsageBalance, type ProviderUsageBucket, type ProviderUsageEntry } from '@/lib/providerUsage';
 import { GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY, getCachedModels } from '@/lib/modelLists';
 import { GOOGLE_ACCOUNT_SWITCH_EVENT, strongestClaudeBaseModel } from '@/lib/agyModelCatalog';
+import { setBrowserOverlayOpen } from '@/lib/browserOverlay';
 import './ProviderUsage.css';
 
 const REFRESH_INTERVAL_MS = 5 * 60_000;
@@ -163,6 +164,11 @@ export default function ProviderUsage({ locale = 'zh-CN' }: { locale?: Locale })
   const state = useSyncExternalStore(providerUsage.subscribe, providerUsage.getState);
 
   useEffect(() => {
+    setBrowserOverlayOpen('provider-usage', open);
+    return () => setBrowserOverlayOpen('provider-usage', false);
+  }, [open]);
+
+  useEffect(() => {
     if (!open) return;
     void providerUsage.refresh();
     const timer = setInterval(() => void providerUsage.refresh(true), REFRESH_INTERVAL_MS);
@@ -212,8 +218,8 @@ export default function ProviderUsage({ locale = 'zh-CN' }: { locale?: Locale })
             <div className="ugs-provider-usage-empty">
               {zh ? '没有可查询的官方渠道账号' : 'No official channel accounts to query'}
               <small>{zh
-                ? '支持 Claude Code 订阅、Codex ChatGPT 账号、Gemini Google 账号、Kimi Code、z.ai 与 DeepSeek 官方 API'
-                : 'Supports Claude Code, Codex ChatGPT, Gemini Google account, Kimi Code, z.ai, and the official DeepSeek API'}</small>
+                ? '支持 Claude Code 订阅、Codex ChatGPT 账号、Gemini Google 账号、Kimi Code、z.ai、Grok 与 DeepSeek 官方 API'
+                : 'Supports Claude Code, Codex ChatGPT, Gemini Google account, Kimi Code, z.ai, Grok, and the official DeepSeek API'}</small>
             </div>
           )}
           {!state.entries.length && state.loading && <div className="ugs-provider-usage-empty">{zh ? '正在查询用量…' : 'Fetching usage…'}</div>}

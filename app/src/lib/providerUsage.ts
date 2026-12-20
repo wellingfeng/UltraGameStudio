@@ -10,6 +10,8 @@
  * - Claude Code subscription (local OAuth in ~/.claude/.credentials.json)
  * - Codex ChatGPT account (local OAuth in ~/.codex/auth.json)
  * - Gemini Google account (`agy usage --json`, official Antigravity CLI)
+ * - Grok xAI account (GET https://cli-chat-proxy.grok.com/v1/billing?format=credits
+ *   with the OAuth token in ~/.grok/auth.json)
  * - DeepSeek official balance (GET https://api.deepseek.com/user/balance)
  * - Kimi Code official usages (GET {base}/v1/usages for api.kimi.com / api.kimi.ai)
  * - z.ai GLM Coding Plan quota (GET https://api.z.ai/api/monitor/usage/quota/limit)

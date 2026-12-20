@@ -673,6 +673,8 @@ struct GatewayUsage {
     output: Option<u64>,
     total: Option<u64>,
     cached: Option<u64>,
+    cache_creation: Option<u64>,
+    last_input: Option<u64>,
     cost_usd: Option<f64>,
 }
 
@@ -691,24 +693,37 @@ impl GatewayUsage {
         if [input, output, total, cached].iter().all(Option::is_none) && cost_usd.is_none() {
             return None;
         }
-        Some(Self { input, output, total, cached, cost_usd })
+        Some(Self { input, output, total, cached, cache_creation: None, last_input: input.filter(|n| *n > 0), cost_usd })
     }
 
     fn from_chunk(chunk: &Value) -> Option<Self> {
         let usage = &chunk["usage"];
-        let input = usage["prompt_tokens"].as_u64().or_else(|| usage["input_tokens"].as_u64());
+        let raw_input = usage["prompt_tokens"].as_u64().or_else(|| usage["input_tokens"].as_u64());
         let output = usage["completion_tokens"].as_u64().or_else(|| usage["output_tokens"].as_u64());
         let total = usage["total_tokens"].as_u64();
         let cached = usage.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64)
             .or_else(|| usage.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64))
             .or_else(|| usage["cached_input_tokens"].as_u64())
-            .or_else(|| usage["cache_read_input_tokens"].as_u64());
+            .or_else(|| usage["cache_read_input_tokens"].as_u64())
+            .or_else(|| usage["prompt_cache_hit_tokens"].as_u64());
+        let cache_creation = usage["cache_creation_input_tokens"].as_u64()
+            .or_else(|| usage.pointer("/prompt_tokens_details/cache_creation_input_tokens").and_then(Value::as_u64));
+        // Only fold cache tokens in when total confirms they were excluded from input.
+        let cache_sum = cached.unwrap_or(0).saturating_add(cache_creation.unwrap_or(0));
+        let input = match (raw_input, output, total) {
+            (Some(inp), Some(out_tok), Some(tot))
+                if cache_sum > 0 && inp.saturating_add(out_tok).saturating_add(cache_sum) == tot =>
+            {
+                Some(inp.saturating_add(cache_sum))
+            }
+            _ => raw_input,
+        };
         let cost_usd = [&usage["cost_usd"], &usage["total_cost_usd"], &chunk["cost_usd"], &chunk["total_cost_usd"]]
             .into_iter().filter_map(Value::as_f64).find(|value| *value >= 0.0 && value.is_finite());
-        if [input, output, total, cached].iter().all(Option::is_none) && cost_usd.is_none() {
+        if [input, output, total, cached, cache_creation].iter().all(Option::is_none) && cost_usd.is_none() {
             return None;
         }
-        Some(Self { input, output, total, cached, cost_usd })
+        Some(Self { input, output, total, cached, cache_creation, last_input: input.filter(|n| *n > 0), cost_usd })
     }
 
     fn merge(&mut self, next: Self) {
@@ -716,6 +731,8 @@ impl GatewayUsage {
         self.output = next.output.or(self.output);
         self.total = next.total.or(self.total);
         self.cached = next.cached.or(self.cached);
+        self.cache_creation = next.cache_creation.or(self.cache_creation);
+        self.last_input = next.last_input.or(self.last_input);
         self.cost_usd = next.cost_usd.or(self.cost_usd);
     }
 
@@ -729,13 +746,33 @@ impl GatewayUsage {
         add_count(&mut self.output, next.output);
         add_count(&mut self.total, next.total.or_else(|| Some(next.input?.saturating_add(next.output?))));
         add_count(&mut self.cached, next.cached);
+        add_count(&mut self.cache_creation, next.cache_creation);
+        if let Some(last) = next.last_input.or(next.input).filter(|n| *n > 0) {
+            self.last_input = Some(last);
+        }
         if let Some(cost) = next.cost_usd {
             self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + cost);
         }
     }
 
     fn as_cli_usage(&self) -> Value {
-        json!({"input_tokens":self.input,"output_tokens":self.output,"total_tokens":self.total,"cached_input_tokens":self.cached,"total_cost_usd":self.cost_usd})
+        let mut out = serde_json::Map::new();
+        for (key, value) in [
+            ("input_tokens", self.input),
+            ("output_tokens", self.output),
+            ("total_tokens", self.total),
+            ("cached_input_tokens", self.cached),
+            ("cacheCreationInputTokens", self.cache_creation),
+            ("context_input_tokens", self.last_input),
+        ] {
+            if let Some(value) = value {
+                out.insert(key.into(), value.into());
+            }
+        }
+        if let Some(cost) = self.cost_usd {
+            out.insert("total_cost_usd".into(), cost.into());
+        }
+        Value::Object(out)
     }
 
     fn gemini_metadata(&self) -> Option<Value> {
@@ -1071,7 +1108,7 @@ mod tests {
         relay_native_stream(output.as_bytes(), &mut usage, |_| Ok(())).unwrap();
         assert_eq!(usage.unwrap().as_cli_usage(), json!({
             "input_tokens":10,"output_tokens":5,"total_tokens":15,
-            "cached_input_tokens":4,"total_cost_usd":null
+            "cached_input_tokens":4,"context_input_tokens":10
         }));
     }
 
@@ -1155,7 +1192,7 @@ mod tests {
         let mut total = GatewayUsage::default();
         total.add(translator.usage.unwrap());
         total.add(GatewayUsage::from_chunk(&json!({"usage":{"prompt_tokens":20,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":8}},"cost_usd":0.02})).unwrap());
-        assert_eq!(total.as_cli_usage(), json!({"input_tokens":30,"output_tokens":5,"total_tokens":35,"cached_input_tokens":12,"total_cost_usd":0.03}));
+        assert_eq!(total.as_cli_usage(), json!({"input_tokens":30,"output_tokens":5,"total_tokens":35,"cached_input_tokens":12,"context_input_tokens":20,"total_cost_usd":0.03}));
         assert_eq!(
             events[2]["candidates"][0]["content"]["parts"][0]["functionCall"],
             json!({"id":"call_1","name":"read_file","args":{"file_path":"a.txt"}})

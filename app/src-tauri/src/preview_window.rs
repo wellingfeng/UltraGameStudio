@@ -33,7 +33,7 @@ pub struct DetachedFileRef {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum DetachedPreviewPayload {
     File {
         #[serde(rename = "ref")]
@@ -52,6 +52,8 @@ pub enum DetachedPreviewPayload {
         title: Option<String>,
         #[serde(default)]
         file: Option<DetachedFileRef>,
+        #[serde(default)]
+        browser_id: Option<String>,
     },
 }
 
@@ -223,7 +225,7 @@ fn fallback_title(payload: &DetachedPreviewPayload) -> String {
                 file_ref.basename.clone()
             }
         }
-        DetachedPreviewPayload::Browser { file, title, url } => file
+        DetachedPreviewPayload::Browser { file, title, url, .. } => file
             .as_ref()
             .map(|f| f.basename.clone())
             .filter(|s| !s.trim().is_empty())
@@ -328,18 +330,28 @@ fn place_window_near_host(host: &tauri::Window, window: &tauri::WebviewWindow, o
     if let (Ok(pos), Ok(size), Ok(scale)) =
         (host.outer_position(), host.outer_size(), host.scale_factor())
     {
-        let scale = scale.max(0.5);
-        let step = ((offset_index % 6) as f64) * 28.0 * scale;
-        let w_phys = DEFAULT_WIDTH * scale;
-        let h_phys = DEFAULT_HEIGHT * scale;
-        let x = f64::from(pos.x)
-            + ((f64::from(size.width) - w_phys) * 0.5).max(32.0 * scale)
-            + step;
-        let y = f64::from(pos.y)
-            + ((f64::from(size.height) - h_phys) * 0.5).max(32.0 * scale)
-            + step;
-        let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+        place_window_near_rect(window, pos, size, scale, offset_index);
     }
+}
+
+fn place_window_near_rect(
+    window: &tauri::WebviewWindow,
+    pos: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    scale: f64,
+    offset_index: u64,
+) {
+    let scale = scale.max(0.5);
+    let step = ((offset_index % 6) as f64) * 28.0 * scale;
+    let w_phys = DEFAULT_WIDTH * scale;
+    let h_phys = DEFAULT_HEIGHT * scale;
+    let x = f64::from(pos.x)
+        + ((f64::from(size.width) - w_phys) * 0.5).max(32.0 * scale)
+        + step;
+    let y = f64::from(pos.y)
+        + ((f64::from(size.height) - h_phys) * 0.5).max(32.0 * scale)
+        + step;
+    let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
 }
 
 fn find_dock_target_at_cursor(
@@ -466,6 +478,12 @@ fn create_preview_window_with_tab(
     if !use_cursor_position || !place_window_at_cursor(app, &win) {
         if let Some(host_window) = host {
             place_window_near_host(host_window, &win, seq);
+        } else if let Some(main) = app.get_webview_window("main") {
+            if let (Ok(pos), Ok(size), Ok(scale)) =
+                (main.outer_position(), main.outer_size(), main.scale_factor())
+            {
+                place_window_near_rect(&win, pos, size, scale, seq);
+            }
         }
     }
     let _ = win.show();
@@ -496,6 +514,142 @@ fn create_preview_window_with_tab(
     });
 
     Ok(id)
+}
+
+fn agent_preview_key(browser_id: &str) -> String {
+    format!("agent-browser:{browser_id}")
+}
+
+/// Open (or update) a dedicated detached window for an agent-owned browser or file preview,
+/// so agent previews never share tabs with the user's main-window previews.
+pub fn open_agent_preview_window(
+    app: &tauri::AppHandle,
+    browser_id: &str,
+    title: Option<&str>,
+    payload: DetachedPreviewPayload,
+) -> Result<String, String> {
+    let dedupe_key = agent_preview_key(browser_id);
+    let resolved_title = resolve_title(title, &payload);
+
+    let existing = {
+        let mut guard = entries().lock().map_err(|_| "预览窗口状态锁异常")?;
+        let found_window_id = guard.iter().find_map(|(win_id, entry)| {
+            entry
+                .tabs
+                .iter()
+                .any(|tab| tab.dedupe_key.as_deref() == Some(dedupe_key.as_str()))
+                .then(|| win_id.clone())
+        });
+        if let Some(win_id) = found_window_id {
+            let alive = guard
+                .get(&win_id)
+                .map(|entry| app.get_webview_window(&entry.label).is_some())
+                .unwrap_or(false);
+            if !alive {
+                guard.remove(&win_id);
+                None
+            } else if let Some(entry) = guard.get_mut(&win_id) {
+                if let Some(tab) = entry
+                    .tabs
+                    .iter_mut()
+                    .find(|tab| tab.dedupe_key.as_deref() == Some(dedupe_key.as_str()))
+                {
+                    tab.title = resolved_title.clone();
+                    tab.payload = payload.clone();
+                    entry.active_tab_id = tab.tab_id.clone();
+                }
+                Some(entry.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(entry) = existing {
+        emit_window_state(app, &entry);
+        focus_window_by_label(app, &entry.label);
+        return Ok(entry.id);
+    }
+
+    let tab = DetachedPreviewTab {
+        tab_id: next_tab_id(),
+        dedupe_key: Some(dedupe_key),
+        title: resolved_title,
+        payload,
+    };
+    create_preview_window_with_tab(app, None, tab, false)
+}
+
+pub fn has_agent_preview_window(app: &tauri::AppHandle, browser_id: &str) -> bool {
+    let dedupe_key = agent_preview_key(browser_id);
+    entries()
+        .lock()
+        .map(|guard| {
+            guard.values().any(|entry| {
+                entry
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.dedupe_key.as_deref() == Some(dedupe_key.as_str()))
+                    && app.get_webview_window(&entry.label).is_some()
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub fn close_agent_preview_window(app: &tauri::AppHandle, browser_id: &str) {
+    let dedupe_key = agent_preview_key(browser_id);
+    let outcome = {
+        let Ok(mut guard) = entries().lock() else {
+            return;
+        };
+        let found = guard.iter().find_map(|(win_id, entry)| {
+            entry
+                .tabs
+                .iter()
+                .position(|tab| tab.dedupe_key.as_deref() == Some(dedupe_key.as_str()))
+                .map(|index| (win_id.clone(), index))
+        });
+        let Some((win_id, index)) = found else {
+            return;
+        };
+        let (removed_dedupe_key, remaining, empty) = {
+            let Some(entry) = guard.get_mut(&win_id) else {
+                return;
+            };
+            let removed = entry.tabs.remove(index);
+            let removed_dedupe_key = removed.dedupe_key;
+            if entry.tabs.is_empty() {
+                (removed_dedupe_key, None, true)
+            } else {
+                if entry.active_tab_id == removed.tab_id {
+                    let next_index = index.min(entry.tabs.len() - 1);
+                    entry.active_tab_id = entry.tabs[next_index].tab_id.clone();
+                }
+                let remaining = entry.clone();
+                (removed_dedupe_key, Some(remaining), false)
+            }
+        };
+        let closed = if empty { guard.remove(&win_id) } else { None };
+        (closed, remaining, removed_dedupe_key)
+    };
+    let (closed, remaining, dedupe_key) = outcome;
+    if let Some(entry) = remaining {
+        emit_window_state(app, &entry);
+    }
+    if let Some(entry) = closed {
+        if let Some(win) = app.get_webview_window(&entry.label) {
+            let _ = win.close();
+        }
+        let _ = app.emit_to(
+            "main",
+            "ugs:preview-window-closed",
+            PreviewWindowClosedEvent {
+                id: entry.id,
+                dedupe_key,
+            },
+        );
+    }
 }
 
 fn update_hover_target(
@@ -1076,4 +1230,39 @@ pub async fn preview_window_drop_tab(
     }
 
     Ok("none".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detached_payload_serializes_camel_case_and_browser_id() {
+        let browser = DetachedPreviewPayload::Browser {
+            url: Some("https://example.com/".into()),
+            title: None,
+            file: None,
+            browser_id: Some("agent-test".into()),
+        };
+        let value = serde_json::to_value(&browser).unwrap();
+        assert_eq!(value["kind"], "browser");
+        assert_eq!(value["browserId"], "agent-test");
+
+        let file = DetachedPreviewPayload::File {
+            file_ref: DetachedFileRef {
+                path: "E:/Docs/note.md".into(),
+                basename: "note.md".into(),
+                line: None,
+                end_line: None,
+            },
+            cwd: Some("E:/Docs".into()),
+            diff_enabled: true,
+            can_open_externally: false,
+        };
+        let value = serde_json::to_value(&file).unwrap();
+        assert_eq!(value["kind"], "file");
+        assert_eq!(value["ref"]["path"], "E:/Docs/note.md");
+        assert_eq!(value["diffEnabled"], true);
+        assert_eq!(value["canOpenExternally"], false);
+    }
 }

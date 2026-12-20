@@ -15,6 +15,7 @@ export type DetachedPreviewPayload =
       url?: string;
       title?: string;
       file?: FileRef;
+      browserId?: string;
     };
 
 export interface DetachedPreviewTab {

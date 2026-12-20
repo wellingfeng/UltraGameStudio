@@ -160,5 +160,7 @@ describe('UGS focused workspace composer', () => {
     const send = actions.find((button) => button.querySelector('.lucide-arrow-up'));
     expect(send?.className).toContain('ugs-composer-send');
     expect(send?.className).toContain('bg-accent');
+    expect(send?.className).toContain('shrink-0');
+    expect(send?.className).toContain('z-[1]');
   });
 });

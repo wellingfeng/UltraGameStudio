@@ -80,6 +80,7 @@ import {
   listProviders,
   providerDisplayModel,
   usesGeminiGoogleAccount,
+  usesGrokAccount,
   type Provider,
 } from "@/lib/apiConfig";
 import { getCliRuntimeSnapshot, isCliAdapterAvailable } from "@/lib/cliConfig";
@@ -288,6 +289,7 @@ import {
   workspacePathKey,
 } from "@/lib/workspaceHistory";
 import LazyMessageContent from "@/components/ai/LazyMessageContent";
+import GenerationWaveCard from "@/components/ai/GenerationWaveCard";
 import CopyButton from "@/components/ai/CopyButton";
 import {
   answerActionText,
@@ -3229,12 +3231,13 @@ export default function AIDock({
         ...fallback,
       ];
       if (
-        selectedDefaultProvider.adapter === "gemini" &&
-        usesGeminiGoogleAccount(provider)
+        (selectedDefaultProvider.adapter === "gemini" &&
+          usesGeminiGoogleAccount(provider)) ||
+        (selectedDefaultProvider.adapter === "grok" && usesGrokAccount(provider))
       ) {
-        // Google 账号（Antigravity CLI）：同一基础模型的 low/medium/high
-        // 后缀变体折叠为一条，档位由思考深度控件选择；按 Claude / GPT /
-        // Gemini / Orchestrator 分组展示。
+        // Google 账号（Antigravity CLI）与 Grok 账号（统一版 CLI 2.x）：
+        // 同一基础模型的 low/medium/high 后缀变体折叠为一条；按 Grok /
+        // Claude / GPT / Gemini 分组展示。
         return agyModelSelectOptions(flat, providerModelCacheKey(provider));
       }
       return sortModelOptionsByUsage(uniqueModelSelectOptions(flat));
@@ -8746,6 +8749,14 @@ export default function AIDock({
                         // During search, inline <mark> highlights are applied via
                         // searchState without losing the rich rendering.
                         <div className="min-w-0 w-full">
+                          {m.generationState && aiBusy && m.id === lastAssistantId && (
+                            <GenerationWaveCard
+                              kind={m.generationState.kind}
+                              phase={m.generationState.phase}
+                              startedAt={m.generationState.startedAt}
+                              className="mb-2.5"
+                            />
+                          )}
                           {!reviewOnly && <LazyMessageContent
                             referenceSources={m.referenceSources ?? m.references}
                             collectReferences={m.role === 'assistant' && !m.localOnly}
@@ -9868,7 +9879,7 @@ export default function AIDock({
             )}
             </ComposerOptions>
 
-            <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+            <div className="ml-auto flex min-w-0 items-center justify-end gap-2">
               <Select
                 title={t(locale, "dock.channelTitle")}
                 options={channelOptions}
@@ -9892,9 +9903,10 @@ export default function AIDock({
                   value={modelValueForMode}
                   onChange={handleModelChange}
                   disabled={isReadOnly}
-                  className="min-w-0 max-w-[14rem]"
+                  className="min-w-0 max-w-[16rem]"
                   icon={!generationMode && loadingChannelModels ? "↻" : "◇"}
                   variant="ghost"
+                  showSelectedHint={false}
                   getSubOptions={!generationMode ? getModelThinkingOptions : undefined}
                   subValue={!generationMode ? thinkingValue : undefined}
                   subTitle={!generationMode ? t(locale, "dock.thinkingTitle") : undefined}
@@ -9957,7 +9969,7 @@ export default function AIDock({
                         : sendShortcutHint
                 }
                 className={
-                  "ugs-composer-send flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel disabled:cursor-not-allowed disabled:opacity-40 " +
+                  "ugs-composer-send relative z-[1] flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel disabled:cursor-not-allowed disabled:opacity-40 " +
                   (chatRunActive && !chatFollowUp
                     ? "border border-border bg-panel-2 text-fg-dim hover:bg-border-soft hover:text-fg"
                     : "bg-accent text-[var(--ugs-accent-contrast)] hover:brightness-110")

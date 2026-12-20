@@ -79,7 +79,11 @@ async function completeDirectWithUsage(
       throw new Error('模型返回了空内容（可能原因：上游鉴权失败、模型不可用、响应被过滤或请求被拦截）。');
     }
     const { report, ...options } = activity.completed(text);
-    recordModelUsageForRoute(request.route, report, { ...options, context: request.usageContext });
+    recordModelUsageForRoute(request.route, report, {
+      ...options,
+      singleRequest: true,
+      context: request.usageContext,
+    });
     return text;
   } finally {
     activity.finish();

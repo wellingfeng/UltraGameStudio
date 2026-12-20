@@ -12,6 +12,10 @@ export interface ModelUsageReport {
   totalTokens?: number;
   cacheReadInputTokens?: number;
   cacheCreationInputTokens?: number;
+  /** Latest single-request input token count (inclusive of cache), for context %. */
+  contextInputTokens?: number;
+  /** Provider-reported model context window size in tokens, when available. */
+  contextWindowTokens?: number;
   costUsd?: number;
 }
 
@@ -21,6 +25,8 @@ export interface UsageMeterCall {
   totalTokens: number;
   cachedInputTokens: number;
   cacheCreationInputTokens: number;
+  contextInputTokens?: number;
+  contextWindowTokens?: number;
   cachePercent: number;
   estimated: boolean;
   providerLabel: string;
@@ -58,6 +64,8 @@ export interface UsageTurnDelta {
   outputTokens: number;
   totalTokens: number;
   cachedInputTokens: number;
+  contextInputTokens?: number;
+  contextWindowTokens?: number;
   cachePercent: number;
   estimated: boolean;
 }
@@ -144,10 +152,25 @@ function numberFrom(value: unknown): number | undefined {
   return undefined;
 }
 
-function cleanUsage(report: ModelUsageReport): Required<Omit<ModelUsageReport, 'costUsd'>> {
+function cleanUsage(report: ModelUsageReport): Required<Omit<ModelUsageReport, 'costUsd' | 'contextInputTokens' | 'contextWindowTokens'>> & {
+  contextInputTokens?: number;
+  contextWindowTokens?: number;
+} {
   const inputTokens = Math.round(report.inputTokens ?? 0);
   const outputTokens = Math.round(report.outputTokens ?? 0);
   const totalTokens = Math.round(report.totalTokens ?? inputTokens + outputTokens);
+  const contextInputTokens =
+    report.contextInputTokens !== undefined &&
+    Number.isFinite(report.contextInputTokens) &&
+    report.contextInputTokens > 0
+      ? Math.round(report.contextInputTokens)
+      : undefined;
+  const contextWindowTokens =
+    report.contextWindowTokens !== undefined &&
+    Number.isFinite(report.contextWindowTokens) &&
+    report.contextWindowTokens > 0
+      ? Math.round(report.contextWindowTokens)
+      : undefined;
   return {
     inputTokens: Math.max(0, inputTokens),
     outputTokens: Math.max(0, outputTokens),
@@ -157,6 +180,8 @@ function cleanUsage(report: ModelUsageReport): Required<Omit<ModelUsageReport, '
       0,
       Math.round(report.cacheCreationInputTokens ?? 0),
     ),
+    ...(contextInputTokens !== undefined ? { contextInputTokens } : {}),
+    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
   };
 }
 
@@ -200,6 +225,12 @@ function parseSnapshot(value: unknown): UsageMeterSnapshot {
       totalTokens: numberFrom(last.totalTokens) ?? 0,
       cachedInputTokens: numberFrom(last.cachedInputTokens) ?? 0,
       cacheCreationInputTokens: numberFrom(last.cacheCreationInputTokens) ?? 0,
+      ...(numberFrom(last.contextInputTokens) && numberFrom(last.contextInputTokens)! > 0
+        ? { contextInputTokens: numberFrom(last.contextInputTokens) }
+        : {}),
+      ...(numberFrom(last.contextWindowTokens) && numberFrom(last.contextWindowTokens)! > 0
+        ? { contextWindowTokens: numberFrom(last.contextWindowTokens) }
+        : {}),
       cachePercent: numberFrom(last.cachePercent) ?? 0,
       estimated: last.estimated !== false,
       providerLabel: typeof last.providerLabel === 'string' ? last.providerLabel : '',
@@ -322,14 +353,31 @@ export function mergeUsageReports(
 ): ModelUsageReport | null {
   if (!next) return current ?? null;
   if (!current) return next;
+  // When `next` supplies a fresh input snapshot (e.g. a terminal result), do
+  // not splice stale cache counters from an earlier snapshot onto it; only
+  // inherit cache fields when `next` is a partial update lacking `inputTokens`
+  // (such as Anthropic `message_delta` carrying only `output_tokens`).
+  const hasNewInput = next.inputTokens !== undefined;
   const merged: ModelUsageReport = {
     inputTokens: next.inputTokens ?? current.inputTokens,
     outputTokens: next.outputTokens ?? current.outputTokens,
-    cacheReadInputTokens:
-      next.cacheReadInputTokens ?? current.cacheReadInputTokens,
-    cacheCreationInputTokens:
-      next.cacheCreationInputTokens ?? current.cacheCreationInputTokens,
+    cacheReadInputTokens: hasNewInput
+      ? next.cacheReadInputTokens
+      : current.cacheReadInputTokens,
+    cacheCreationInputTokens: hasNewInput
+      ? next.cacheCreationInputTokens
+      : current.cacheCreationInputTokens,
   };
+  const contextInputTokens =
+    next.contextInputTokens ?? current.contextInputTokens;
+  if (contextInputTokens !== undefined && contextInputTokens > 0) {
+    merged.contextInputTokens = contextInputTokens;
+  }
+  const contextWindowTokens =
+    next.contextWindowTokens ?? current.contextWindowTokens;
+  if (contextWindowTokens !== undefined && contextWindowTokens > 0) {
+    merged.contextWindowTokens = contextWindowTokens;
+  }
   if (next.costUsd !== undefined || current.costUsd !== undefined) {
     merged.costUsd = next.costUsd ?? current.costUsd;
   }
@@ -337,7 +385,12 @@ export function mergeUsageReports(
     merged.inputTokens !== undefined || merged.outputTokens !== undefined
       ? (merged.inputTokens ?? 0) + (merged.outputTokens ?? 0)
       : undefined;
-  const reportedTotal = next.totalTokens ?? current.totalTokens;
+  const reportedTotal =
+    next.totalTokens !== undefined && next.totalTokens > 0
+      ? next.totalTokens
+      : current.totalTokens !== undefined && current.totalTokens > 0
+        ? current.totalTokens
+        : (next.totalTokens ?? current.totalTokens);
   merged.totalTokens =
     reportedTotal !== undefined && computedTotal !== undefined
       ? Math.max(reportedTotal, computedTotal)
@@ -423,7 +476,27 @@ export function usageReportFromCliUsage(value: unknown): ModelUsageReport | null
     const stats = container.stats as Record<string, unknown>;
     const report = usageReportFromOpenAI(stats);
     if (!report?.inputTokens && !report?.outputTokens && !report?.totalTokens) return null;
-    return { ...report, cacheReadInputTokens: numberFrom(stats.cached) ?? report.cacheReadInputTokens };
+    const contextInputTokens =
+      numberFrom(stats.context_input_tokens) ??
+      numberFrom(stats.contextInputTokens);
+    const contextWindowTokens =
+      numberFrom(stats.context_window_tokens) ??
+      numberFrom(stats.contextWindowTokens);
+    const cacheRead =
+      numberFrom(stats.cached) ??
+      numberFrom(stats.cache_read_tokens) ??
+      report.cacheReadInputTokens;
+    const cacheCreation =
+      numberFrom(stats.cache_creation_tokens) ??
+      report.cacheCreationInputTokens;
+    const out: ModelUsageReport = {
+      ...report,
+      ...(cacheRead !== undefined ? { cacheReadInputTokens: cacheRead } : {}),
+      ...(cacheCreation !== undefined ? { cacheCreationInputTokens: cacheCreation } : {}),
+      ...(contextInputTokens && contextInputTokens > 0 ? { contextInputTokens } : {}),
+      ...(contextWindowTokens && contextWindowTokens > 0 ? { contextWindowTokens } : {}),
+    };
+    return out;
   }
   const nestedUsage =
     typeof container.usage === 'object' && container.usage !== null
@@ -446,25 +519,6 @@ export function usageReportFromCliUsage(value: unknown): ModelUsageReport | null
     raw.input_tokens_details !== null
       ? (raw.input_tokens_details as Record<string, unknown>)
       : {};
-  const anthropicStyle =
-    raw.cache_read_input_tokens !== undefined ||
-    raw.cache_creation_input_tokens !== undefined ||
-    raw.cache_read_tokens !== undefined ||
-    raw.cache_creation_tokens !== undefined;
-  const cacheRead =
-    numberFrom(raw.cache_read_input_tokens) ??
-    numberFrom(raw.cached_input_tokens) ??
-    numberFrom(raw.cachedInputTokens) ??
-    numberFrom(raw.cacheReadTokens) ??
-    numberFrom(promptDetails.cached_tokens) ??
-    numberFrom(inputDetails.cached_tokens) ??
-    numberFrom(raw.cache_read_tokens) ??
-    numberFrom(raw.cached_tokens);
-  const cacheCreation =
-    numberFrom(raw.cache_creation_input_tokens) ??
-    numberFrom(raw.cacheCreationInputTokens) ??
-    numberFrom(raw.cacheWriteTokens) ??
-    numberFrom(raw.cache_creation_tokens);
   const rawInput =
     numberFrom(raw.input_tokens) ??
     numberFrom(raw.inputTokens) ??
@@ -475,27 +529,73 @@ export function usageReportFromCliUsage(value: unknown): ModelUsageReport | null
     numberFrom(raw.outputTokens) ??
     numberFrom(raw.completion_tokens) ??
     numberFrom(raw.completionTokens);
+  const cacheRead =
+    numberFrom(raw.cache_read_input_tokens) ??
+    numberFrom(raw.cached_input_tokens) ??
+    numberFrom(raw.cachedInputTokens) ??
+    numberFrom(raw.cacheReadTokens) ??
+    numberFrom(promptDetails.cached_tokens) ??
+    numberFrom(inputDetails.cached_tokens) ??
+    numberFrom(raw.cache_read_tokens) ??
+    numberFrom(raw.cached_tokens) ??
+    numberFrom(raw.prompt_cache_hit_tokens);
+  const cacheCreation =
+    numberFrom(raw.cache_creation_input_tokens) ??
+    numberFrom(raw.cacheCreationInputTokens) ??
+    numberFrom(raw.cacheWriteTokens) ??
+    numberFrom(raw.cache_creation_tokens);
+  const reportedTotal =
+    numberFrom(raw.total_tokens) ?? numberFrom(raw.totalTokens);
+  const hasExplicitAnthropicKeys =
+    raw.cache_read_input_tokens !== undefined ||
+    raw.cache_creation_input_tokens !== undefined ||
+    raw.cache_read_tokens !== undefined ||
+    raw.cache_creation_tokens !== undefined;
+  // Guard against double-counting if a provider reports `total_tokens` that
+  // already equals `rawInput + outputTokens` (meaning cache is inclusive).
+  const cacheSum = (cacheRead ?? 0) + (cacheCreation ?? 0);
+  const totalMatchesInclusive =
+    reportedTotal !== undefined &&
+    reportedTotal > 0 &&
+    rawInput !== undefined &&
+    Math.abs(rawInput + (outputTokens ?? 0) - reportedTotal) <= 2 &&
+    cacheSum > 0;
+  const anthropicStyle = hasExplicitAnthropicKeys && !totalMatchesInclusive;
   // Anthropic keeps cache reads/writes out of `input_tokens`; sum them back in
   // so visible input reflects the request. Codex/OpenAI already report full
   // input, so leave it untouched.
   const inputTokens = anthropicStyle
-    ? (rawInput ?? 0) + (cacheRead ?? 0) + (cacheCreation ?? 0)
+    ? (rawInput ?? 0) + cacheSum
     : rawInput;
   const computedTotal =
     inputTokens !== undefined || outputTokens !== undefined
       ? (inputTokens ?? 0) + (outputTokens ?? 0)
       : undefined;
-  const reportedTotal =
-    numberFrom(raw.total_tokens) ?? numberFrom(raw.totalTokens);
+  const positiveReportedTotal =
+    reportedTotal !== undefined && reportedTotal > 0 ? reportedTotal : undefined;
+  const contextInputTokens =
+    numberFrom(raw.context_input_tokens) ??
+    numberFrom(raw.contextInputTokens) ??
+    numberFrom(container.context_input_tokens) ??
+    numberFrom(container.contextInputTokens);
+  const contextWindowTokens =
+    numberFrom(raw.context_window_tokens) ??
+    numberFrom(raw.contextWindowTokens) ??
+    numberFrom(container.context_window_tokens) ??
+    numberFrom(container.contextWindowTokens) ??
+    numberFrom(container.modelContextWindow) ??
+    numberFrom(container.model_context_window);
   const report: ModelUsageReport = {
     inputTokens,
     outputTokens,
     totalTokens:
       anthropicStyle && computedTotal !== undefined
-        ? Math.max(computedTotal, reportedTotal ?? 0)
-        : (reportedTotal ?? computedTotal),
+        ? Math.max(computedTotal, positiveReportedTotal ?? 0)
+        : (positiveReportedTotal ?? computedTotal),
     cacheReadInputTokens: cacheRead,
     cacheCreationInputTokens: cacheCreation,
+    ...(contextInputTokens && contextInputTokens > 0 ? { contextInputTokens } : {}),
+    ...(contextWindowTokens && contextWindowTokens > 0 ? { contextWindowTokens } : {}),
   };
   const costUsd = numberFrom(container.total_cost_usd) ?? numberFrom(container.cost_usd)
     ?? numberFrom(raw.total_cost_usd) ?? numberFrom(raw.cost_usd);
@@ -621,13 +721,25 @@ export function startActiveModelUsage(route: UsageRoute, startedAt: number, prom
 export function recordModelUsageForRoute(
   route: UsageRoute,
   report: ModelUsageReport,
-  options: { estimated?: boolean; context?: UsageMeterContext; elapsedMs?: number; firstResponseMs?: number } = {},
+  options: {
+    estimated?: boolean;
+    singleRequest?: boolean;
+    context?: UsageMeterContext;
+    elapsedMs?: number;
+    firstResponseMs?: number;
+  } = {},
 ): UsageMeterSnapshot {
   const usage = cleanUsage(report);
   const cachedInputTokens = Math.min(
     usage.inputTokens,
     usage.cacheReadInputTokens,
   );
+  const contextInputTokens =
+    usage.contextInputTokens ??
+    (options.singleRequest && usage.inputTokens > 0
+      ? usage.inputTokens
+      : undefined);
+  const contextWindowTokens = usage.contextWindowTokens;
   const updatedAt = Date.now();
   const call: UsageMeterCall = {
     inputTokens: usage.inputTokens,
@@ -635,6 +747,8 @@ export function recordModelUsageForRoute(
     totalTokens: usage.totalTokens,
     cachedInputTokens,
     cacheCreationInputTokens: usage.cacheCreationInputTokens,
+    ...(contextInputTokens !== undefined ? { contextInputTokens } : {}),
+    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
     cachePercent:
       usage.inputTokens > 0 ? (cachedInputTokens / usage.inputTokens) * 100 : 0,
     estimated: options.estimated === true,
@@ -732,12 +846,16 @@ export function rebuildSnapshotFromTurns(
     totals.realInputTokens += isReal ? inputTokens : 0;
     totals.realCachedInputTokens += isReal ? cachedInputTokens : 0;
     if (isReal) {
+      const ctxInput = numberFrom(turn.contextInputTokens);
+      const ctxWindow = numberFrom(turn.contextWindowTokens);
       lastReal = {
         inputTokens,
         outputTokens,
         totalTokens,
         cachedInputTokens,
         cacheCreationInputTokens: 0,
+        ...(ctxInput && ctxInput > 0 ? { contextInputTokens: ctxInput } : {}),
+        ...(ctxWindow && ctxWindow > 0 ? { contextWindowTokens: ctxWindow } : {}),
         cachePercent: numberFrom(turn.cachePercent) ?? 0,
         estimated: false,
         providerLabel: '',
@@ -816,11 +934,15 @@ export function usageTurnFromSnapshots(
     after.totals.realCachedInputTokens - before.totals.realCachedInputTokens,
   );
   const estimated = realInput <= 0;
+  const ctxInput = after.lastCall.contextInputTokens;
+  const ctxWindow = after.lastCall.contextWindowTokens;
   return {
     inputTokens,
     outputTokens,
     totalTokens,
     cachedInputTokens,
+    ...(ctxInput && ctxInput > 0 ? { contextInputTokens: ctxInput } : {}),
+    ...(ctxWindow && ctxWindow > 0 ? { contextWindowTokens: ctxWindow } : {}),
     cachePercent: estimated
       ? 0
       : (Math.min(realInput, realCached) / realInput) * 100,
@@ -830,7 +952,7 @@ export function usageTurnFromSnapshots(
 
 export function usageTurnFromReport(
   report: ModelUsageReport,
-  options: { estimated?: boolean } = {},
+  options: { estimated?: boolean; singleRequest?: boolean } = {},
 ): UsageTurnDelta {
   const usage = cleanUsage(report);
   const cachedInputTokens = Math.min(
@@ -838,11 +960,19 @@ export function usageTurnFromReport(
     usage.cacheReadInputTokens,
   );
   const estimated = options.estimated !== false;
+  const ctxInput =
+    usage.contextInputTokens ??
+    (options.singleRequest && usage.inputTokens > 0
+      ? usage.inputTokens
+      : undefined);
+  const ctxWindow = usage.contextWindowTokens;
   return {
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
     totalTokens: usage.totalTokens,
     cachedInputTokens,
+    ...(ctxInput !== undefined ? { contextInputTokens: ctxInput } : {}),
+    ...(ctxWindow !== undefined ? { contextWindowTokens: ctxWindow } : {}),
     cachePercent:
       !estimated && usage.inputTokens > 0
         ? (cachedInputTokens / usage.inputTokens) * 100

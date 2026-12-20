@@ -14,10 +14,11 @@ vi.mock('@/lib/modelRankings', () => ({
 }));
 vi.mock('@/lib/tauri', () => ({ openExternal: mocks.openExternal }));
 import ModelRankings from './ModelRankings';
+import { isBrowserOverlayOpen, resetBrowserOverlaysForTests } from '@/lib/browserOverlay';
 
 let host: HTMLDivElement;
 let root: Root;
-beforeEach(() => { vi.useFakeTimers(); vi.clearAllMocks(); mocks.state.intelligence.loading = false; mocks.state.intelligence.error = false; host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
+beforeEach(() => { resetBrowserOverlaysForTests(); vi.useFakeTimers(); vi.clearAllMocks(); mocks.state.intelligence.loading = false; mocks.state.intelligence.error = false; host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.useRealTimers(); });
 
 it('opens on hover, keeps the panel interactive and collapses after leaving', async () => {
@@ -28,12 +29,14 @@ it('opens on hover, keeps the panel interactive and collapses after leaving', as
   expect(host.querySelector('#ugs-model-rankings-panel')).toBeNull();
   await act(async () => host.querySelector('.ugs-model-rankings')!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })));
   expect(host.querySelector('#ugs-model-rankings-panel')?.textContent).toContain('Alpha');
+  expect(isBrowserOverlayOpen()).toBe(true);
   expect(host.querySelector('#ugs-model-rankings-panel')?.textContent).toContain('59');
   await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="立即刷新模型榜单"]')!.click());
   expect(mocks.refresh).toHaveBeenCalledTimes(1);
   await act(async () => host.querySelector('.ugs-model-rankings')!.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })));
   await act(async () => vi.advanceTimersByTime(180));
   expect(host.querySelector('#ugs-model-rankings-panel')).toBeNull();
+  expect(isBrowserOverlayOpen()).toBe(false);
   expect(mocks.start).toHaveBeenCalled();
 });
 

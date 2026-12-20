@@ -14774,6 +14774,14 @@ async fn validate_cli_path(path: String) -> Result<cli_runtime::CliPathValidatio
 
 const CLI_VERSION_CACHE_REL_PATH: &str = "settings/cliVersionCache.v1.json";
 const CLI_VERSION_CACHE_TTL_MS: u64 = 12 * 60 * 60 * 1000;
+/// Inner subprocess budget for one-click update. MiniMax postinstall compiles
+/// better-sqlite3 and dsh is a large npm tree; 180s was too tight on slow
+/// registry links. Keep this under the 360s `update_cli` lane timeout so the
+/// subprocess error (not the lane timeout) is what the UI shows.
+const CLI_UPDATE_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(330);
+/// Version check probes every CLI with a 10s `--version` cap. Eight sequential
+/// hung probes would exceed 30s and abort the whole panel with "后台任务超时".
+const CLI_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 #[derive(Debug, Clone, Copy)]
 struct CliUpdateSpec {
@@ -15096,6 +15104,55 @@ fn check_cli_updates_blocking() -> Vec<CliVersionStatus> {
     results
 }
 
+/// True when the detected binary is already at the registry "latest". Queued
+/// "全部更新" jobs otherwise re-run `npm install -g` on already-current CLIs
+/// (DeepSeek / MiniMax in particular) and burn the whole timeout.
+fn cli_already_latest(spec: &CliUpdateSpec, exe: Option<&str>) -> Option<String> {
+    let installed = read_cli_installed_version(exe?)?;
+    let mut cache = load_cli_version_cache();
+    let mut dirty = false;
+    let latest = cli_latest_version_cached(spec, &mut cache, now_ms(), &mut dirty)?;
+    if dirty {
+        save_cli_version_cache(&cache);
+    }
+    if version_needs_update(&installed, &latest) {
+        return None;
+    }
+    Some(installed)
+}
+
+fn installer_is_npm(name: &str) -> bool {
+    let file = std::path::Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    file == "npm" || file == "npm.cmd" || file == "npm.exe"
+}
+
+/// `npm/bun install -g <pkg>@latest` with non-interactive flags. npm's default
+/// `audit`/`fund`/`update-notifier` round-trips hang easily when stdin is
+/// null and stdout is a file (the settings-panel updater).
+fn package_manager_global_install(installer: &str, package: &str, extra_args: &[&str]) -> Command {
+    let mut cmd = spawn_cli_command(installer);
+    cmd.arg("install")
+        .arg("-g")
+        .arg(format!("{package}@latest"));
+    if installer_is_npm(installer) {
+        cmd.arg("--no-audit").arg("--no-fund").arg("--yes");
+        cmd.env("CI", "1");
+        cmd.env("npm_config_update_notifier", "false");
+        cmd.env("npm_config_fund", "false");
+        cmd.env("npm_config_audit", "false");
+    } else {
+        cmd.env("CI", "1");
+    }
+    for arg in extra_args {
+        cmd.arg(*arg);
+    }
+    cmd
+}
+
 fn run_cli_update_blocking(adapter: &str) -> Result<String, String> {
     let spec = CLI_UPDATE_SPECS
         .iter()
@@ -15118,14 +15175,27 @@ fn run_cli_update_blocking(adapter: &str) -> Result<String, String> {
         ));
     }
 
+    if let Some(version) = cli_already_latest(spec, exe.as_deref()) {
+        return Ok(format!("{} 已是最新版本 {version}", spec.label));
+    }
+
     // Deliberately NOT setting DISABLE_UPDATES/DISABLE_AUTOUPDATER here: those
     // env vars only guard the ai_cli chat/run subprocess so a live session
     // never races a background self-update. This is the one path meant to
     // actually trigger an update (or, for gemini/dsh, a fresh install).
     let cmd = cli_update_command(spec, exe.as_deref())?;
 
-    let outcome = command_outcome_with_timeout(cmd, std::time::Duration::from_secs(180))
-        .map_err(|e| format!("更新 {} 失败：{e}", spec.label))?;
+    let outcome = command_outcome_with_timeout(cmd, CLI_UPDATE_PROCESS_TIMEOUT).map_err(|e| {
+        let detail = if e == "CLI 探测超时" {
+            format!(
+                "CLI 更新超时（超过 {} 秒）",
+                CLI_UPDATE_PROCESS_TIMEOUT.as_secs()
+            )
+        } else {
+            e
+        };
+        format!("更新 {} 失败：{detail}", spec.label)
+    })?;
 
     // The exit code used to be ignored entirely, so a failed
     // `bun install -g` / `npm install -g` still reported "更新完成" and the real
@@ -15186,11 +15256,11 @@ fn codex_update_command(spec: &CliUpdateSpec, exe: &str) -> Result<Command, Stri
         None
     };
     if let Some(installer) = installer {
-        let mut c = spawn_cli_command(&installer);
-        c.arg("install")
-            .arg("-g")
-            .arg(format!("{}@latest", spec.npm_package));
-        return Ok(c);
+        return Ok(package_manager_global_install(
+            &installer,
+            spec.npm_package,
+            &[],
+        ));
     }
 
     // Unknown install source (custom path, vendor installer): fall back to the
@@ -15198,6 +15268,24 @@ fn codex_update_command(spec: &CliUpdateSpec, exe: &str) -> Result<Command, Stri
     let mut c = spawn_cli_command(exe);
     c.arg("update");
     Ok(c)
+}
+
+/// SuperGrok / Premium 的 Claude、GPT（Codex）、Gemini 只出现在 Grok Build
+/// 统一版 CLI 2.x 的模型目录里。已安装时走 `grok update --channel unified`，
+/// 不要再用 npm `@xai-official/grok@latest`（仍是 1.0.x，目录只有 grok-4.*）。
+fn grok_update_command(spec: &CliUpdateSpec, exe: Option<&str>) -> Result<Command, String> {
+    if let Some(exe) = exe {
+        let mut c = spawn_cli_command(exe);
+        c.arg("update");
+        c.arg("--channel");
+        c.arg("unified");
+        return Ok(c);
+    }
+    Ok(package_manager_global_install(
+        npm_command_name(),
+        spec.npm_package,
+        &[],
+    ))
 }
 
 fn cli_update_command(spec: &CliUpdateSpec, exe: Option<&str>) -> Result<Command, String> {
@@ -15222,7 +15310,8 @@ fn cli_update_command(spec: &CliUpdateSpec, exe: Option<&str>) -> Result<Command
             })?;
             codex_update_command(spec, exe)
         }
-        "gemini" | "kimi" | "deepseek-harness" | "zcode" | "grok" | "minimax" => {
+        "grok" => grok_update_command(spec, exe),
+        "gemini" | "kimi" | "deepseek-harness" | "zcode" | "minimax" => {
             // `npm install -g <pkg>@latest` installs when missing and updates
             // when present, so one command covers both. Prefer the owning
             // package manager of the detected shim (bun for ~/.bun/bin), else
@@ -15231,16 +15320,25 @@ fn cli_update_command(spec: &CliUpdateSpec, exe: Option<&str>) -> Result<Command
                 Some(path) if is_bun_global_shim_path(path) => bun_command_for_shim(path),
                 _ => npm_command_name().to_string(),
             };
-            let mut c = spawn_cli_command(&installer);
-            c.arg("install")
-                .arg("-g")
-                .arg(format!("{}@latest", spec.npm_package));
             // Official MiniMax install also allows the package's native
-            // better-sqlite3 build. Other npm CLIs keep the plain install.
-            if spec.adapter == "minimax" {
-                c.arg("--allow-scripts=@minimax-ai/code,better-sqlite3");
-            }
-            Ok(c)
+            // better-sqlite3 build; `--include=optional` keeps that optional
+            // addon, `--foreground-scripts` puts postinstall on the captured
+            // streams instead of npm's silent log.
+            const MINIMAX_EXTRA: &[&str] = &[
+                "--include=optional",
+                "--foreground-scripts",
+                "--allow-scripts=@minimax-ai/code,better-sqlite3",
+            ];
+            let extra: &[&str] = if spec.adapter == "minimax" {
+                MINIMAX_EXTRA
+            } else {
+                &[]
+            };
+            Ok(package_manager_global_install(
+                &installer,
+                spec.npm_package,
+                extra,
+            ))
         }
         other => Err(format!("未知的 CLI: {other}")),
     }
@@ -15248,7 +15346,7 @@ fn cli_update_command(spec: &CliUpdateSpec, exe: Option<&str>) -> Result<Command
 
 #[tauri::command]
 async fn check_cli_updates() -> Result<Vec<CliVersionStatus>, String> {
-    native_background::run_bounded(native_background::probe_lane(), std::time::Duration::from_secs(30), || Ok(check_cli_updates_blocking())).await
+    native_background::run_bounded(native_background::probe_lane(), CLI_CHECK_TIMEOUT, || Ok(check_cli_updates_blocking())).await
 }
 
 #[tauri::command]
@@ -16657,23 +16755,38 @@ fn command_outcome_with_timeout(
         .spawn()
         .map_err(|e| format!("启动 CLI 探测失败: {e}"))?;
 
+    // Windows: `cmd /C npm.cmd` leaves node.exe behind if we only kill cmd.
+    // Assign a KILL_ON_JOB_CLOSE job so timeout actually reaps npm/node.
+    let job = assign_child_to_kill_on_close_job(&child);
+
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    if let Some(job) = job {
+                        kill_job_processes(job);
+                        close_job_handle(job);
+                    }
                     terminate_child_tree(&mut child);
                     return Err("CLI 探测超时".to_string());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Err(e) => {
+                if let Some(job) = job {
+                    kill_job_processes(job);
+                    close_job_handle(job);
+                }
                 terminate_child_tree(&mut child);
                 return Err(format!("等待 CLI 探测失败: {e}"));
             }
         }
     };
+    if let Some(job) = job {
+        close_job_handle(job);
+    }
 
     let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
     let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -17057,6 +17170,57 @@ fn zcode_model_usage(event: &serde_json::Value) -> Option<[(&'static str, Option
     ])
 }
 
+/// Extract Codex token usage while keeping single-step `context_input_tokens`
+/// and `context_window_tokens` separate from cumulative turn totals.
+fn normalize_codex_token_usage(container: &serde_json::Value) -> Option<serde_json::Value> {
+    let total = container
+        .get("total")
+        .or_else(|| container.get("total_token_usage"))
+        .or_else(|| container.get("last"))
+        .or_else(|| container.get("last_token_usage"))
+        .filter(|v| v.is_object())?;
+    let mut out = total.clone();
+    if let Some(fields) = out.as_object_mut() {
+        let last = container
+            .get("last")
+            .or_else(|| container.get("last_token_usage"))
+            .filter(|v| v.is_object());
+        if let Some(last_input) = last
+            .and_then(|v| v.get("inputTokens").or_else(|| v.get("input_tokens")))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|n| *n > 0)
+        {
+            fields.insert("context_input_tokens".to_string(), last_input.into());
+        }
+        if let Some(window) = container
+            .get("modelContextWindow")
+            .or_else(|| container.get("model_context_window"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|n| *n > 0)
+        {
+            fields.insert("context_window_tokens".to_string(), window.into());
+        }
+    }
+    Some(out)
+}
+
+/// Merge a terminal Codex `turn.completed` usage object into any previously
+/// observed `thread/tokenUsage/updated` snapshot so `context_input_tokens` and
+/// `context_window_tokens` are never wiped out by a leaner terminal payload.
+fn merge_codex_turn_usage(existing: Option<&serde_json::Value>, incoming: &serde_json::Value) -> serde_json::Value {
+    let mut merged = incoming.clone();
+    if let (Some(prev), Some(fields)) = (existing.and_then(|v| v.as_object()), merged.as_object_mut()) {
+        for key in ["context_input_tokens", "context_window_tokens"] {
+            if !fields.contains_key(key) {
+                if let Some(val) = prev.get(key) {
+                    fields.insert(key.to_string(), val.clone());
+                }
+            }
+        }
+    }
+    merged
+}
+
 fn spawn_ai_cli_stdout_reader<F>(
     failure: Arc<Mutex<Option<String>>>,
     read: F,
@@ -17106,6 +17270,30 @@ fn claude_result_failure(event: &serde_json::Value) -> Option<String> {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
+        // `streaming-messages-json` (grok) 的失败 result 把真实原因放在
+        // `errors` 数组里（如 "The model did not answer within 300s, the
+        // headless retry deadline."）。不读它就只能落到 subtype，界面上只剩
+        // 一个没有信息量的 `error_during_execution`。
+        .or_else(|| {
+            let errors = event.get("errors")?.as_array()?;
+            let parts: Vec<String> = errors
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            item.get("message")
+                                .and_then(|m| m.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                })
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("; "))
+        })
         .or_else(|| {
             event.get("error").and_then(|e| {
                 e.as_str().map(|s| s.to_string()).or_else(|| {
@@ -19177,6 +19365,7 @@ async fn ai_cli_runtime(
         // Unlike dsh, kimi's session log is read-only — no --patch needed,
         // we just discover the new session dir after spawn and tail wire.jsonl.
         let mut kimi_tracer_plan: Option<(Vec<std::path::PathBuf>, HashSet<std::path::PathBuf>, std::time::SystemTime)> = None;
+        let mut kimi_wire_offset: Option<u64> = None;
         // Same trick for zcode: its npm shim runs `node <pkg>/bin/zcode.js`,
         // whose headless prompt is a `--prompt` argv value, so cmd.exe's
         // ~8191-char cap would truncate a long chat turn. Launching the launcher
@@ -19499,6 +19688,14 @@ async fn ai_cli_runtime(
             let kimi_roots = kimi_log::kimi_sessions_roots();
             let kimi_known = kimi_log::snapshot_session_dirs(&kimi_roots);
             let kimi_spawned_at = std::time::SystemTime::now();
+            kimi_wire_offset = if resume.unwrap_or(false) {
+                session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .and_then(kimi_log::session_wire_offset)
+            } else {
+                None
+            };
             kimi_tracer_plan = Some((kimi_roots, kimi_known, kimi_spawned_at));
         } else if is_dsh {
             // dsh (`@deepseek-ai/dsh`) runs one headless task via the
@@ -20560,6 +20757,7 @@ async fn ai_cli_runtime(
         let parse_codex = is_codex;
         let parse_gemini = is_gemini;
         let parse_kimi = is_kimi;
+        let kimi_wire_offset_reader = kimi_wire_offset;
         let parse_minimax = is_minimax;
         let parse_dsh = is_dsh;
         // zcode has two stdout shapes: the historical `--json` one-shot (raw
@@ -20915,6 +21113,13 @@ async fn ai_cli_runtime(
                                     let is_new = v.pointer("/params/eventId").and_then(|v| v.as_str())
                                         .map_or(true, |id| zcode_usage_events.insert(id.to_string()));
                                     if is_new && add_cli_usage(&mut zcode_usage, &counts) {
+                                        if let Some(step_input) = counts
+                                            .iter()
+                                            .find_map(|(k, val)| (*k == "input_tokens").then_some(*val).flatten())
+                                            .filter(|n| *n > 0)
+                                        {
+                                            zcode_usage["context_input_tokens"] = step_input.into();
+                                        }
                                         publish_cli_usage(&app2, &run2, &cli_usage_reader, &zcode_usage);
                                     }
                                 }
@@ -21289,12 +21494,12 @@ async fn ai_cli_runtime(
                                     .params
                                     .as_ref()
                                     .and_then(|params| params.token_usage.as_ref())
-                                    .and_then(|usage| usage.get("total").or_else(|| usage.get("last")))
+                                    .and_then(normalize_codex_token_usage)
                                 {
                                     if let Ok(mut current) = codex_usage_reader.lock() {
                                         *current = Some(usage.clone());
                                     }
-                                    emit_usage(&app2, &run2, usage);
+                                    emit_usage(&app2, &run2, &usage);
                                 }
                                 continue;
                             }
@@ -21345,10 +21550,14 @@ async fn ai_cli_runtime(
                             _ => {}
                         }
                         if let Some(usage) = event.turn_usage() {
-                            if let Ok(mut current) = codex_usage_reader.lock() {
-                                *current = Some(usage.clone());
-                            }
-                            emit_usage(&app2, &run2, usage);
+                            let merged = if let Ok(mut current) = codex_usage_reader.lock() {
+                                let next = merge_codex_turn_usage(current.as_ref(), usage);
+                                *current = Some(next.clone());
+                                next
+                            } else {
+                                usage.clone()
+                            };
+                            emit_usage(&app2, &run2, &merged);
                         }
                         if let Some(status) = event.turn_completion_status() {
                             if let Ok(mut current) = codex_turn_status_reader.lock() {
@@ -21688,7 +21897,10 @@ async fn ai_cli_runtime(
                 }
             }
             progress.flush();
-            if let Some(usage) = kimi_session_id.as_deref().and_then(kimi_log::session_usage) {
+            if let Some(usage) = kimi_session_id
+                .as_deref()
+                .and_then(|id| kimi_log::session_usage(id, kimi_wire_offset_reader))
+            {
                 publish_cli_usage(&app2, &run2, &cli_usage_reader, &usage);
             }
             if parse_zcode {
@@ -22716,6 +22928,27 @@ mod tests {
             .collect()
     }
 
+    fn assert_npm_global_install(args: &[String], package: &str, extra: &[&str]) {
+        let pkg = format!("{package}@latest");
+        assert!(
+            args.windows(3)
+                .any(|w| w[0] == "install" && w[1] == "-g" && w[2] == pkg),
+            "missing `install -g {pkg}` in {args:?}"
+        );
+        for flag in ["--no-audit", "--no-fund", "--yes"] {
+            assert!(
+                args.iter().any(|arg| arg == flag),
+                "missing {flag} in {args:?}"
+            );
+        }
+        for flag in extra {
+            assert!(
+                args.iter().any(|arg| arg == *flag),
+                "missing {flag} in {args:?}"
+            );
+        }
+    }
+
     #[test]
     fn extract_semver_handles_each_vendor_format() {
         // claude
@@ -22737,6 +22970,10 @@ mod tests {
             Some("0.1.0-rc.6".to_string())
         );
         assert_eq!(extract_semver("3.7.7-13\n"), Some("3.7.7-13".to_string()));
+        assert_eq!(
+            extract_semver("0.3.0-rc.4\n"),
+            Some("0.3.0-rc.4".to_string())
+        );
     }
 
     #[test]
@@ -22804,11 +23041,11 @@ mod tests {
             .find(|spec| spec.adapter == "gemini")
             .unwrap();
         let gemini_cmd = cli_update_command(gemini, Some("gemini")).unwrap();
-        assert!(command_arg_strings(&gemini_cmd).ends_with(&[
-            "install".to_string(),
-            "-g".to_string(),
-            "@google/gemini-cli@latest".to_string(),
-        ]));
+        assert_npm_global_install(
+            &command_arg_strings(&gemini_cmd),
+            "@google/gemini-cli",
+            &[],
+        );
     }
 
     #[test]
@@ -22820,11 +23057,7 @@ mod tests {
             .find(|spec| spec.adapter == "deepseek-harness")
             .unwrap();
         let dsh_cmd = cli_update_command(dsh, None).unwrap();
-        assert!(command_arg_strings(&dsh_cmd).ends_with(&[
-            "install".to_string(),
-            "-g".to_string(),
-            "@deepseek-ai/dsh@latest".to_string(),
-        ]));
+        assert_npm_global_install(&command_arg_strings(&dsh_cmd), "@deepseek-ai/dsh", &[]);
     }
 
     #[test]
@@ -22836,11 +23069,11 @@ mod tests {
             .find(|spec| spec.adapter == "kimi")
             .unwrap();
         let kimi_cmd = cli_update_command(kimi, None).unwrap();
-        assert!(command_arg_strings(&kimi_cmd).ends_with(&[
-            "install".to_string(),
-            "-g".to_string(),
-            "@moonshot-ai/kimi-code@latest".to_string(),
-        ]));
+        assert_npm_global_install(
+            &command_arg_strings(&kimi_cmd),
+            "@moonshot-ai/kimi-code",
+            &[],
+        );
     }
 
     #[test]
@@ -22852,10 +23085,26 @@ mod tests {
             .find(|spec| spec.adapter == "grok")
             .unwrap();
         let grok_cmd = cli_update_command(grok, None).unwrap();
+        assert_npm_global_install(
+            &command_arg_strings(&grok_cmd),
+            "@xai-official/grok",
+            &[],
+        );
+    }
+
+    #[test]
+    fn cli_update_command_updates_installed_grok_via_unified_channel() {
+        // SuperGrok 第三方模型（Claude / GPT / Gemini）需要统一版 2.x；
+        // 已安装时必须 `grok update --channel unified`，不能再 npm 锁 1.0。
+        let grok = CLI_UPDATE_SPECS
+            .iter()
+            .find(|spec| spec.adapter == "grok")
+            .unwrap();
+        let grok_cmd = cli_update_command(grok, Some(r"C:\Users\me\.grok\bin\grok.exe")).unwrap();
         assert!(command_arg_strings(&grok_cmd).ends_with(&[
-            "install".to_string(),
-            "-g".to_string(),
-            "@xai-official/grok@latest".to_string(),
+            "update".to_string(),
+            "--channel".to_string(),
+            "unified".to_string(),
         ]));
     }
 
@@ -22866,12 +23115,15 @@ mod tests {
             .find(|spec| spec.adapter == "minimax")
             .unwrap();
         let cmd = cli_update_command(minimax, None).unwrap();
-        assert!(command_arg_strings(&cmd).ends_with(&[
-            "install".to_string(),
-            "-g".to_string(),
-            "@minimax-ai/code@latest".to_string(),
-            "--allow-scripts=@minimax-ai/code,better-sqlite3".to_string(),
-        ]));
+        assert_npm_global_install(
+            &command_arg_strings(&cmd),
+            "@minimax-ai/code",
+            &[
+                "--include=optional",
+                "--foreground-scripts",
+                "--allow-scripts=@minimax-ai/code,better-sqlite3",
+            ],
+        );
     }
 
     #[test]
@@ -22917,6 +23169,12 @@ mod tests {
             command_arg_strings(&cmd),
             vec!["install", "-g", "@openai/codex@latest"]
         );
+        assert!(
+            !command_arg_strings(&cmd)
+                .iter()
+                .any(|arg| arg == "--no-audit"),
+            "bun 全局安装不应带 npm 专用 flag"
+        );
     }
 
     #[cfg(windows)]
@@ -22929,16 +23187,10 @@ mod tests {
         let shim = r"C:\Users\me\AppData\Roaming\npm\codex.cmd";
         assert!(is_npm_global_shim_path(shim));
         let cmd = cli_update_command(codex, Some(shim)).unwrap();
-        assert_eq!(
-            command_arg_strings(&cmd),
-            vec![
-                "/C",
-                "npm.cmd",
-                "install",
-                "-g",
-                "@openai/codex@latest"
-            ]
-        );
+        let args = command_arg_strings(&cmd);
+        assert_eq!(args[0], "/C");
+        assert_eq!(args[1], "npm.cmd");
+        assert_npm_global_install(&args, "@openai/codex", &[]);
     }
 
     #[test]
@@ -23023,16 +23275,10 @@ mod tests {
         let cmd = cli_update_command(gemini, Some("gemini")).unwrap();
         let program = cmd.get_program().to_string_lossy().to_ascii_lowercase();
         assert!(program == "cmd" || program.ends_with("cmd.exe"));
-        assert_eq!(
-            command_arg_strings(&cmd),
-            vec![
-                "/C",
-                "npm.cmd",
-                "install",
-                "-g",
-                "@google/gemini-cli@latest"
-            ]
-        );
+        let args = command_arg_strings(&cmd);
+        assert_eq!(args[0], "/C");
+        assert_eq!(args[1], "npm.cmd");
+        assert_npm_global_install(&args, "@google/gemini-cli", &[]);
     }
 
     #[cfg(windows)]
@@ -23052,6 +23298,12 @@ mod tests {
             command_arg_strings(&cmd),
             vec!["install", "-g", "@google/gemini-cli@latest"]
         );
+        assert!(
+            !command_arg_strings(&cmd)
+                .iter()
+                .any(|arg| arg == "--no-audit"),
+            "bun 全局安装不应带 npm 专用 flag"
+        );
     }
 
     #[cfg(not(windows))]
@@ -23064,7 +23316,37 @@ mod tests {
         let cmd = cli_update_command(gemini, Some("gemini")).unwrap();
         let args = command_arg_strings(&cmd);
         assert!(!args.iter().any(|arg| arg == "/C"));
-        assert_eq!(args, vec!["install", "-g", "@google/gemini-cli@latest"]);
+        assert_npm_global_install(&args, "@google/gemini-cli", &[]);
+    }
+
+    #[test]
+    fn installer_is_npm_recognizes_shim_names() {
+        assert!(installer_is_npm("npm"));
+        assert!(installer_is_npm("npm.cmd"));
+        assert!(installer_is_npm(r"C:\Users\me\AppData\Roaming\npm\npm.cmd"));
+        assert!(!installer_is_npm(r"C:\Users\me\.bun\bin\bun.exe"));
+        assert!(!installer_is_npm("bun"));
+    }
+
+    #[test]
+    fn npm_global_install_sets_noninteractive_env() {
+        let cmd = package_manager_global_install("npm.cmd", "@deepseek-ai/dsh", &[]);
+        let env: Vec<(String, String)> = cmd
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert!(env.iter().any(|(k, v)| k == "CI" && v == "1"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "npm_config_audit" && v == "false"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "npm_config_fund" && v == "false"));
     }
 
     #[test]
@@ -24360,6 +24642,38 @@ requires_openai_auth = true\n";
         assert_eq!(total, serde_json::json!({"input_tokens":180,"output_tokens":10,"total_tokens":190,"cached_input_tokens":40,"cacheCreationInputTokens":8}));
     }
 
+    #[test]
+    fn codex_token_usage_keeps_last_context_and_window_across_turn_completion() {
+        let updated = serde_json::json!({
+            "total": {
+                "inputTokens": 23_208_742,
+                "cachedInputTokens": 22_166_656,
+                "outputTokens": 69_878,
+                "totalTokens": 23_278_620
+            },
+            "last": {
+                "inputTokens": 282_797,
+                "cachedInputTokens": 277_632,
+                "outputTokens": 636,
+                "totalTokens": 283_433
+            },
+            "modelContextWindow": 475_000
+        });
+        let normalized = normalize_codex_token_usage(&updated).expect("normalized");
+        assert_eq!(normalized["inputTokens"], 23_208_742);
+        assert_eq!(normalized["context_input_tokens"], 282_797);
+        assert_eq!(normalized["context_window_tokens"], 475_000);
+
+        let terminal = serde_json::json!({
+            "input_tokens": 23_208_742,
+            "cached_input_tokens": 22_166_656,
+            "output_tokens": 69_878
+        });
+        let merged = merge_codex_turn_usage(Some(&normalized), &terminal);
+        assert_eq!(merged["context_input_tokens"], 282_797);
+        assert_eq!(merged["context_window_tokens"], 475_000);
+    }
+
     #[cfg(windows)]
     fn run_stdio_fixture(mode: &str, adapter: &str, timeout: u64, idle: u64)
         -> (Result<AiCliResult, String>, std::time::Duration, std::path::PathBuf)
@@ -25009,6 +25323,35 @@ requires_openai_auth = true\n";
         assert_eq!(
             claude_result_failure(&with_text).as_deref(),
             Some("rate limited, retry later"),
+        );
+
+        // grok `streaming-messages-json` 的失败 result 用 `errors` 传真实原因；
+        // `result` 为空时必须取它，而不是把 subtype 原样抛给用户。
+        let grok_deadline = serde_json::json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "result": "",
+            "errors": ["The model did not answer within 300s, the headless retry deadline."],
+        });
+        assert_eq!(
+            claude_result_failure(&grok_deadline).as_deref(),
+            Some("The model did not answer within 300s, the headless retry deadline."),
+        );
+
+        let grok_objects = serde_json::json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "errors": [
+                { "message": "upstream refused" },
+                "",
+                "second reason",
+            ],
+        });
+        assert_eq!(
+            claude_result_failure(&grok_objects).as_deref(),
+            Some("upstream refused; second reason"),
         );
     }
 
@@ -26662,6 +27005,7 @@ pub fn run() {
             gemini_account::list_gemini_account_models,
             gemini_account::list_gemini_account_catalog,
             gemini_account::open_gemini_account_login,
+            gemini_account::generate_gemini_account_image,
             grok_account::open_grok_account_login,
             grok_account::grok_account_status,
             grok_account::list_grok_account_models,
@@ -26758,6 +27102,7 @@ pub fn run() {
             floating_browser::floating_browser_eval,
             floating_browser::floating_browser_cdp,
             floating_browser::floating_browser_screenshot,
+            floating_browser::floating_browser_snapshot,
             floating_browser::floating_browser_console,
             floating_browser::floating_browser_bridge_info,
             preview_window::preview_window_open,

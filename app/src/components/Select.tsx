@@ -297,6 +297,25 @@ export default function Select({
     );
   }, [options, query]);
 
+  // 点模型名本身就提交：有二级菜单时取第一项（思考深度的「默认（不指定）」），
+  // 不必先点 › 再选档。› 只负责打开二级菜单。
+  const commitOption = useCallback(
+    (id: string) => {
+      const subs = getSubOptions?.(id) ?? [];
+      if (onSubChange && subs.length > 0) {
+        onSubChange(id, subs[0].id);
+      } else {
+        onChange(id);
+      }
+      setOpen(false);
+    },
+    [getSubOptions, onChange, onSubChange],
+  );
+
+  const openSubmenu = useCallback((id: string, anchor: HTMLElement) => {
+    setSubmenu({ id, anchor });
+  }, []);
+
   return (
     <div
       ref={rootRef}
@@ -308,7 +327,7 @@ export default function Select({
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
         className={cn(
-          'flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors',
+          'flex min-w-0 max-w-full items-center gap-1.5 overflow-hidden rounded-md border px-2 py-1 text-xs transition-colors',
           variant === 'ghost'
             ? open
               ? 'border-transparent bg-border-soft/70 text-fg'
@@ -320,14 +339,14 @@ export default function Select({
         )}
       >
         {icon && <span className="shrink-0 text-fg-faint">{icon}</span>}
-        <span className="min-w-0 flex-1 truncate">{selected?.label}</span>
+        <span className="min-w-[4rem] flex-1 truncate">{selected?.label}</span>
         {showSelectedHint && selected?.hint && (
-          <span className="shrink-0 rounded bg-border-soft px-1 py-0.5 text-[10px] text-fg-faint">
+          <span className="min-w-0 max-w-[6.5rem] truncate rounded bg-border-soft px-1 py-0.5 text-[10px] text-fg-faint">
             {selected.hint}
           </span>
         )}
         {triggerSuffix && (
-          <span className="shrink-0 rounded bg-border-soft px-1 py-0.5 text-[10px] text-fg-faint">
+          <span className="min-w-0 max-w-[7rem] truncate rounded bg-border-soft px-1 py-0.5 text-[10px] text-fg-faint">
             {triggerSuffix}
           </span>
         )}
@@ -371,15 +390,7 @@ export default function Select({
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   const first = filtered[0];
-                  if (first) {
-                    const anchor = rootRef.current?.querySelector<HTMLElement>('[role="option"]');
-                    if (anchor && getSubOptions?.(first.id).length && onSubChange) {
-                      setSubmenu({ id: first.id, anchor });
-                    } else {
-                      onChange(first.id);
-                      setOpen(false);
-                    }
-                  }
+                  if (first) commitOption(first.id);
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
                   setOpen(false);
@@ -476,20 +487,14 @@ export default function Select({
                           aria-haspopup={hasSubmenu ? 'menu' : undefined}
                           aria-expanded={hasSubmenu ? submenu?.id === opt.id : undefined}
                           onMouseEnter={(event) => {
-                            if (hasSubmenu) setSubmenu({ id: opt.id, anchor: event.currentTarget });
+                            if (hasSubmenu) openSubmenu(opt.id, event.currentTarget);
                             else setSubmenu(null);
                           }}
-                          onClick={(event) => {
-                            if (hasSubmenu) setSubmenu({ id: opt.id, anchor: event.currentTarget });
-                            else {
-                              onChange(opt.id);
-                              setOpen(false);
-                            }
-                          }}
+                          onClick={() => commitOption(opt.id)}
                           onKeyDown={(event) => {
                             if (hasSubmenu && event.key === 'ArrowRight') {
                               event.preventDefault();
-                              setSubmenu({ id: opt.id, anchor: event.currentTarget });
+                              openSubmenu(opt.id, event.currentTarget);
                               requestAnimationFrame(() => submenuRef.current?.querySelector<HTMLButtonElement>('button')?.focus());
                             }
                           }}
@@ -515,7 +520,7 @@ export default function Select({
                             {opt.action ? '+' : '●'}
                           </span>
                           <span className="min-w-0 flex-1 truncate">{opt.label}</span>
-                          {opt.hint && (
+                          {opt.hint && !hasSubmenu && (
                             <span className="max-w-[60%] shrink-0 truncate text-[10px] text-fg-faint">
                               {opt.hint}
                             </span>
@@ -525,7 +530,6 @@ export default function Select({
                               {triggerSuffix}
                             </span>
                           )}
-                          {hasSubmenu && <span className="shrink-0 text-fg-faint">›</span>}
                           {pinnable && onTogglePin && (
                             <span
                               role="button"
@@ -564,6 +568,35 @@ export default function Select({
                             </span>
                           )}
                         </button>
+                        {hasSubmenu && (
+                          <button
+                            type="button"
+                            aria-haspopup="menu"
+                            aria-expanded={submenu?.id === opt.id}
+                            aria-label={
+                              isZh
+                                ? `${opt.label} 的${subTitle ?? '思考深度'}`
+                                : `${opt.label} ${subTitle ?? 'thinking'}`
+                            }
+                            title={subTitle}
+                            onMouseEnter={(event) => {
+                              const optionEl = event.currentTarget.parentElement?.querySelector<HTMLElement>('[role="option"]');
+                              openSubmenu(opt.id, optionEl ?? event.currentTarget);
+                            }}
+                            onClick={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              const optionEl = event.currentTarget.parentElement?.querySelector<HTMLElement>('[role="option"]');
+                              openSubmenu(opt.id, optionEl ?? event.currentTarget);
+                            }}
+                            className="flex shrink-0 items-center gap-1 self-stretch px-2 text-[10px] text-fg-faint hover:bg-border-soft hover:text-fg"
+                          >
+                            {opt.hint && (
+                              <span className="max-w-[9rem] truncate">{opt.hint}</span>
+                            )}
+                            <span className="text-xs">›</span>
+                          </button>
+                        )}
                         {showFast && (
                           <button
                             type="button"

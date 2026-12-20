@@ -9,6 +9,12 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
+function submenuTriggerFor(option: HTMLElement) {
+  return option.parentElement?.querySelector<HTMLButtonElement>(
+    'button[aria-haspopup="menu"]:not([role="option"])',
+  );
+}
+
 describe('Select 二级菜单', () => {
   it('按模型展示不同档位，选择时同时提交模型与档位', async () => {
     const container = document.createElement('div');
@@ -23,7 +29,10 @@ describe('Select 二级菜单', () => {
           options={[{ id: 'first', label: '模型一' }, { id: 'second', label: '模型二' }, { id: 'plain', label: '无思考' }]}
           value="first"
           onChange={onChange}
-          getSubOptions={(model) => model === 'plain' ? [] : [{ id: model === 'first' ? 'low' : 'high', label: model === 'first' ? '低' : '高' }]}
+          getSubOptions={(model) => model === 'plain' ? [] : [
+            { id: 'default', label: '默认（不指定）' },
+            { id: model === 'first' ? 'low' : 'high', label: model === 'first' ? '低' : '高' },
+          ]}
           subTitle="思考深度"
           subValue="low"
           onSubChange={onSubChange}
@@ -37,11 +46,12 @@ describe('Select 二级菜单', () => {
       await act(async () => { trigger?.click(); });
       const models = container.querySelectorAll<HTMLButtonElement>('[role="option"]');
       expect(models[0].textContent).toContain('低');
-      await act(async () => { models[0].click(); });
-      expect(document.querySelector('[role="menuitemradio"]')?.getAttribute('aria-checked')).toBe('true');
-      await act(async () => { models[1].click(); });
-      const level = document.querySelector<HTMLButtonElement>('[role="menuitemradio"]');
-      expect(level?.textContent).toContain('高');
+      await act(async () => { submenuTriggerFor(models[0])?.click(); });
+      const checked = document.querySelector('[role="menuitemradio"][aria-checked="true"]');
+      expect(checked?.textContent).toContain('低');
+      await act(async () => { submenuTriggerFor(models[1])?.click(); });
+      const level = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]'))
+        .find((option) => option.textContent?.includes('高'));
       expect(level?.getAttribute('aria-checked')).toBe('false');
       await act(async () => { level?.click(); });
       expect(onSubChange).toHaveBeenCalledWith('second', 'high');
@@ -50,6 +60,45 @@ describe('Select 二级菜单', () => {
       await act(async () => { trigger?.click(); });
       await act(async () => { container.querySelectorAll<HTMLButtonElement>('[role="option"]')[2].click(); });
       expect(onChange).toHaveBeenCalledWith('plain');
+    } finally {
+      await act(async () => { root.unmount(); });
+      container.remove();
+    }
+  });
+
+  it('点击模型名直接采用默认思考深度，不必先选档位', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onChange = vi.fn();
+    const onSubChange = vi.fn();
+    await act(async () => {
+      root.render(
+        <Select
+          title="模型"
+          options={[{ id: 'first', label: '模型一' }, { id: 'second', label: '模型二' }]}
+          value="first"
+          onChange={onChange}
+          getSubOptions={() => [
+            { id: 'default', label: '默认（不指定）' },
+            { id: 'high', label: '高' },
+          ]}
+          subTitle="思考深度"
+          subValue="low"
+          onSubChange={onSubChange}
+        />,
+      );
+    });
+    try {
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('button[title="模型"]')?.click();
+      });
+      const models = container.querySelectorAll<HTMLButtonElement>('[role="option"]');
+      await act(async () => { models[1].click(); });
+      expect(onSubChange).toHaveBeenCalledWith('second', 'default');
+      expect(onChange).not.toHaveBeenCalled();
+      expect(document.querySelector('[role="menu"]')).toBeNull();
+      expect(document.querySelector('[role="listbox"]')).toBeNull();
     } finally {
       await act(async () => { root.unmount(); });
       container.remove();
@@ -85,6 +134,38 @@ describe('Select 二级菜单', () => {
       expect(onFastToggle).toHaveBeenCalledWith('gpt-6.2-sol', true);
       expect(onChange).not.toHaveBeenCalled();
       expect(container.querySelector('[role="listbox"]')).not.toBeNull();
+    } finally {
+      await act(async () => { root.unmount(); });
+      container.remove();
+    }
+  });
+
+  it('触发器优先显示模型名，档位 hint 不挤掉标签也不溢出', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <Select
+          title="模型"
+          options={[{
+            id: 'gemini-4-neon',
+            label: 'Gemini 4 Neon',
+            hint: 'low / medium / high / xhigh',
+          }]}
+          value="gemini-4-neon"
+          onChange={vi.fn()}
+          showSelectedHint={false}
+          triggerSuffix="默认（不指定）"
+        />,
+      );
+    });
+    try {
+      const trigger = container.querySelector<HTMLButtonElement>('button[title="模型"]');
+      expect(trigger?.className).toContain('overflow-hidden');
+      expect(trigger?.textContent).toContain('Gemini 4 Neon');
+      expect(trigger?.textContent).toContain('默认（不指定）');
+      expect(trigger?.textContent).not.toContain('low / medium / high / xhigh');
     } finally {
       await act(async () => { root.unmount(); });
       container.remove();

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Activity } from 'lucide-react';
 import type { Locale } from '@/lib/i18n';
 import { localDayKey, migrateAgentUsageHistory, readActiveAgentUsage, readAgentUsageHistory, recentDayKeys, subscribeAgentUsageHistory, type ActiveAgentUsage, type AgentUsageRecord } from '@/lib/agentUsageHistory';
+import { setBrowserOverlayOpen } from '@/lib/browserOverlay';
 import './AgentUsage.css';
 
 function applicationName(value: string): string {
@@ -23,6 +24,11 @@ export default function AgentUsage({ locale = 'zh-CN' }: { locale?: Locale }) {
   const wrapper = useRef<HTMLDivElement>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout>>();
   const suppressFocusOpen = useRef(false);
+
+  useEffect(() => {
+    setBrowserOverlayOpen('agent-usage', open);
+    return () => setBrowserOverlayOpen('agent-usage', false);
+  }, [open]);
 
   useEffect(() => {
     migrateAgentUsageHistory();

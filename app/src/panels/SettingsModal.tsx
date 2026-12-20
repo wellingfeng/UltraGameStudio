@@ -2885,10 +2885,11 @@ function GlobalRunControls({
         ...fallback,
       ];
       if (
-        selectedDefaultProvider.adapter === 'gemini' &&
-        usesGeminiGoogleAccount(provider)
+        (selectedDefaultProvider.adapter === 'gemini' &&
+          usesGeminiGoogleAccount(provider)) ||
+        (selectedDefaultProvider.adapter === 'grok' && usesGrokAccount(provider))
       ) {
-        // Google 账号渠道：档位后缀变体折叠为基础模型，档位由思考深度选择。
+        // Google 账号 / Grok 账号：档位后缀变体折叠为基础模型，按家族分组。
         return [
           defaultOption,
           ...agyCollapsedModelOptions(flat, providerModelCacheKey(provider)),
@@ -3696,7 +3697,15 @@ const CHANNEL_CARD_TINT = 'var(--channel-card-tint)';
 const CHANNEL_CARD_TINT_FREE = 'var(--channel-card-tint-free)';
 const GEMINI_CLI_INSTALL_GUIDE = 'https://antigravity.google/docs/getting-started?tab=cli#download-and-install';
 
-function GeminiAccountLogin({ locale }: { locale: Locale }) {
+function GeminiAccountLogin({
+  locale,
+  showClaudePreset = true,
+  helpKey = 'settings.models.geminiAccountHelp',
+}: {
+  locale: Locale;
+  showClaudePreset?: boolean;
+  helpKey?: TranslationKey;
+}) {
   const [pending, setPending] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const [status, setStatus] = useState<{ text: string; error?: boolean } | null>(null);
@@ -3708,13 +3717,14 @@ function GeminiAccountLogin({ locale }: { locale: Locale }) {
     try {
       await openGeminiAccountLogin(setProgress);
       setStatus({ text: t(locale, 'settings.models.geminiLoginOpened') });
-      // 登录完成后免手动「获取模型」：尽力刷新一次目录缓存；尚未完成登录时
-      // 静默失败，用户仍可在渠道卡片上手动刷新。
-      void refreshProviderModels({ kind: 'gemini', apiKey: '', baseUrl: '' })
-        .then(() => {
-          window.dispatchEvent(new Event('ugs:model-list-changed'));
-        })
-        .catch(() => undefined);
+      // 编程渠道登录完成后免手动「获取模型」。生图渠道只复用同一登录态，不刷编程模型目录。
+      if (showClaudePreset) {
+        void refreshProviderModels({ kind: 'gemini', apiKey: '', baseUrl: '' })
+          .then(() => {
+            window.dispatchEvent(new Event('ugs:model-list-changed'));
+          })
+          .catch(() => undefined);
+      }
     } catch (err) {
       setStatus({ text: describeError(err), error: true });
     } finally {
@@ -3760,16 +3770,18 @@ function GeminiAccountLogin({ locale }: { locale: Locale }) {
         >
           {buttonLabel}
         </button>
-        <button
-          type="button"
-          onClick={saveClaudePreset}
-          className="rounded border border-border bg-panel px-2 py-1 text-xs text-fg-dim hover:border-accent hover:text-fg"
-        >
-          {t(locale, 'settings.models.geminiClaudePreset')}
-        </button>
+        {showClaudePreset && (
+          <button
+            type="button"
+            onClick={saveClaudePreset}
+            className="rounded border border-border bg-panel px-2 py-1 text-xs text-fg-dim hover:border-accent hover:text-fg"
+          >
+            {t(locale, 'settings.models.geminiClaudePreset')}
+          </button>
+        )}
       </div>
       <p className="text-[11px] leading-relaxed text-fg-faint">
-        {t(locale, 'settings.models.geminiAccountHelp')}
+        {t(locale, helpKey)}
       </p>
       {status && (
         <p role="status" className={cn('text-[11px]', status.error ? 'text-status-error' : 'text-fg-faint')}>
@@ -5973,8 +5985,11 @@ function ImageProviderSettingsRow({
       : '';
   const modelListBaseUrl =
     provider.id === 'cloudflare' ? cloudflareModelListUrl : effectiveBaseUrl;
+  const googleImageAccount = provider.id === 'google-gemini-image' && !keyValue.trim();
   const canRefresh =
-    !!modelListBaseUrl && (!provider.needsKey || keyValue.trim().length > 0);
+    !!modelListBaseUrl &&
+    (!provider.needsKey || keyValue.trim().length > 0) &&
+    !googleImageAccount;
 
   const patchProvider = (
     patch: Partial<{
@@ -6235,6 +6250,15 @@ function ImageProviderSettingsRow({
       </div>
 
       <div className="grid gap-3 lg:grid-cols-2">
+        {provider.id === 'google-gemini-image' && (
+          <div className="lg:col-span-2">
+            <GeminiAccountLogin
+              locale={locale}
+              showClaudePreset={false}
+              helpKey="settings.imageGeneration.geminiAccountHelp"
+            />
+          </div>
+        )}
         {provider.supportsBaseUrl && (
           <label className="block space-y-1">
             <span className="text-[11px] font-medium text-fg-dim">
@@ -6252,7 +6276,10 @@ function ImageProviderSettingsRow({
           </label>
         )}
 
-        {provider.needsKey || provider.id === 'pollinations' || provider.id === 'ai-horde' ? (
+        {provider.needsKey ||
+        provider.id === 'pollinations' ||
+        provider.id === 'ai-horde' ||
+        provider.id === 'google-gemini-image' ? (
           <label className="block space-y-1">
             <span className="text-[11px] font-medium text-fg-dim">
               {provider.keyLabel ?? t(locale, 'settings.models.apiKey')}

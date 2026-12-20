@@ -141,15 +141,23 @@ describe('manual model cache', () => {
 
   it('fetches grok account models through the CLI instead of the remote API', async () => {
     const account = { kind: 'grok' as const, apiKey: '', baseUrl: '' };
-    tauriMocks.listGrokAccountModels.mockResolvedValue(['grok-4.6', 'grok-4.5']);
+    tauriMocks.listGrokAccountModels.mockResolvedValue([
+      'grok-4.7',
+      'claude-opus-5-5',
+      'gpt-6.2-sol',
+    ]);
     tauriMocks.listRemoteModels.mockResolvedValue({ models: ['ignored-model'] });
 
     const result = await refreshProviderModels(account);
 
-    expect(result.models).toEqual(['grok-4.6', 'grok-4.5']);
+    expect(result.models).toEqual(['grok-4.7', 'claude-opus-5-5', 'gpt-6.2-sol']);
     expect(tauriMocks.listRemoteModels).not.toHaveBeenCalled();
     expect(providerModelCacheKey(account)).toBe('provider:grok:account');
-    expect(providerModelOptions(account)).toEqual(['grok-4.6', 'grok-4.5']);
+    expect(providerModelOptions(account)).toEqual([
+      'grok-4.7',
+      'claude-opus-5-5',
+      'gpt-6.2-sol',
+    ]);
   });
 
   it('keeps manual provider models when remote fetch succeeds', async () => {

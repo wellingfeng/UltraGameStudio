@@ -6950,9 +6950,11 @@ ${previousReply.slice(0, 4000)}
     let explicitUsageCachedInputTokens = 0;
     let explicitUsageRealInputTokens = 0;
     let explicitUsageRealCachedInputTokens = 0;
+    let explicitUsageContextInputTokens: number | undefined;
+    let explicitUsageContextWindowTokens: number | undefined;
     const rememberExplicitUsage = (
       report: ModelUsageReport,
-      options: { estimated?: boolean },
+      options: { estimated?: boolean; singleRequest?: boolean },
     ) => {
       const delta = usageTurnFromReport(report, options);
       if (delta.totalTokens <= 0) return;
@@ -6960,6 +6962,12 @@ ${previousReply.slice(0, 4000)}
       explicitUsageOutputTokens += delta.outputTokens;
       explicitUsageTotalTokens += delta.totalTokens;
       explicitUsageCachedInputTokens += delta.cachedInputTokens;
+      if (delta.contextInputTokens && delta.contextInputTokens > 0) {
+        explicitUsageContextInputTokens = delta.contextInputTokens;
+      }
+      if (delta.contextWindowTokens && delta.contextWindowTokens > 0) {
+        explicitUsageContextWindowTokens = delta.contextWindowTokens;
+      }
       if (!delta.estimated) {
         explicitUsageRealInputTokens += delta.inputTokens;
         explicitUsageRealCachedInputTokens += delta.cachedInputTokens;
@@ -6973,6 +6981,12 @@ ${previousReply.slice(0, 4000)}
         outputTokens: explicitUsageOutputTokens,
         totalTokens: explicitUsageTotalTokens,
         cachedInputTokens: explicitUsageCachedInputTokens,
+        ...(explicitUsageContextInputTokens
+          ? { contextInputTokens: explicitUsageContextInputTokens }
+          : {}),
+        ...(explicitUsageContextWindowTokens
+          ? { contextWindowTokens: explicitUsageContextWindowTokens }
+          : {}),
         cachePercent: estimated
           ? 0
           : (Math.min(
@@ -7179,7 +7193,7 @@ ${previousReply.slice(0, 4000)}
         rememberExplicitUsage(
           realUsage ??
             estimateGatewayUsage(request.system, request.userContent, text),
-          { estimated: !realUsage },
+          { estimated: !realUsage, singleRequest: true },
         );
         recordModelCall(gatewaySelection, {
           elapsedMs: Date.now() - startedAt,

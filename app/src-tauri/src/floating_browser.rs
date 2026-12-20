@@ -39,14 +39,6 @@ struct BrowserEvent {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BrowserAgentOpenEvent {
-    browser_id: String,
-    url: String,
-    expanded: bool,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct BrowserIdEvent {
     browser_id: String,
 }
@@ -78,6 +70,14 @@ pub struct ScreenshotResult {
     pub browser_id: String,
     pub path: String,
     pub bytes: usize,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotResult {
+    pub data_url: String,
     pub width: u32,
     pub height: u32,
 }
@@ -131,14 +131,19 @@ pub fn resolve_browser_id(app: &AppHandle, requested: Option<&str>) -> Result<St
         guard.order.retain(|id| {
             browser_label(id)
                 .ok()
-                .and_then(|label| app.get_webview(&label))
-                .is_some()
+                .map(|label| {
+                    app.get_webview(&label).is_some()
+                        || crate::preview_window::has_agent_preview_window(app, id)
+                })
+                .unwrap_or(false)
         });
         if let Some(last) = guard.order.back() {
             return Ok(last.clone());
         }
     }
-    if app.get_webview(&browser_label(DEFAULT_AGENT_BROWSER_ID)?).is_some() {
+    if app.get_webview(&browser_label(DEFAULT_AGENT_BROWSER_ID)?).is_some()
+        || crate::preview_window::has_agent_preview_window(app, DEFAULT_AGENT_BROWSER_ID)
+    {
         return Ok(DEFAULT_AGENT_BROWSER_ID.to_string());
     }
     Err("当前没有已打开的内置浏览器，请先调用 browser open <url>".into())
@@ -552,6 +557,69 @@ fn resolve_screenshot_path(browser_id: &str, out_path: Option<&str>) -> Result<P
     Ok(path)
 }
 
+#[cfg(target_os = "windows")]
+async fn capture_preview_png(browser: &Webview) -> Result<Vec<u8>, String> {
+    use webview2_com::CapturePreviewCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use windows::Win32::System::Com::STREAM_SEEK_SET;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+
+    let (sender, mut receiver) = tauri::async_runtime::channel::<Result<Vec<u8>, String>>(1);
+    browser.with_webview(move |platform| {
+        let fail = sender.clone();
+        let result: Result<(), String> = (|| unsafe {
+            let stream = SHCreateMemStream(None).ok_or_else(|| "无法创建内存流".to_string())?;
+            let stream_for_cb = stream.clone();
+            let core = platform
+                .controller()
+                .CoreWebView2()
+                .map_err(|e| format!("获取 CoreWebView2 失败：{e}"))?;
+            core.CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &CapturePreviewCompletedHandler::create(Box::new(move |status| {
+                    let outcome = status
+                        .map_err(|e| format!("CapturePreview 失败：{e}"))
+                        .and_then(|_| {
+                            stream_for_cb
+                                .Seek(0, STREAM_SEEK_SET, None)
+                                .map_err(|e| format!("重置截图流位置失败：{e}"))?;
+                            let mut out = Vec::new();
+                            let mut chunk = [0u8; 65536];
+                            loop {
+                                let mut read_bytes = 0u32;
+                                let hr = stream_for_cb.Read(
+                                    chunk.as_mut_ptr().cast(),
+                                    chunk.len() as u32,
+                                    Some(&mut read_bytes),
+                                );
+                                if hr.is_err() {
+                                    return Err(format!("读取截图流失败：{hr:?}"));
+                                }
+                                if read_bytes == 0 {
+                                    break;
+                                }
+                                out.extend_from_slice(&chunk[..read_bytes as usize]);
+                            }
+                            Ok(out)
+                        });
+                    let _ = sender.try_send(outcome);
+                    Ok(())
+                })),
+            )
+            .map_err(|e| format!("调用 CapturePreview 失败：{e}"))
+        })();
+        if let Err(error) = result {
+            let _ = fail.try_send(Err(error));
+        }
+    }).map_err(|error| error.to_string())?;
+
+    tokio::time::timeout(std::time::Duration::from_secs(20), receiver.recv())
+        .await
+        .map_err(|_| "内置浏览器截图超时".to_string())?
+        .ok_or("截图通道已关闭")?
+}
+
 pub async fn screenshot_browser(
     app: &AppHandle,
     browser_id: &str,
@@ -561,66 +629,7 @@ pub async fn screenshot_browser(
     let target = resolve_screenshot_path(browser_id, out_path)?;
     #[cfg(target_os = "windows")]
     {
-        use webview2_com::CapturePreviewCompletedHandler;
-        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
-        use windows::Win32::System::Com::STREAM_SEEK_SET;
-        use windows::Win32::UI::Shell::SHCreateMemStream;
-
-        let (sender, mut receiver) = tauri::async_runtime::channel::<Result<Vec<u8>, String>>(1);
-        browser.with_webview(move |platform| {
-            let fail = sender.clone();
-            let result: Result<(), String> = (|| unsafe {
-                let stream = SHCreateMemStream(None).ok_or_else(|| "无法创建内存流".to_string())?;
-                let stream_for_cb = stream.clone();
-                let core = platform
-                    .controller()
-                    .CoreWebView2()
-                    .map_err(|e| format!("获取 CoreWebView2 失败：{e}"))?;
-                core.CapturePreview(
-                    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
-                    &stream,
-                    &CapturePreviewCompletedHandler::create(Box::new(move |status| {
-                        let outcome = status
-                            .map_err(|e| format!("CapturePreview 失败：{e}"))
-                            .and_then(|_| {
-                                stream_for_cb
-                                    .Seek(0, STREAM_SEEK_SET, None)
-                                    .map_err(|e| format!("重置截图流位置失败：{e}"))?;
-                                let mut out = Vec::new();
-                                let mut chunk = [0u8; 65536];
-                                loop {
-                                    let mut read_bytes = 0u32;
-                                    let hr = stream_for_cb.Read(
-                                        chunk.as_mut_ptr().cast(),
-                                        chunk.len() as u32,
-                                        Some(&mut read_bytes),
-                                    );
-                                    if hr.is_err() {
-                                        return Err(format!("读取截图流失败：{hr:?}"));
-                                    }
-                                    if read_bytes == 0 {
-                                        break;
-                                    }
-                                    out.extend_from_slice(&chunk[..read_bytes as usize]);
-                                }
-                                Ok(out)
-                            });
-                        let _ = sender.try_send(outcome);
-                        Ok(())
-                    })),
-                )
-                .map_err(|e| format!("调用 CapturePreview 失败：{e}"))
-            })();
-            if let Err(error) = result {
-                let _ = fail.try_send(Err(error));
-            }
-        }).map_err(|error| error.to_string())?;
-
-        let png_bytes = tokio::time::timeout(std::time::Duration::from_secs(20), receiver.recv())
-            .await
-            .map_err(|_| "内置浏览器截图超时".to_string())?
-            .ok_or("截图通道已关闭")??;
-
+        let png_bytes = capture_preview_png(&browser).await?;
         let (width, height) = image::load_from_memory(&png_bytes)
             .map(|img| (img.width(), img.height()))
             .unwrap_or((0, 0));
@@ -638,6 +647,34 @@ pub async fn screenshot_browser(
     {
         let _ = (browser, target);
         Err("当前平台暂不支持内置浏览器截图".into())
+    }
+}
+
+#[tauri::command]
+pub async fn floating_browser_snapshot(webview: Webview, browser_id: String) -> Result<SnapshotResult, String> {
+    require_main(&webview)?;
+    let browser = webview.app_handle().get_webview(&browser_label(&browser_id)?).ok_or("浏览器尚未打开")?;
+    #[cfg(target_os = "windows")]
+    {
+        use base64::Engine as _;
+        let png_bytes = capture_preview_png(&browser).await?;
+        let image = image::load_from_memory(&png_bytes).map_err(|e| format!("解析浏览器快照失败：{e}"))?;
+        let (width, height) = (image.width(), image.height());
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode_image(&image)
+            .map_err(|e| format!("编码浏览器快照失败：{e}"))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        Ok(SnapshotResult {
+            data_url: format!("data:image/jpeg;base64,{encoded}"),
+            width,
+            height,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = browser;
+        Err("当前平台暂不支持内置浏览器快照".into())
     }
 }
 
@@ -798,36 +835,71 @@ pub async fn open_agent_browser(
     let label = browser_label(&browser_id)?;
     let url_str = parsed.to_string();
 
-    // Always notify the main window so the right-side BrowserPane opens / focuses and binds bounds.
-    app.emit_to(
-        "main",
-        "ugs:browser-agent-open",
-        BrowserAgentOpenEvent {
-            browser_id: browser_id.clone(),
-            url: url_str.clone(),
-            expanded,
+    // Agent-opened previews always use their own detached window so they never share tabs
+    // with (or get covered by) the user's main-window previews.
+    let file_path = local_file_preview_path(&parsed);
+    let is_browser = file_path.is_none();
+    let display_title = file_path
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned());
+    let payload = match file_path {
+        Some(path) => {
+            let basename = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let cwd = path
+                .parent()
+                .map(|parent| parent.to_string_lossy().into_owned());
+            crate::preview_window::DetachedPreviewPayload::File {
+                file_ref: crate::preview_window::DetachedFileRef {
+                    path: path.to_string_lossy().into_owned(),
+                    basename,
+                    line: None,
+                    end_line: None,
+                },
+                cwd,
+                diff_enabled: false,
+                can_open_externally: true,
+            }
+        }
+        None => crate::preview_window::DetachedPreviewPayload::Browser {
+            url: Some(url_str.clone()),
+            title: None,
+            file: None,
+            browser_id: Some(browser_id.clone()),
         },
-    )
-    .map_err(|e| format!("无法通知主窗口打开内置浏览器：{e}"))?;
+    };
+    let preview_window_id = crate::preview_window::open_agent_preview_window(
+        app,
+        &browser_id,
+        display_title.as_deref(),
+        payload,
+    )?;
 
     // If the child webview already exists, navigate immediately as well.
     if let Some(browser) = app.get_webview(&label) {
         register_browser_id(&browser_id);
-        let _ = browser.navigate(parsed);
+        if is_browser {
+            let _ = browser.navigate(parsed);
+        }
     }
 
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms.clamp(500, 15_000));
     let mut ready = false;
-    while tokio::time::Instant::now() < deadline {
-        if let Some(browser) = app.get_webview(&label) {
-            if let Ok(current) = browser.url() {
-                if !current.as_str().is_empty() && current.as_str() != "about:blank" {
-                    ready = true;
-                    break;
+    if is_browser {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms.clamp(500, 15_000));
+        while tokio::time::Instant::now() < deadline {
+            if let Some(browser) = app.get_webview(&label) {
+                if let Ok(current) = browser.url() {
+                    if !current.as_str().is_empty() && current.as_str() != "about:blank" {
+                        ready = true;
+                        break;
+                    }
                 }
             }
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
 
     let current_url = app
@@ -840,6 +912,7 @@ pub async fn open_agent_browser(
         "url": current_url,
         "ready": ready,
         "expanded": expanded,
+        "windowId": preview_window_id,
     }))
 }
 
@@ -849,6 +922,7 @@ pub async fn close_agent_browser(app: &AppHandle, browser_id: &str) -> Result<()
     if let Some(browser) = app.get_webview(&label) {
         browser.close().map_err(|e| e.to_string())?;
     }
+    crate::preview_window::close_agent_preview_window(app, browser_id);
     let _ = app.emit_to(
         "main",
         "ugs:browser-agent-close",
@@ -857,6 +931,24 @@ pub async fn close_agent_browser(app: &AppHandle, browser_id: &str) -> Result<()
         },
     );
     Ok(())
+}
+
+fn local_file_preview_path(url: &Url) -> Option<PathBuf> {
+    if url.scheme() != "file" {
+        return None;
+    }
+    let path = url.to_file_path().ok()?;
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+    if matches!(
+        extension.as_deref(),
+        Some("html" | "htm" | "xhtml" | "shtml" | "hta")
+    ) {
+        return None;
+    }
+    Some(path)
 }
 
 #[tauri::command]
@@ -982,5 +1074,20 @@ mod tests {
         for input in ["https://example.com/", "http://localhost:3000/", "file:///C:/test.html"] {
             assert!(parse_url(input, dev).is_ok(), "{input}");
         }
+    }
+
+    #[test]
+    fn local_files_open_as_detached_file_previews_but_html_stays_browser() {
+        let dev = Some("http://localhost:5173");
+        let markdown = parse_url("file:///C:/docs/note.md", dev).unwrap();
+        assert_eq!(
+            local_file_preview_path(&markdown)
+                .and_then(|path| path.extension().map(|ext| ext.to_string_lossy().into_owned())),
+            Some("md".to_string())
+        );
+        let html = parse_url("file:///C:/docs/page.html", dev).unwrap();
+        assert!(local_file_preview_path(&html).is_none());
+        let web = parse_url("https://example.com/note.md", dev).unwrap();
+        assert!(local_file_preview_path(&web).is_none());
     }
 }

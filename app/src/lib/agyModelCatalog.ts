@@ -3,14 +3,16 @@
  *
  * `agy models` 下发的 id 形如 `claude-opus-5-5-low`、`gemini-4-neon-xhigh`，
  * 即 `基础模型-档位`。同一 Google 账号登录态下 Gemini 与 Claude（及后续开放
- * 的 GPT）模型共用一套协议，本模块只依赖 id 字符串本身做纯解析，供模型
- * 分组、档位折叠与思考深度联动共用；不访问后端，可单测。
+ * 的 GPT）模型共用一套协议。Grok 账号（统一版 CLI 2.x）的订阅目录同样是
+ * `grok-*` / `claude-*` / `gpt-*` / `gemini-*` 混排，复用同一套家族解析。
+ * 本模块只依赖 id 字符串本身做纯解析，供模型分组、档位折叠与思考深度联动
+ * 共用；不访问后端，可单测。
  */
 
 /** `agy` 在模型 id 末尾使用的档位后缀，按强度升序。 */
 export const AGY_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 
-export type AgyModelFamily = 'gemini' | 'claude' | 'gpt' | 'other';
+export type AgyModelFamily = 'grok' | 'gemini' | 'claude' | 'gpt' | 'other';
 
 export interface AgyModelIdParts {
   /** 去掉末尾档位后缀的基础模型 id；无后缀时等于完整 id。 */
@@ -31,26 +33,30 @@ export function splitAgyModelId(id: string): AgyModelIdParts {
   return { base: trimmed, effort: null };
 }
 
-/** 模型 id 所属家族；未来服务端开放 `gpt-*` 时自动归入 GPT 组。 */
+/** 模型 id 所属家族；Grok 订阅与 Google 账号目录共用。 */
 export function agyModelFamily(id: string): AgyModelFamily {
   const lower = id.trim().toLowerCase();
+  if (lower.startsWith('grok') || lower.startsWith('composer')) return 'grok';
   if (lower.startsWith('gemini')) return 'gemini';
   if (lower.startsWith('claude')) return 'claude';
   if (/^(gpt|codex|o\d)/.test(lower)) return 'gpt';
   return 'other';
 }
 
-/** 家族展示顺序：Claude / GPT / Gemini / 其它（编排器等）。 */
+/** 家族展示顺序：Grok / Claude / GPT / Gemini / 其它（编排器等）。 */
 const FAMILY_ORDER: Record<AgyModelFamily, number> = {
-  claude: 0,
-  gpt: 1,
-  gemini: 2,
-  other: 3,
+  grok: 0,
+  claude: 1,
+  gpt: 2,
+  gemini: 3,
+  other: 4,
 };
 
 /** 家族分组的展示名（下拉分组头直接用，不做 i18n：与配额组名一致）。 */
 export function agyFamilyLabel(family: AgyModelFamily): string {
   switch (family) {
+    case 'grok':
+      return 'Grok';
     case 'claude':
       return 'Claude';
     case 'gpt':

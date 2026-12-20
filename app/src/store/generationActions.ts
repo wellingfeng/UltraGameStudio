@@ -1381,6 +1381,7 @@ export function startImageGenerationTurn(
     role: 'assistant',
     text: `⚙ 出图：${providerLabel}${model ? ` · 模型：${model}` : ''}\n① 正在让模型撰写生图提示词…`,
     routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+    generationState: { kind: 'image', startedAt: now },
     createdAt: now + 1,
   };
   const promptUpdate = applyPromptTitle(state, prompt, now);
@@ -1413,6 +1414,7 @@ export function startImageGenerationTurn(
             ...message,
             text: textValue,
             routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+            ...(persist ? { generationState: undefined } : {}),
           }
         : message,
     );
@@ -1677,6 +1679,7 @@ export function startMusicGenerationTurn(
     role: 'assistant',
     text: `⚙ 作曲：${providerLabel}${model ? ` · 模型：${model}` : ''}\n① 正在让模型撰写音乐提示词…`,
     routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+    generationState: { kind: 'music', startedAt: now },
     createdAt: now + 1,
   };
   const promptUpdate = applyPromptTitle(state, prompt, now);
@@ -1709,6 +1712,7 @@ export function startMusicGenerationTurn(
             ...message,
             text: textValue,
             routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+            ...(persist ? { generationState: undefined } : {}),
           }
         : message,
     );
@@ -1924,6 +1928,7 @@ export function startThreeDGenerationTurn(
         : '静态资产，跳过'
     }\n① 正在让模型撰写 3D 提示词…`,
     routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+    generationState: { kind: 'threeD', startedAt: now },
     createdAt: now + 1,
   };
   const promptUpdate = applyPromptTitle(state, prompt, now);
@@ -1956,6 +1961,7 @@ export function startThreeDGenerationTurn(
             ...message,
             text: textValue,
             routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+            ...(persist ? { generationState: undefined } : {}),
           }
         : message,
     );
@@ -2163,6 +2169,7 @@ export function startWorldModelGenerationTurn(
     role: 'assistant',
     text: `⚙ 世界模型：${providerLabel}${model ? ` · 模型：${model}` : ''}\n正在调用世界模型 API…`,
     routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+    generationState: { kind: 'worldModel', startedAt: now },
     createdAt: now + 1,
   };
   const promptUpdate = applyPromptTitle(state, prompt, now);
@@ -2195,6 +2202,7 @@ export function startWorldModelGenerationTurn(
             ...message,
             text: textValue,
             routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+            ...(persist ? { generationState: undefined } : {}),
           }
         : message,
     );
@@ -2376,6 +2384,7 @@ export function startVideoGenerationTurn(
     role: 'assistant',
     text: `⚙ 生视频：${providerLabel}${model ? ` · 模型：${model}` : ''}\n① 正在让模型撰写视频提示词…`,
     routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+    generationState: { kind: 'video', startedAt: now },
     createdAt: now + 1,
   };
   const promptUpdate = applyPromptTitle(state, prompt, now);
@@ -2408,6 +2417,7 @@ export function startVideoGenerationTurn(
             ...message,
             text: textValue,
             routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+            ...(persist ? { generationState: undefined } : {}),
           }
         : message,
     );
@@ -2609,6 +2619,7 @@ export function startAnimationGenerationTurn(
     role: 'assistant',
     text: `⚙ 动画：${providerLabel}${model ? ` · 模型：${model}` : ''}\n① 正在整理动作提示词…`,
     routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+    generationState: { kind: 'animation', startedAt: now },
     createdAt: now + 1,
   };
   const promptUpdate = applyPromptTitle(state, prompt, now);
@@ -2641,6 +2652,7 @@ export function startAnimationGenerationTurn(
             ...message,
             text: textValue,
             routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+            ...(persist ? { generationState: undefined } : {}),
           }
         : message,
     );
@@ -2879,6 +2891,7 @@ export function startSpeechGenerationTurn(
       voice ? ` · 音色：${voice}` : ''
     }\n① 正在让模型撰写配音文案…`,
     routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+    generationState: { kind: 'speech', startedAt: now },
     createdAt: now + 1,
   };
   const promptUpdate = applyPromptTitle(state, prompt, now);
@@ -2911,6 +2924,7 @@ export function startSpeechGenerationTurn(
             ...message,
             text: textValue,
             routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+            ...(persist ? { generationState: undefined } : {}),
           }
         : message,
     );
@@ -3139,6 +3153,7 @@ export function startSpriteGenerationTurn(
     role: 'assistant',
     text: `⚙ Sprite 动画：复用生图渠道 ${providerLabel}${model ? ` · 模型：${model}` : ''}\n① 正在让模型撰写 Sprite 提示词…`,
     routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+    generationState: { kind: 'sprite', startedAt: now },
     createdAt: now + 1,
   };
   const promptUpdate = applyPromptTitle(state, prompt, now);
@@ -3171,6 +3186,7 @@ export function startSpriteGenerationTurn(
             ...message,
             text: textValue,
             routeLabel: model ? `${providerLabel} · ${model}` : providerLabel,
+            ...(persist ? { generationState: undefined } : {}),
           }
         : message,
     );
@@ -3370,6 +3386,7 @@ export function startMeshSearchTurn(
         }\n① ${meshSearchQueryNeedsEnglish(query) ? '正在准备英文搜索词…' : '正在搜索…'}`
       : '🔎 在线模型库搜索\n请在 /mesh-search 后输入要搜索的关键字。',
     routeLabel: '在线模型库',
+    generationState: { kind: 'meshSearch', startedAt: now },
     createdAt: now + 1,
   };
   const promptUpdate = applyPromptTitle(state, query || '在线模型库搜索', now);
@@ -3398,7 +3415,12 @@ export function startMeshSearchTurn(
     if (!aiEditRegistered(ch)) return;
     ch.messages = ch.messages.map((message) =>
       message.id === assistantId
-        ? { ...message, text: textValue, routeLabel: '在线模型库' }
+        ? {
+            ...message,
+            text: textValue,
+            routeLabel: '在线模型库',
+            ...(persist ? { generationState: undefined } : {}),
+          }
         : message,
     );
     aiEditCommitMessages(ch, persist);

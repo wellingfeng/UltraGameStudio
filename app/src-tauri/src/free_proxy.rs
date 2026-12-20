@@ -2506,6 +2506,9 @@ fn run_openai_translation<R: BufRead>(
     let mut text_index: usize = 0;
     let mut tool_blocks: HashMap<i64, ToolAccum> = HashMap::new();
     let mut finish_reason: Option<String> = None;
+    let mut input_tokens: u64 = 0;
+    let mut cache_read_tokens: u64 = 0;
+    let mut cache_creation_tokens: u64 = 0;
     let mut output_tokens: u64 = 0;
     let mut text_char_count: usize = 0;
 
@@ -2530,11 +2533,13 @@ fn run_openai_translation<R: BufRead>(
             Err(_) => continue,
         };
 
-        // usage (some providers send completion_tokens in a trailing chunk).
+        // usage (some providers send token counts in a trailing chunk).
         if let Some(usage) = chunk.get("usage") {
-            if let Some(ct) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
-                output_tokens = ct;
-            }
+            let (inp, out, cr, cc) = openai_usage_to_anthropic(usage);
+            if let Some(v) = inp { input_tokens = v; }
+            if let Some(v) = out { output_tokens = v; }
+            if let Some(v) = cr { cache_read_tokens = v; }
+            if let Some(v) = cc { cache_creation_tokens = v; }
         }
 
         let choice = match chunk
@@ -2709,13 +2714,54 @@ fn run_openai_translation<R: BufRead>(
             "type": "message_delta",
             "delta": { "stop_reason": stop_reason, "stop_sequence": null },
             "usage": {
+                "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 0
+                "cache_creation_input_tokens": cache_creation_tokens,
+                "cache_read_input_tokens": cache_read_tokens
             }
         })
     );
     emit!("message_stop", json!({ "type": "message_stop" }));
+}
+
+/// Convert OpenAI usage counters (where `prompt_tokens` includes cached tokens)
+/// into Anthropic usage counters (where `input_tokens` excludes cache read/write).
+fn openai_usage_to_anthropic(usage: &Value) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let prompt_tokens = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(|v| v.as_u64());
+    let completion_tokens = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(|v| v.as_u64());
+    let cache_read = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens").and_then(|v| v.as_u64()))
+        .or_else(|| usage.get("cached_input_tokens").and_then(|v| v.as_u64()))
+        .or_else(|| usage.get("cache_read_input_tokens").and_then(|v| v.as_u64()))
+        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()));
+    let cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            usage
+                .pointer("/prompt_tokens_details/cache_creation_input_tokens")
+                .and_then(|v| v.as_u64())
+        });
+    let input_tokens = prompt_tokens.map(|p| {
+        let total = usage.get("total_tokens").and_then(|v| v.as_u64());
+        let cache_sum = cache_read.unwrap_or(0).saturating_add(cache_creation.unwrap_or(0));
+        // If upstream already uses Anthropic-style exclusive input_tokens, keep it.
+        if let (Some(out), Some(tot)) = (completion_tokens, total) {
+            if cache_sum > 0 && p.saturating_add(out).saturating_add(cache_sum) == tot {
+                return p;
+            }
+        }
+        p.saturating_sub(cache_sum)
+    });
+    (input_tokens, completion_tokens, cache_read, cache_creation)
 }
 
 fn run_openai_json_translation(
@@ -2859,9 +2905,11 @@ fn run_openai_json_translation(
         }
     }
 
-    let output_tokens = body
-        .pointer("/usage/completion_tokens")
-        .and_then(|v| v.as_u64())
+    let (input_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens) = body
+        .get("usage")
+        .map(openai_usage_to_anthropic)
+        .unwrap_or((None, None, None, None));
+    let output_tokens = completion_tokens
         .filter(|v| *v > 0)
         .unwrap_or_else(|| (text_char_count / 4) as u64 + (tool_count as u64 * 8));
     let stop_reason = if tool_count > 0 && finish_reason.is_none() {
@@ -2875,9 +2923,10 @@ fn run_openai_json_translation(
             "type": "message_delta",
             "delta": { "stop_reason": stop_reason, "stop_sequence": null },
             "usage": {
+                "input_tokens": input_tokens.unwrap_or(0),
                 "output_tokens": output_tokens,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 0
+                "cache_creation_input_tokens": cache_creation_tokens.unwrap_or(0),
+                "cache_read_input_tokens": cache_read_tokens.unwrap_or(0)
             }
         })
     );
@@ -3599,5 +3648,17 @@ mod tests {
         let usage = &first(&events, "message_start")["message"]["usage"];
         assert_eq!(usage["cache_creation_input_tokens"], 0);
         assert_eq!(usage["cache_read_input_tokens"], 0);
+    }
+
+    #[test]
+    fn sse_message_delta_forwards_openai_prompt_and_cached_tokens() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":25,\"total_tokens\":1025,\"prompt_tokens_details\":{\"cached_tokens\":800}}}\n\
+                   data: [DONE]\n";
+        let events = collect(sse, "claude-x");
+        let usage = &first(&events, "message_delta")["usage"];
+        assert_eq!(usage["input_tokens"], 200);
+        assert_eq!(usage["output_tokens"], 25);
+        assert_eq!(usage["cache_read_input_tokens"], 800);
+        assert_eq!(usage["cache_creation_input_tokens"], 0);
     }
 }

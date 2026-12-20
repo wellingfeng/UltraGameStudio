@@ -111,6 +111,7 @@ describe('StatusBar', () => {
         outputTokens: 1_000,
         totalTokens: 81_000,
         cacheReadInputTokens: 40_000,
+        contextInputTokens: 80_000,
       },
       {
         estimated: false,
@@ -128,7 +129,7 @@ describe('StatusBar', () => {
     }
   });
 
-  it('does not let over-window measured usage replace the current context estimate', async () => {
+  it('does not let cumulative multi-step CLI totals replace context when single-step input is missing', async () => {
     resetStatusState([
       {
         id: 'u1',
@@ -164,7 +165,53 @@ describe('StatusBar', () => {
       );
       expect(contextItem?.textContent).not.toContain('614%');
       expect(contextItem?.textContent).not.toContain('100%+');
-      expect(contextItem?.getAttribute('title')).toContain('不扣缓存');
+      expect(contextItem?.getAttribute('title')).toContain('估算');
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  it('uses single-step contextInputTokens and model-reported window even when cumulative tokens are multi-million', async () => {
+    resetStatusState([
+      {
+        id: 'u1',
+        role: 'user',
+        text: '短问题',
+        createdAt: 1,
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        text: '短回答',
+        createdAt: 2,
+      },
+    ]);
+    recordModelUsageForRoute(
+      { providerName: 'Codex', model: 'gpt-5.6-sol' },
+      {
+        inputTokens: 5_180_000,
+        outputTokens: 20_000,
+        totalTokens: 5_200_000,
+        cacheReadInputTokens: 5_024_600,
+        contextInputTokens: 210_000,
+        contextWindowTokens: 256_000,
+      },
+      {
+        estimated: false,
+        context: { workspaceId: 'w_status', sessionId: 's_status' },
+      },
+    );
+
+    const view = await renderStatusBar();
+    try {
+      expect(view.container.textContent).toContain('缓存97%');
+      expect(view.container.textContent).toContain('tokens5.2M');
+      expect(view.container.textContent).toContain('上下文82%');
+      const contextItem = view.container.querySelector(
+        '[title^="上下文用量"]',
+      );
+      expect(contextItem?.getAttribute('title')).toContain('实测');
+      expect(contextItem?.getAttribute('title')).toContain('模型上报窗口');
     } finally {
       await view.cleanup();
     }

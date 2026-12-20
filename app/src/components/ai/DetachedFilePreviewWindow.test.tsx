@@ -342,4 +342,33 @@ describe('DetachedFilePreviewWindow multi-tab docking', () => {
     });
     expect(chatSection?.hidden).toBe(true);
   });
+
+  it('passes payload browserId to the embedded browser pane for agent-opened previews', async () => {
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'preview_window_get_state') {
+        return makeState(
+          [
+            {
+              tabId: 't9',
+              title: '测试网页',
+              payload: {
+                kind: 'browser',
+                url: 'https://example.com/',
+                title: '测试网页',
+                browserId: 'agent-test',
+              },
+            },
+          ],
+          't9',
+        );
+      }
+      return undefined;
+    });
+
+    await act(async () => {
+      root.render(<DetachedFilePreviewWindow id="p1" />);
+    });
+
+    expect(host.querySelector('[data-testid="browser-agent-test"]')).not.toBeNull();
+  });
 });

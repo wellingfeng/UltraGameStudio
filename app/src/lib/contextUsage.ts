@@ -119,6 +119,7 @@ export function estimateContextUsage({
   model,
   simpleChatMode,
   simpleChatMessageLimit,
+  limitTokensOverride,
 }: {
   messages: Message[];
   draft: string;
@@ -126,6 +127,7 @@ export function estimateContextUsage({
   model?: string | null;
   simpleChatMode: boolean;
   simpleChatMessageLimit?: number;
+  limitTokensOverride?: number;
 }): ContextUsageEstimate {
   const contextMessages = contextMessagesForEstimate(
     messages,
@@ -144,7 +146,10 @@ export function estimateContextUsage({
   const turnOverheadTokens = contextMessages.length * 4 + (nextInput ? 4 : 0);
   const usedTokens =
     estimateTokenCount(contextText) + systemAndFramingTokens + turnOverheadTokens;
-  const limitTokens = contextLimitForModel(adapter, model);
+  const limitTokens =
+    limitTokensOverride && Number.isFinite(limitTokensOverride) && limitTokensOverride > 0
+      ? Math.round(limitTokensOverride)
+      : contextLimitForModel(adapter, model);
   const percent = limitTokens > 0 ? (usedTokens / limitTokens) * 100 : 0;
 
   return {

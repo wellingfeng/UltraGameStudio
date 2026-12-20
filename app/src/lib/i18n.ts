@@ -1337,6 +1337,8 @@ const UI_FULL = {
     'settings.imageGeneration.categoryFreeCredit': '免费额度',
     'settings.imageGeneration.categoryCommercial': '商用',
     'settings.imageGeneration.noKeyRequired': '无需 Key',
+    'settings.imageGeneration.geminiAccountHelp':
+      'API 密钥留空时使用与编程渠道相同的 Google 账号登录态。点「登录 Google 账号」完成授权后即可生图；填写 Key 则走 Gemini API。',
     'settings.imageGeneration.comfyGraphSupported': '支持 ComfyUI 节点图',
     'settings.imageGeneration.comfyGraphUnsupported': '不支持 ComfyUI 节点图',
     'settings.imageGeneration.comfyGraphSupportedHint':
@@ -1644,7 +1646,7 @@ const UI_FULL = {
     'settings.models.grokLoginRefresh': '刷新状态',
     'settings.models.grokAccountSignedIn': '已登录 {email}',
     'settings.models.grokAccountHelp':
-      'API key 留空时走本机 grok 登录（Grok 订阅额度）。统一版 CLI（2.x）登录后，模型列表会带上订阅里的 Claude、GPT、Gemini，按预付费额度计费。桌面版 Grok Build 的登录不会自动带到 CLI，需要在这里再授权一次。',
+      'API key 留空时走本机 grok 登录（Grok 订阅额度）。Claude / Codex（GPT）/ Gemini 只出现在统一版 CLI 2.x 的模型列表里，按预付费额度计费；1.0.x 的 grok models 只有 grok-4.*。在「本机 CLI 运行时」更新 Grok 会切到 unified 通道。桌面版 Grok Build 的登录不会自动带到 CLI，需要在这里再授权一次。',
     'settings.models.minimaxLogin': '本机 mcode 登录',
     'settings.models.minimaxHelp':
       '密钥留空时用本机 mcode login 的登录态。模型填 provider/model，例如 minimax/MiniMax-M3；留空则用 CLI 自己的默认模型。',
@@ -3091,6 +3093,8 @@ const UI_FULL = {
     'settings.imageGeneration.categoryFreeCredit': 'Free credit',
     'settings.imageGeneration.categoryCommercial': 'Commercial',
     'settings.imageGeneration.noKeyRequired': 'No key',
+    'settings.imageGeneration.geminiAccountHelp':
+      'Leave the API key blank to reuse the same Google account as the programming channel. Sign in, then generate images; a filled key uses the Gemini API instead.',
     'settings.imageGeneration.comfyGraphSupported': 'ComfyUI graph',
     'settings.imageGeneration.comfyGraphUnsupported': 'No ComfyUI graph',
     'settings.imageGeneration.comfyGraphSupportedHint':
@@ -3399,7 +3403,7 @@ const UI_FULL = {
     'settings.models.grokLoginRefresh': 'Refresh status',
     'settings.models.grokAccountSignedIn': 'Signed in as {email}',
     'settings.models.grokAccountHelp':
-      'Leave the API key blank to use the local grok login (Grok subscription quota). After the unified CLI (2.x) is signed in, the model list includes the subscription Claude, GPT, and Gemini models, billed from prepaid credit. The Grok Build desktop login is not shared with the CLI; authorize here once.',
+      'Leave the API key blank to use the local grok login (Grok subscription quota). Claude / Codex (GPT) / Gemini only appear in the unified CLI 2.x model list, billed from prepaid credit; grok models on 1.0.x is grok-4.* only. Updating Grok in Local CLI runtime switches to the unified channel. The Grok Build desktop login is not shared with the CLI; authorize here once.',
     'settings.models.statusUnavailable': 'Unavailable',
     'settings.models.runtimeMode': 'Runtime mode',
     'settings.models.runtimeModeDirect': 'Direct API',

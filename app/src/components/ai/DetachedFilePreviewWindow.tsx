@@ -692,7 +692,7 @@ export default function DetachedFilePreviewWindow({ id }: { id: string }) {
                 hidden={!isActive}
               >
                 <BrowserPane
-                  browserId={`detached-${id}-${tab.tabId}`}
+                  browserId={tab.payload.browserId || `detached-${id}-${tab.tabId}`}
                   expanded
                   visible={isActive}
                   file={tab.payload.file}

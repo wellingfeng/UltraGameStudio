@@ -744,7 +744,7 @@ export interface ProviderUsageEntry {
   fetchedAt: number;
 }
 
-/** Probe official provider quotas (Claude Code / Codex / Gemini / DeepSeek); relays are excluded. */
+/** Probe official provider quotas (Claude Code / Codex / Gemini / Grok / DeepSeek); relays are excluded. */
 export async function fetchProviderUsage(
   channels: ProviderUsageChannelInput[],
   geminiGoogleAccount: boolean,
@@ -1387,6 +1387,21 @@ export async function generateCloudflareImage(
   return invoke<string>('generate_cloudflare_image', {
     accountId: request.accountId,
     apiKey: request.apiKey,
+    model: request.model,
+    prompt: request.prompt,
+  });
+}
+
+/** Generate an image with the signed-in Google / Antigravity account (no API key). */
+export async function generateGeminiAccountImage(request: {
+  model: string;
+  prompt: string;
+}): Promise<string> {
+  if (!tauriAvailable()) {
+    throw new Error('NO_BACKEND');
+  }
+  const invoke = await getInvoke();
+  return invoke<string>('generate_gemini_account_image', {
     model: request.model,
     prompt: request.prompt,
   });

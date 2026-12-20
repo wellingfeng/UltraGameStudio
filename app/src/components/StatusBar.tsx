@@ -109,23 +109,36 @@ function estimateSnapshotFromMessages(messages: Message[]): UsageMeterSnapshot {
   return rebuildSnapshotFromTurns(turns);
 }
 
-function latestMessageInputTokens(messages: Message[]): number {
+function latestMeasuredContext(messages: Message[]): {
+  contextInputTokens: number;
+  contextWindowTokens?: number;
+} {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const usage = messages[index]?.usage;
-    if (usage && usage.inputTokens > 0) return usage.inputTokens;
+    if (usage?.contextInputTokens && usage.contextInputTokens > 0) {
+      return {
+        contextInputTokens: usage.contextInputTokens,
+        contextWindowTokens: usage.contextWindowTokens,
+      };
+    }
   }
-  return 0;
+  return { contextInputTokens: 0 };
 }
 
 function contextUsageWithMeasuredInput(
   estimate: ContextUsageEstimate,
   measuredInputTokens: number,
+  isSingleStepContext: boolean,
 ): ContextUsageEstimate {
   const measured = Math.max(0, Math.round(measuredInputTokens));
-  if (measured <= estimate.usedTokens) return estimate;
-  // CLI usage can be cumulative across helper/model sub-calls. Do not let an
-  // over-window measurement replace the current-request window estimate.
-  if (estimate.limitTokens > 0 && measured > estimate.limitTokens) return estimate;
+  if (measured <= 0) return estimate;
+  // When we have a true single-step `contextInputTokens` measurement, trust
+  // it even if it exceeds the window (render `100%+` with raw % in tooltip)
+  // instead of silently falling back to a 1% visible-text estimate.
+  if (!isSingleStepContext) {
+    if (measured <= estimate.usedTokens) return estimate;
+    if (estimate.limitTokens > 0 && measured > estimate.limitTokens) return estimate;
+  }
   const percent =
     estimate.limitTokens > 0 ? (measured / estimate.limitTokens) * 100 : 0;
   return {
@@ -298,6 +311,15 @@ export default function StatusBar() {
       );
     });
   }, [contextUsageKey, simpleChatMode]);
+  const latestMessageContext = useMemo(
+    () => latestMeasuredContext(messages),
+    [messages],
+  );
+  const measuredContextInputTokens =
+    usage.lastCall.contextInputTokens ?? latestMessageContext.contextInputTokens;
+  const measuredContextWindowTokens =
+    usage.lastCall.contextWindowTokens ?? latestMessageContext.contextWindowTokens;
+  const hasMeasuredSingleStepContext = measuredContextInputTokens > 0;
   // Mirror the AI-input estimate so the status bar shows the same context
   // budget percentage the composer used to render as a circular dial.
   const contextUsageEstimate = useMemo(
@@ -309,6 +331,7 @@ export default function StatusBar() {
         model: route.model ?? composerModel,
         simpleChatMode,
         simpleChatMessageLimit: effectiveContextMessageLimit,
+        limitTokensOverride: measuredContextWindowTokens,
       }),
     [
       messages,
@@ -318,19 +341,21 @@ export default function StatusBar() {
       composerModel,
       simpleChatMode,
       effectiveContextMessageLimit,
+      measuredContextWindowTokens,
     ],
-  );
-  const measuredContextInputTokens = Math.max(
-    usage.lastCall.inputTokens,
-    latestMessageInputTokens(messages),
   );
   const contextUsage = useMemo(
     () =>
       contextUsageWithMeasuredInput(
         contextUsageEstimate,
         measuredContextInputTokens,
+        hasMeasuredSingleStepContext,
       ),
-    [contextUsageEstimate, measuredContextInputTokens],
+    [
+      contextUsageEstimate,
+      measuredContextInputTokens,
+      hasMeasuredSingleStepContext,
+    ],
   );
 
   const host = displayHost(route, t(locale, 'statusBar.model'));
@@ -348,8 +373,23 @@ export default function StatusBar() {
         ? `；原始比例 ${formatRawPercent(contextUsage.percent)}`
         : `; raw ${formatRawPercent(contextUsage.percent)}`
       : '';
-  const contextUsageTitle =
-    locale === 'zh-CN'
+  const contextUsageTitle = hasMeasuredSingleStepContext
+    ? locale === 'zh-CN'
+      ? `上下文用量（实测）：最近一次请求输入 ${formatCompactTokenCount(
+          contextUsage.usedTokens,
+        )} / ${formatCompactTokenCount(
+          contextUsage.limitTokens,
+        )} tokens${
+          measuredContextWindowTokens ? '（模型上报窗口）' : ''
+        }；不扣缓存，不代表累计计费${contextRawPercent}`
+      : `Context usage (measured): ${formatCompactTokenCount(
+          contextUsage.usedTokens,
+        )} / ${formatCompactTokenCount(
+          contextUsage.limitTokens,
+        )} tokens on latest request${
+          measuredContextWindowTokens ? ' (reported window)' : ''
+        }; cache is not deducted and billing differs${contextRawPercent}`
+    : locale === 'zh-CN'
       ? `上下文用量（估算）：已使用 ${formatCompactTokenCount(
           contextUsage.usedTokens,
         )} / ${formatCompactTokenCount(

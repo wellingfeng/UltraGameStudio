@@ -1,0 +1,147 @@
+/* Ask Gemini inspired RGB chromatic dot-matrix wave card for active asset generation. */
+
+.ugs-gen-wave {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 22px;
+  background: #101114;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  isolation: isolate;
+}
+
+.ugs-gen-wave--image,
+.ugs-gen-wave--threeD,
+.ugs-gen-wave--meshSearch {
+  max-width: 300px;
+  aspect-ratio: 1 / 1;
+}
+
+.ugs-gen-wave--video,
+.ugs-gen-wave--worldModel {
+  max-width: 380px;
+  aspect-ratio: 16 / 9;
+}
+
+.ugs-gen-wave--sprite,
+.ugs-gen-wave--animation {
+  max-width: 320px;
+  aspect-ratio: 4 / 3;
+}
+
+.ugs-gen-wave--music,
+.ugs-gen-wave--speech {
+  max-width: 360px;
+  height: 92px;
+  border-radius: 18px;
+}
+
+.ugs-gen-wave__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Soft feathered dark vignette that dissolves dots smoothly into the rounded frame. */
+.ugs-gen-wave__vignette {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow:
+    inset 0 0 38px 18px rgba(10, 11, 14, 0.92),
+    inset 0 0 14px 4px rgba(10, 11, 14, 0.72);
+  background: radial-gradient(
+    ellipse 86% 86% at 50% 50%,
+    rgba(10, 11, 14, 0) 56%,
+    rgba(10, 11, 14, 0.42) 84%,
+    rgba(10, 11, 14, 0.88) 100%
+  );
+}
+
+/* Pure-CSS fallback pattern when canvas 2D context is unavailable (e.g. jsdom). */
+.ugs-gen-wave__fallback {
+  position: absolute;
+  inset: 0;
+  background-color: #101114;
+  background-image:
+    radial-gradient(circle at 2px 2px, rgba(255, 92, 98, 0.55) 1.2px, transparent 1.6px),
+    radial-gradient(circle at 6px 5px, rgba(74, 226, 138, 0.55) 1.2px, transparent 1.6px),
+    radial-gradient(circle at 4px 8px, rgba(108, 128, 255, 0.55) 1.2px, transparent 1.6px);
+  background-size: 9px 9px;
+  opacity: 0.7;
+  animation: ugs-gen-wave-fallback-pulse 3.6s ease-in-out infinite;
+}
+
+@keyframes ugs-gen-wave-fallback-pulse {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.ugs-gen-wave__badge {
+  position: absolute;
+  left: 14px;
+  bottom: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: calc(100% - 28px);
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(14, 15, 19, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: rgba(244, 245, 248, 0.92);
+  font-size: 11.5px;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+}
+
+.ugs-gen-wave__dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #ff6b6b 0%, #5ce69a 50%, #7388ff 100%);
+  box-shadow: 0 0 8px rgba(115, 136, 255, 0.85);
+  animation: ugs-gen-wave-dot-pulse 1.8s ease-in-out infinite;
+}
+
+.ugs-gen-wave__label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ugs-gen-wave__elapsed {
+  color: rgba(214, 218, 228, 0.66);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+@keyframes ugs-gen-wave-dot-pulse {
+  0%, 100% {
+    transform: scale(0.85);
+    opacity: 0.7;
+  }
+  50% {
+    transform: scale(1.15);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ugs-gen-wave__fallback,
+  .ugs-gen-wave__dot {
+    animation: none;
+  }
+}

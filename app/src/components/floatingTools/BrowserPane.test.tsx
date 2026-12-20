@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import BrowserPane, { browserAddress } from './BrowserPane';
 import { FilePreviewTabs, MainFilePreview } from '@/components/ai/FilePreviewTabs';
 import { useFilePreviewTabs } from '@/store/filePreviewTabs';
+import { resetBrowserOverlaysForTests, setBrowserOverlayOpen } from '@/lib/browserOverlay';
 
-const mocks = vi.hoisted(() => ({ invoke: vi.fn(async (_command: string, _args?: unknown): Promise<unknown> => undefined), openExternal: vi.fn(async () => undefined), listeners: new Map<string, Set<(event: { payload: { browserId: string; url?: string; title?: string } }) => void>>() }));
+const mocks = vi.hoisted(() => ({ invoke: vi.fn(async (_command: string, _args?: unknown): Promise<unknown> => { void _command; void _args; return undefined; }), openExternal: vi.fn(async () => undefined), listeners: new Map<string, Set<(event: { payload: { browserId: string; url?: string; title?: string } }) => void>>() }));
 vi.mock('@/components/ai/FilePreviewDrawer', () => ({ default: () => null }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: async (name: string, callback: (event: { payload: { browserId: string; url?: string; title?: string } }) => void) => {
@@ -33,7 +34,8 @@ describe('浏览器面板操作', () => {
   beforeEach(async () => {
     localStorage.removeItem('ultragamestudio.previewChatWidth.v1');
     mocks.invoke.mockReset(); mocks.openExternal.mockClear(); mocks.listeners.clear();
-    mocks.invoke.mockImplementation(async (command) => command === 'temporary_chat_models' ? [] : command === 'floating_browser_page_context' ? { url: 'https://example.com/path', title: '测试网页', text: '测试正文' } : undefined);
+    mocks.invoke.mockImplementation(async (command) => command === 'temporary_chat_models' ? [] : command === 'floating_browser_page_context' ? { url: 'https://example.com/path', title: '测试网页', text: '测试正文' } : command === 'floating_browser_snapshot' ? { dataUrl: 'data:image/png;base64,AAA', width: 10, height: 10 } : undefined);
+    resetBrowserOverlaysForTests();
     useFilePreviewTabs.setState(useFilePreviewTabs.getInitialState());
     resizeCallbacks = new Map();
     vi.stubGlobal('ResizeObserver', class {
@@ -52,7 +54,7 @@ describe('浏览器面板操作', () => {
     }
     await act(async () => root.render(<Harness />));
   });
-  afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); localStorage.removeItem('ultragamestudio.previewChatWidth.v1'); });
+  afterEach(async () => { resetBrowserOverlaysForTests(); await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); localStorage.removeItem('ultragamestudio.previewChatWidth.v1'); });
   const click = async (label: string) => { await act(async () => host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click()); };
   const location = async (url: string, browserId = 'first-1') => { await act(async () => {
     mocks.listeners.get('ugs:browser-location')?.forEach((callback) => callback({ payload: { browserId, url } }));
@@ -184,6 +186,24 @@ describe('浏览器面板操作', () => {
     expect(mocks.invoke).toHaveBeenLastCalledWith('floating_browser_visibility', { browserId: 'first-1', visible: true });
     expect(host.querySelector<HTMLInputElement>('[aria-label="浏览器地址"]')?.value).toBe('https://example.com/path');
     expect(mocks.invoke).not.toHaveBeenCalledWith('floating_browser_close', { browserId: 'first-1' });
+  });
+
+  it('标题栏浮窗打开时用快照替代原生浏览器，关闭后恢复原生视图', async () => {
+    const viewport = host.querySelector<HTMLElement>('.ugs-browser-viewport')!;
+    vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue({ x: 20, y: 30, width: 800, height: 600 } as DOMRect);
+    await location('https://example.com/path');
+    mocks.invoke.mockClear();
+    await act(async () => setBrowserOverlayOpen('provider-usage', true));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(mocks.invoke).toHaveBeenCalledWith('floating_browser_snapshot', { browserId: 'first-1' });
+    expect(mocks.invoke).toHaveBeenCalledWith('floating_browser_visibility', { browserId: 'first-1', visible: false });
+    const snapshot = host.querySelector<HTMLImageElement>('.ugs-browser-snapshot')!;
+    expect(snapshot.src).toBe('data:image/png;base64,AAA');
+    mocks.invoke.mockClear();
+    await act(async () => setBrowserOverlayOpen('provider-usage', false));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(host.querySelector('.ugs-browser-snapshot')).toBeNull();
+    expect(mocks.invoke).toHaveBeenLastCalledWith('floating_browser_visibility', { browserId: 'first-1', visible: true });
   });
 
   it('不同浏览器的页面事件、操作和网页内容相互隔离', async () => {

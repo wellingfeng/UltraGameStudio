@@ -157,6 +157,13 @@ export interface Message {
    */
   followUpSuggestions?: FollowUpSuggestions;
   /**
+   * Present while a non-coding asset generation turn (`/image`, `/video`,
+   * `/mesh`, `/sprite`, `/anim`, `/worldModel`, `/music`, `/speech`, etc.) is
+   * actively running. Drives the Ask Gemini-style RGB dot-matrix wave card
+   * above the live status text; cleared when the turn finishes or fails.
+   */
+  generationState?: MessageGenerationState;
+  /**
    * Per-turn token usage for an assistant message: the snapshot delta across the
    * turn that produced it (a turn may issue several model sub-calls). Persisted
    * with the message so the chat history keeps the numbers after reload. Absent
@@ -183,6 +190,23 @@ export interface Message {
   interjectedReplyId?: string;
 }
 
+export type MessageGenerationKind =
+  | 'image'
+  | 'video'
+  | 'threeD'
+  | 'sprite'
+  | 'animation'
+  | 'worldModel'
+  | 'music'
+  | 'speech'
+  | 'meshSearch';
+
+export interface MessageGenerationState {
+  kind: MessageGenerationKind;
+  phase?: string;
+  startedAt: number;
+}
+
 /**
  * Token usage attached to a single assistant message. `cachePercent` is only
  * meaningful when `estimated` is false (a real, server-reported turn).
@@ -192,6 +216,10 @@ export interface MessageUsage {
   outputTokens: number;
   totalTokens: number;
   cachedInputTokens: number;
+  /** Latest single-request input token count (inclusive of cache), for context %. */
+  contextInputTokens?: number;
+  /** Provider-reported model context window size in tokens, when available. */
+  contextWindowTokens?: number;
   cachePercent: number;
   estimated: boolean;
 }
