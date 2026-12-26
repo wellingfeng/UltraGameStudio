@@ -293,7 +293,7 @@ mod tests {
         }
         let slots_before = WRITERS.load(Ordering::SeqCst);
         let mut child = BlockedPipeFixture(
-            Command::new("C:/Program Files/nodejs/node.exe")
+            crate::new_spawn_command("node")
                 .creation_flags(0x08000000)
                 .args(["-e", "setTimeout(()=>{},5000)"])
                 .stdin(Stdio::piped())
@@ -381,7 +381,7 @@ mod tests {
         drop(first);
         assert!(budget.reserve(3).is_ok());
     }
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     #[cfg(windows)]
     struct BlockedPipeFixture(std::process::Child);
@@ -429,7 +429,7 @@ mod tests {
     fn cleanup_spawn_failure_prevents_any_writer_thread_from_starting() {
         use std::os::windows::process::CommandExt;
         let mut child = BlockedPipeFixture(
-            Command::new("C:/Program Files/nodejs/node.exe")
+            crate::new_spawn_command("node")
                 .creation_flags(0x08000000)
                 .args(["-e", "setTimeout(()=>{},5000)"])
                 .stdin(Stdio::piped())
@@ -474,7 +474,7 @@ mod tests {
     fn close_receipt_stays_pending_until_the_actual_writer_is_joined() {
         use std::os::windows::process::CommandExt;
         let mut child = BlockedPipeFixture(
-            Command::new("C:/Program Files/nodejs/node.exe")
+            crate::new_spawn_command("node")
                 .creation_flags(0x08000000)
                 .args(["-e", "setTimeout(()=>{},5000)"])
                 .stdin(Stdio::piped())
@@ -576,7 +576,7 @@ mod tests {
     fn close_at_real_pipe_write_barrier(short_first_write: bool) {
         use std::os::windows::process::CommandExt;
         let mut child = BlockedPipeFixture(
-            Command::new("C:/Program Files/nodejs/node.exe")
+            crate::new_spawn_command("node")
                 .creation_flags(0x08000000)
                 .args(["-e", "setTimeout(()=>{},10000)"])
                 .stdin(Stdio::piped())
@@ -711,7 +711,7 @@ mod tests {
 
     #[test]
     fn backpressured_real_pipe_returns_by_deadline() {
-        let mut command = Command::new("C:/Program Files/nodejs/node.exe");
+        let mut command = crate::new_spawn_command("node");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

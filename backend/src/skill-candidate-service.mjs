@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
-import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /** Candidate-only host CAS. Model calls must finish before entering this host. */
 export function createSkillCandidateService({ dir, namespace } = {}) {
@@ -14,9 +14,12 @@ export function createSkillCandidateService({ dir, namespace } = {}) {
   const path = join(directory, name);
   const lock = `${path}.lock`;
   async function safe(target) {
-    let current = parse(target).root;
-    for (const segment of relative(current, target).split(/[\\/]/).filter(Boolean)) {
-      current = join(current, segment);
+    const base = resolve(dir);
+    const rel = relative(base, resolve(target));
+    if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('SKILL_CANDIDATE_UNSAFE_PATH');
+    let current = base;
+    for (const segment of [null, ...rel.split(sep).filter(Boolean)]) {
+      if (segment) current = join(current, segment);
       try { if ((await lstat(current)).isSymbolicLink()) throw new Error('SKILL_CANDIDATE_UNSAFE_PATH'); }
       catch (error) { if (error.code === 'ENOENT') return; throw error; }
     }

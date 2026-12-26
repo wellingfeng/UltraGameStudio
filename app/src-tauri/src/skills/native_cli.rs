@@ -276,9 +276,9 @@ fn direct_verification(name: &str, command: &str) -> bool {
     };
     match words.as_slice() {
         ["npm" | "pnpm" | "yarn", "run", script, ..] => check_script(script),
+        ["pnpm", "exec", "tsc" | "eslint" | "vitest", ..] => true,
         ["npm" | "pnpm" | "yarn", script, ..] => check_script(script),
         ["npx", "tsc" | "eslint" | "vitest", ..]
-        | ["pnpm", "exec", "tsc" | "eslint" | "vitest", ..]
         | ["pytest" | "tsc" | "eslint" | "vitest", ..]
         | ["python" | "python3", "-m", "pytest", ..]
         | ["cargo", "test" | "check" | "clippy", ..]
@@ -578,5 +578,20 @@ pub(crate) mod tests {
         );
         assert_eq!(read["fullRead"], true);
         assert!(!read["readReceiptId"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn direct_verification_command_allowlist() {
+        assert!(direct_verification("shell", "pnpm exec tsc --noEmit"));
+        assert!(direct_verification("shell", "pnpm exec eslint src"));
+        assert!(direct_verification("exec", "pnpm exec vitest run"));
+        assert!(direct_verification("bash", "pnpm run test:unit"));
+        assert!(direct_verification("terminal", "npm test"));
+        assert!(!direct_verification("shell", "pnpm exec arbitrary-tool"));
+        assert!(!direct_verification("shell", "pnpm exec"));
+        assert!(direct_verification("shell", "pnpm test:unit"));
+        assert!(!direct_verification("shell", "pnpm deploy"));
+        assert!(!direct_verification("shell", "pnpm exec tsc && rm -rf /"));
+        assert!(!direct_verification("shell", "cargo install ripgrep"));
     }
 }

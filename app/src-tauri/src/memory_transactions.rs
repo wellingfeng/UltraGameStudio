@@ -558,9 +558,9 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     fn fixture() -> PathBuf {
-        let base = PathBuf::from(
-            std::env::var("UGS_MEMORY_TEST_ROOT").expect("explicit scratch fixture root"),
-        );
+        let base = std::env::var_os("UGS_MEMORY_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir()));
         let root = base.join(format!(
             "test-{}-{}",
             std::process::id(),

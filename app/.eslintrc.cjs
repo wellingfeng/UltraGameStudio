@@ -11,6 +11,7 @@ module.exports = {
   plugins: ['react-refresh'],
   rules: {
     'react-refresh/only-export-components': ['warn', { allowConstantExport: true }],
+    '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_', ignoreRestSiblings: true }],
     // The *Actions modules (generationActions/historyActions/promptLibraryActions)
     // form a deliberate, single-edge import cycle with store/useStore.ts. They must
     // only be imported by useStore.ts (see the constraint header in each file).
@@ -36,6 +37,14 @@ module.exports = {
       // useStore.ts is the one permitted importer of the *Actions cycle modules.
       files: ['src/store/useStore.ts'],
       rules: { 'no-restricted-imports': 'off' },
+    },
+    {
+      files: ['**/*.test.ts', '**/*.test.tsx'],
+      rules: { '@typescript-eslint/no-explicit-any': 'off', '@typescript-eslint/no-this-alias': 'off' },
+    },
+    {
+      files: ['**/*.mjs'],
+      env: { node: true },
     },
   ],
 };

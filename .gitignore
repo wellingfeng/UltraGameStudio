@@ -28,6 +28,7 @@ app/src-tauri/.gstack/
 .tmp-search/
 .tmp_pdf_pages/
 .release-logs/
+/release/
 Ghost_of_Yotei_CN/
 
 # Local scratch / test outputs / screenshots

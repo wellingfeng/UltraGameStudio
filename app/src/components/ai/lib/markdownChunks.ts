@@ -26,7 +26,7 @@ export function createMarkdownChunks() {
     const delta = text.slice(previous.length);
     // Brackets include reference definitions/footnotes; HTML, math and section
     // rewrites can reach across blank lines. Look behind the delta boundary too.
-    unsafe ||= /[\[<$]|\\[([]|^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/m.test(text.slice(Math.max(0, previous.length - 32))) ||
+    unsafe ||= /[[<$]|\\[([]|^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/m.test(text.slice(Math.max(0, previous.length - 32))) ||
       /骨骼/.test(delta) || /^[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*(?:markdown|md)\b/im.test(text.slice(Math.max(0, previous.length - 32)));
     previous = text;
     if (!streaming || unsafe || text.length < 4096) {

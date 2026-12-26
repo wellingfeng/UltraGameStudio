@@ -24,6 +24,7 @@ function open(key: string) {
     scrollTop: { configurable: true, get: () => top, set: (value: number) => { top = Math.max(0, Math.min(value, main.scrollHeight - main.clientHeight)); } },
   });
   let receive: (event: { source: unknown; data: unknown }) => void = () => {};
+  // eslint-disable-next-line prefer-const -- captured by parent closure before construction
   let chat: TemporaryChat;
   const parent = { postMessage: (action: unknown) => handleChatAction(chat, action) };
   const fakeWindow = { addEventListener: (type: string, listener: typeof receive) => { if (type === 'message') receive = listener; } };

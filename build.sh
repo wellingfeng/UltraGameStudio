@@ -66,6 +66,12 @@ echo "       this can take several minutes)"
 echo "============================================================"
 echo
 
+if ! (npm run cli:build && npm run check:built-in-workflows); then
+    c_err "CLI / built-in workflow packaging prep failed"
+    pause
+    exit 1
+fi
+
 if ! npm run tauri -- build --bundles "$BUNDLES"; then
     echo
     c_err "build failed. See the log above."

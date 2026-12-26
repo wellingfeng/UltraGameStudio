@@ -19,6 +19,7 @@ export interface SkillAdoptionOptions {
   signal?: AbortSignal;
 }
 const safeRelative = (path: string) => !!path && path.length <= 256 && path.split('/').every((part) =>
+  // eslint-disable-next-line no-control-regex -- rejects ASCII control characters in skill file paths
   !!part && part !== '.' && part !== '..' && !/[\\:\x00-\x1f<>"|?*]/.test(part) && !/[. ]$/.test(part));
 const sameTurn = (a: SkillOrigin, b: SkillOrigin) => a.hostId === b.hostId && a.workspaceId === b.workspaceId &&
   a.sessionId === b.sessionId && a.turnId === b.turnId && a.cwd === b.cwd &&

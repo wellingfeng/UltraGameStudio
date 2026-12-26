@@ -113,6 +113,7 @@ function run(cmd, args, opts = {}) {
         cwd: opts.cwd,
         env: { ...process.env, ...(opts.env ?? {}) },
         windowsHide: true,
+        detached: process.platform !== 'win32',
       });
     } catch (err) {
       resolve({ code: -1, stdout: '', stderr: String(err) });
@@ -129,11 +130,21 @@ function run(cmd, args, opts = {}) {
     };
     const timeoutMs = opts.timeoutMs ?? PROBE_TIMEOUT_MS;
     const timer = setTimeout(() => {
+      if (process.platform !== 'win32' && child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          /* already gone */
+        }
+      }
       try {
         child.kill('SIGKILL');
       } catch {
         /* already gone */
       }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
       finish({
         code: -1,
         stdout,
@@ -425,9 +436,9 @@ export async function detectEnvironment() {
   const pm = await detectPackageManager();
   // Probe Node first so agent-CLI installability (npm global) can depend on it.
   const probes = new Map();
-  for (const tool of ALL_TOOLS) {
+  await Promise.all(ALL_TOOLS.map(async (tool) => {
     probes.set(tool.id, await probeTool(tool));
-  }
+  }));
   const nodeInstalled = Boolean(probes.get('node')?.installed);
   const tools = [];
   for (const tool of ALL_TOOLS) {

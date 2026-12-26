@@ -6,12 +6,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "secure_store_windows.rs"]
 mod windows_store;
 
+#[cfg(not(all(test, not(windows))))]
 const SERVICE_NAME: &str = "UltraGameStudio";
 const MAX_SECRET_KEY_LEN: usize = 160;
 // Legacy sharding remains the non-Windows write path and Windows migration input.
 #[cfg(not(windows))]
 const MAX_SECRET_CHUNK_UTF16_UNITS: usize = 1000;
 const CHUNK_MANIFEST_PREFIX: &str = "UGS_CHUNKED_SECRET_V1:";
+#[cfg(not(windows))]
+const TOMBSTONE_MARKER: &str = "UGS_SECRET_TOMBSTONE_V1";
 #[cfg(not(windows))]
 static CHUNK_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -32,33 +35,135 @@ fn normalize_secret_key(key: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn entry_for_key(key: &str) -> Result<keyring::Entry, String> {
-    let key = normalize_secret_key(key)?;
-    keyring::Entry::new(SERVICE_NAME, &key).map_err(|e| format!("打开系统安全存储失败: {e}"))
+fn keyring_error_message(prefix: &str, err: keyring::Error) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(code) = keyring_osstatus(&err) {
+        return format!("{prefix}: {err} (OSStatus {code})");
+    }
+    format!("{prefix}: {err}")
 }
 
+#[cfg(target_os = "macos")]
+fn keyring_osstatus(err: &keyring::Error) -> Option<i32> {
+    let inner = match err {
+        keyring::Error::PlatformFailure(e) | keyring::Error::NoStorageAccess(e) => e.as_ref(),
+        _ => return None,
+    };
+    inner
+        .downcast_ref::<security_framework::base::Error>()
+        .map(|e| e.code())
+}
+
+#[cfg(not(all(test, not(windows))))]
+fn entry_for_key(key: &str) -> Result<keyring::Entry, String> {
+    let key = normalize_secret_key(key)?;
+    keyring::Entry::new(SERVICE_NAME, &key)
+        .map_err(|e| keyring_error_message("打开系统安全存储失败", e))
+}
+
+#[cfg(not(all(test, not(windows))))]
 fn raw_secret_get(key: &str) -> Result<Option<String>, String> {
     let entry = entry_for_key(key)?;
     match entry.get_password() {
         Ok(value) => Ok(Some(value)),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(err) => Err(format!("读取系统安全存储失败: {err}")),
+        Err(err) => Err(keyring_error_message("读取系统安全存储失败", err)),
     }
 }
 
+#[cfg(not(all(test, not(windows))))]
 #[cfg(any(not(windows), test))]
 fn raw_secret_set(key: &str, value: &str) -> Result<(), String> {
     entry_for_key(key)?
         .set_password(value)
-        .map_err(|e| format!("写入系统安全存储失败: {e}"))
+        .map_err(|e| keyring_error_message("写入系统安全存储失败", e))
 }
 
+#[cfg(not(all(test, not(windows))))]
 #[cfg(any(not(windows), test))]
 fn raw_secret_delete(key: &str) -> Result<(), String> {
     match entry_for_key(key)?.delete_password() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(err) => Err(format!("删除系统安全存储失败: {err}")),
+        Err(err) => Err(keyring_error_message("删除系统安全存储失败", err)),
     }
+}
+
+#[cfg(all(test, not(windows)))]
+mod mock_keychain {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    thread_local! {
+        static VALUES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+        static FAIL_READS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+        static FAIL_SET_AT: RefCell<Option<(usize, usize)>> = const { RefCell::new(None) };
+        static SET_CALLS: RefCell<usize> = const { RefCell::new(0) };
+    }
+
+    pub fn reset() {
+        VALUES.with(|v| v.borrow_mut().clear());
+        FAIL_READS.with(|v| v.borrow_mut().clear());
+        FAIL_SET_AT.with(|v| *v.borrow_mut() = None);
+        SET_CALLS.with(|v| *v.borrow_mut() = 0);
+    }
+
+    pub fn get(key: &str) -> Result<Option<String>, String> {
+        let key = super::normalize_secret_key(key)?;
+        if FAIL_READS.with(|f| f.borrow().contains(&key)) {
+            return Err("读取系统安全存储失败: Platform secure storage failure: User canceled (OSStatus -128)".into());
+        }
+        Ok(VALUES.with(|v| v.borrow().get(&key).cloned()))
+    }
+
+    pub fn set(key: &str, value: &str) -> Result<(), String> {
+        let key = super::normalize_secret_key(key)?;
+        let call_index = SET_CALLS.with(|c| {
+            let mut n = c.borrow_mut();
+            *n += 1;
+            *n
+        });
+        if let Some((fail_at, _)) = FAIL_SET_AT.with(|f| *f.borrow()) {
+            if call_index == fail_at {
+                return Err("fixture: injected chunk write failure".into());
+            }
+        }
+        VALUES.with(|v| v.borrow_mut().insert(key, value.to_string()));
+        Ok(())
+    }
+
+    pub fn delete(key: &str) -> Result<(), String> {
+        let key = super::normalize_secret_key(key)?;
+        VALUES.with(|v| v.borrow_mut().remove(&key));
+        Ok(())
+    }
+
+    pub fn fail_read(key: &str) {
+        FAIL_READS.with(|f| f.borrow_mut().insert(key.to_string()));
+    }
+
+    pub fn fail_set_call(nth_from_now: usize) {
+        let current = SET_CALLS.with(|c| *c.borrow());
+        FAIL_SET_AT.with(|f| *f.borrow_mut() = Some((current + nth_from_now, 1)));
+    }
+
+    pub fn keys() -> Vec<String> {
+        VALUES.with(|v| v.borrow().keys().cloned().collect())
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+fn raw_secret_get(key: &str) -> Result<Option<String>, String> {
+    mock_keychain::get(key)
+}
+
+#[cfg(all(test, not(windows)))]
+fn raw_secret_set(key: &str, value: &str) -> Result<(), String> {
+    mock_keychain::set(key, value)
+}
+
+#[cfg(all(test, not(windows)))]
+fn raw_secret_delete(key: &str) -> Result<(), String> {
+    mock_keychain::delete(key)
 }
 
 fn stable_key_hash(value: &str) -> u64 {
@@ -124,25 +229,29 @@ fn delete_manifest_chunks(key: &str, manifest: &str) {
     }
 }
 
-fn legacy_secret_get_blocking(key: String) -> Result<Option<String>, String> {
-    let Some(value) = raw_secret_get(&key)? else {
-        return Ok(None);
-    };
+fn resolve_raw_secret_value(key: &str, value: String) -> Result<String, String> {
     let Some((generation, count)) = parse_chunk_manifest(&value) else {
-        #[cfg(windows)]
         if value.starts_with(CHUNK_MANIFEST_PREFIX) {
             return Err("系统安全存储分片索引损坏。".into());
         }
-        return Ok(Some(value));
+        return Ok(value);
     };
     let mut combined = String::new();
     for index in 0..count {
-        let part_key = chunk_key(&key, generation, index);
+        let part_key = chunk_key(key, generation, index);
         let part = raw_secret_get(&part_key)?
             .ok_or_else(|| format!("系统安全存储分片缺失: {part_key}"))?;
         combined.push_str(&part);
     }
-    Ok(Some(combined))
+    Ok(combined)
+}
+
+#[cfg(windows)]
+fn legacy_secret_get_blocking(key: String) -> Result<Option<String>, String> {
+    let Some(value) = raw_secret_get(&key)? else {
+        return Ok(None);
+    };
+    resolve_raw_secret_value(&key, value).map(Some)
 }
 
 #[cfg(all(windows, test))]
@@ -151,9 +260,14 @@ fn secure_secret_get_blocking(key: String) -> Result<Option<String>, String> {
     windows_store::Store::open(&key)?.get(|| legacy_secret_get_blocking(key))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 fn secure_secret_get_blocking(key: String) -> Result<Option<String>, String> {
-    legacy_secret_get_blocking(key)
+    let key = normalize_secret_key(&key)?;
+    match raw_secret_get(&key)? {
+        None => Ok(None),
+        Some(raw) if raw == TOMBSTONE_MARKER => Ok(None),
+        Some(raw) => resolve_raw_secret_value(&key, raw).map(Some),
+    }
 }
 
 #[cfg(windows)]
@@ -166,44 +280,44 @@ fn secure_secret_set_blocking(key: String, value: String) -> Result<(), String> 
 
 #[cfg(not(windows))]
 fn secure_secret_set_blocking(key: String, value: String) -> Result<(), String> {
+    let key = normalize_secret_key(&key)?;
     if value.is_empty() {
         return secure_secret_delete_blocking(key);
     }
     let previous = raw_secret_get(&key)?;
-    if value.encode_utf16().count() <= MAX_SECRET_CHUNK_UTF16_UNITS {
-        raw_secret_set(&key, &value)?;
-        if let Some(manifest) = previous.as_deref() {
-            delete_manifest_chunks(&key, manifest);
+    let needs_chunking = value.encode_utf16().count() > MAX_SECRET_CHUNK_UTF16_UNITS
+        || value == TOMBSTONE_MARKER
+        || value.starts_with(CHUNK_MANIFEST_PREFIX);
+    if needs_chunking {
+        let generation = format!(
+            "{:x}-{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            CHUNK_GENERATION.fetch_add(1, Ordering::Relaxed),
+        );
+        let chunks = split_secret_chunks(&value);
+        let mut written: Vec<String> = Vec::with_capacity(chunks.len());
+        for (index, chunk) in chunks.iter().enumerate() {
+            let part_key = chunk_key(&key, &generation, index);
+            if let Err(err) = raw_secret_set(&part_key, chunk) {
+                for written_key in written {
+                    let _ = raw_secret_delete(&written_key);
+                }
+                return Err(err);
+            }
+            written.push(part_key);
         }
-        return Ok(());
-    }
-
-    let generation = format!(
-        "{:x}-{:x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-        CHUNK_GENERATION.fetch_add(1, Ordering::Relaxed),
-    );
-    let chunks = split_secret_chunks(&value);
-    let mut written: Vec<String> = Vec::with_capacity(chunks.len());
-    for (index, chunk) in chunks.iter().enumerate() {
-        let part_key = chunk_key(&key, &generation, index);
-        if let Err(err) = raw_secret_set(&part_key, chunk) {
+        let manifest = chunk_manifest(&generation, chunks.len());
+        if let Err(err) = raw_secret_set(&key, &manifest) {
             for written_key in written {
                 let _ = raw_secret_delete(&written_key);
             }
             return Err(err);
         }
-        written.push(part_key);
-    }
-    let manifest = chunk_manifest(&generation, chunks.len());
-    if let Err(err) = raw_secret_set(&key, &manifest) {
-        for written_key in written {
-            let _ = raw_secret_delete(&written_key);
-        }
-        return Err(err);
+    } else {
+        raw_secret_set(&key, &value)?;
     }
     if let Some(old_manifest) = previous.as_deref() {
         delete_manifest_chunks(&key, old_manifest);
@@ -219,8 +333,10 @@ fn secure_secret_delete_blocking(key: String) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn secure_secret_delete_blocking(key: String) -> Result<(), String> {
+    // Persist a tombstone so stale localStorage mirrors cannot resurrect deleted keys.
+    let key = normalize_secret_key(&key)?;
     let previous = raw_secret_get(&key)?;
-    raw_secret_delete(&key)?;
+    raw_secret_set(&key, TOMBSTONE_MARKER)?;
     if let Some(manifest) = previous.as_deref() {
         delete_manifest_chunks(&key, manifest);
     }
@@ -235,7 +351,11 @@ fn secure_secret_get_many_blocking(keys: Vec<String>) -> Result<HashMap<String, 
         let value = windows_store::Store::open(&normalized)?
             .get_for_ipc(|| legacy_secret_get_blocking(normalized.clone()))?;
         #[cfg(not(windows))]
-        let value = secure_secret_get_blocking(normalized.clone())?;
+        let value = match raw_secret_get(&normalized)? {
+            None => None,
+            Some(raw) if raw == TOMBSTONE_MARKER => Some(String::new()),
+            Some(raw) => Some(resolve_raw_secret_value(&normalized, raw)?),
+        };
         if let Some(value) = value {
             out.insert(normalized, value);
         }
@@ -294,8 +414,7 @@ mod tests {
                     .unwrap()
                     .as_nanos()
             );
-            let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
-                .join("hermes/cache/scratch")
+            let root = std::env::temp_dir()
                 .join(format!("ugs-secure-store-test-{id}"));
             std::fs::create_dir_all(&root).unwrap();
             TEST_ROOT.with(|slot| *slot.borrow_mut() = Some(root.clone()));
@@ -741,5 +860,181 @@ mod tests {
                 .is_none(),
             "single-key deletion still means None"
         );
+    }
+}
+
+
+#[cfg(all(test, not(windows)))]
+mod non_windows_tests {
+    use super::*;
+
+    fn setup() {
+        mock_keychain::reset();
+    }
+
+    #[test]
+    fn round_trips_short_and_large_unicode_values() {
+        setup();
+        let large = "密钥-🔐-e\u{301}-\0-\n".repeat(800);
+        secure_secret_set_blocking("test.small".into(), "short-value".into()).unwrap();
+        secure_secret_set_blocking("test.large".into(), large.clone()).unwrap();
+
+        let got = secure_secret_get_many_blocking(vec![
+            "test.small".into(),
+            "test.large".into(),
+            "test.missing".into(),
+        ])
+        .unwrap();
+        assert_eq!(got.get("test.small").map(String::as_str), Some("short-value"));
+        assert_eq!(got.get("test.large").map(String::as_str), Some(large.as_str()));
+        assert!(!got.contains_key("test.missing"));
+        assert_eq!(
+            secure_secret_get_blocking("test.large".into()).unwrap().as_deref(),
+            Some(large.as_str())
+        );
+    }
+
+    #[test]
+    fn delete_writes_explicit_tombstone_and_blocks_resurrection() {
+        setup();
+        secure_secret_delete_blocking("test.never".into()).unwrap();
+        let never = secure_secret_get_many_blocking(vec!["test.never".into()]).unwrap();
+        assert_eq!(never.get("test.never").map(String::as_str), Some(""));
+        assert_eq!(
+            secure_secret_get_blocking("test.never".into()).unwrap(),
+            None
+        );
+
+        secure_secret_set_blocking("test.live".into(), "value-1".into()).unwrap();
+        secure_secret_delete_blocking("test.live".into()).unwrap();
+        let deleted = secure_secret_get_many_blocking(vec!["test.live".into()]).unwrap();
+        assert_eq!(deleted.get("test.live").map(String::as_str), Some(""));
+        assert_eq!(secure_secret_get_blocking("test.live".into()).unwrap(), None);
+
+        secure_secret_set_blocking("test.live".into(), "".into()).unwrap();
+        let via_empty = secure_secret_get_many_blocking(vec!["test.live".into()]).unwrap();
+        assert_eq!(via_empty.get("test.live").map(String::as_str), Some(""));
+
+        secure_secret_set_blocking("test.live".into(), "value-2".into()).unwrap();
+        assert_eq!(
+            secure_secret_get_blocking("test.live".into()).unwrap().as_deref(),
+            Some("value-2")
+        );
+    }
+
+    #[test]
+    fn shrinking_chunked_value_cleans_old_chunks() {
+        setup();
+        let large = "🔐ab".repeat(1500);
+        secure_secret_set_blocking("test.shrink".into(), large).unwrap();
+        assert!(mock_keychain::keys().len() > 1);
+
+        secure_secret_set_blocking("test.shrink".into(), "tiny".into()).unwrap();
+        assert_eq!(mock_keychain::keys(), vec!["test.shrink".to_string()]);
+        assert_eq!(
+            secure_secret_get_blocking("test.shrink".into()).unwrap().as_deref(),
+            Some("tiny")
+        );
+    }
+
+    #[test]
+    fn deleting_chunked_value_removes_chunks_and_keeps_only_tombstone() {
+        setup();
+        let large = "🔐ab".repeat(1500);
+        secure_secret_set_blocking("test.chunked".into(), large).unwrap();
+        secure_secret_delete_blocking("test.chunked".into()).unwrap();
+
+        assert_eq!(mock_keychain::keys(), vec!["test.chunked".to_string()]);
+        assert_eq!(
+            raw_secret_get("test.chunked").unwrap().as_deref(),
+            Some(TOMBSTONE_MARKER)
+        );
+        let got = secure_secret_get_many_blocking(vec!["test.chunked".into()]).unwrap();
+        assert_eq!(got.get("test.chunked").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn reserved_marker_values_round_trip_verbatim() {
+        setup();
+        for value in [TOMBSTONE_MARKER, "UGS_CHUNKED_SECRET_V1:not-a-manifest"] {
+            secure_secret_set_blocking("test.reserved".into(), value.into()).unwrap();
+            assert_eq!(
+                secure_secret_get_blocking("test.reserved".into()).unwrap().as_deref(),
+                Some(value)
+            );
+            let got = secure_secret_get_many_blocking(vec!["test.reserved".into()]).unwrap();
+            assert_eq!(got.get("test.reserved").map(String::as_str), Some(value));
+        }
+    }
+
+    #[test]
+    fn malformed_manifest_prefix_is_rejected_not_returned_as_secret() {
+        setup();
+        raw_secret_set("test.corrupt", "UGS_CHUNKED_SECRET_V1:broken").unwrap();
+        let err = secure_secret_get_many_blocking(vec!["test.corrupt".into()]).unwrap_err();
+        assert!(err.contains("分片索引损坏"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn chunk_and_manifest_write_failures_roll_back_and_keep_previous_value() {
+        setup();
+        secure_secret_set_blocking("test.rollback".into(), "previous-value".into()).unwrap();
+
+        let large = "🔐ab".repeat(1500);
+        let chunk_count = split_secret_chunks(&large).len();
+        assert!(chunk_count >= 3);
+
+        mock_keychain::fail_set_call(2);
+        assert!(secure_secret_set_blocking("test.rollback".into(), large.clone()).is_err());
+        assert_eq!(mock_keychain::keys(), vec!["test.rollback".to_string()]);
+        assert_eq!(
+            secure_secret_get_blocking("test.rollback".into()).unwrap().as_deref(),
+            Some("previous-value")
+        );
+
+        mock_keychain::reset();
+        secure_secret_set_blocking("test.rollback".into(), "previous-value".into()).unwrap();
+        mock_keychain::fail_set_call(chunk_count + 1);
+        assert!(secure_secret_set_blocking("test.rollback".into(), large).is_err());
+        assert_eq!(mock_keychain::keys(), vec!["test.rollback".to_string()]);
+        assert_eq!(
+            secure_secret_get_blocking("test.rollback".into()).unwrap().as_deref(),
+            Some("previous-value")
+        );
+    }
+
+    #[test]
+    fn failed_tombstone_write_preserves_previous_value() {
+        setup();
+        secure_secret_set_blocking("test.del_fail".into(), "keep-me".into()).unwrap();
+        mock_keychain::fail_set_call(1);
+        assert!(secure_secret_delete_blocking("test.del_fail".into()).is_err());
+        assert_eq!(
+            secure_secret_get_blocking("test.del_fail".into()).unwrap().as_deref(),
+            Some("keep-me")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keyring_platform_errors_include_osstatus_code() {
+        let err = keyring::Error::PlatformFailure(Box::new(
+            security_framework::base::Error::from_code(-128),
+        ));
+        let msg = keyring_error_message("读取系统安全存储失败", err);
+        assert!(msg.contains("(OSStatus -128)"), "unexpected message: {msg}");
+        assert!(msg.starts_with("读取系统安全存储失败:"));
+    }
+
+    #[test]
+    fn key_validation_and_read_error_code_surface() {
+        setup();
+        for bad in ["", " ", "密钥", "bad key", &"x".repeat(161)] {
+            assert!(secure_secret_set_blocking(bad.into(), "v".into()).is_err());
+            assert!(secure_secret_get_many_blocking(vec![bad.into()]).is_err());
+        }
+        mock_keychain::fail_read("test.cancelled");
+        let err = secure_secret_get_many_blocking(vec!["test.cancelled".into()]).unwrap_err();
+        assert!(err.contains("(OSStatus -128)"), "expected OSStatus code in: {err}");
     }
 }

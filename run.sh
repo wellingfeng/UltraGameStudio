@@ -18,6 +18,7 @@ APP_DIR="$SCRIPT_DIR/app"
 TAURI_DIR="$APP_DIR/src-tauri"
 # macOS/Linux native binary built by Tauri (no .exe suffix). Named via [[bin]] in Cargo.toml.
 EXE="$TAURI_DIR/target/release/UltraGameStudio"
+APP_BUNDLE="$TAURI_DIR/target/release/bundle/macos/UltraGameStudio.app"
 STAMP="$SCRIPT_DIR/.ugs-run/build-fingerprint.txt"
 PORT=5173
 
@@ -144,7 +145,7 @@ hash_file() {
 source_files() {
   find "$APP_DIR/src" "$APP_DIR/cli" "$APP_DIR/scripts" "$APP_DIR/public" \
        "$TAURI_DIR/src" "$TAURI_DIR/capabilities" "$TAURI_DIR/resources" "$TAURI_DIR/icons" \
-       -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' \
+       -type f -not -path "$APP_DIR/cli/dist/*" \( -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' \
                   -o -name '*.mjs' -o -name '*.cjs' -o -name '*.json' \
                   -o -name '*.css' -o -name '*.html' -o -name '*.rs' \
                   -o -name '*.toml' -o -name '*.svg' -o -name '*.png' \
@@ -266,17 +267,27 @@ hint_cargo_mirror() {
 build_native() {
   stop_running_app
   hint_cargo_mirror
-  c_info "building app (tauri build --no-bundle) ..."
+  local build_args=(build --no-bundle)
+  if [ "$(uname -s)" = "Darwin" ]; then
+    build_args=(build --bundles app)
+  fi
+  c_info "building app (tauri ${build_args[*]}) ..."
   c_info "IMPORTANT: the FIRST build downloads + compiles 100+ Rust crates and can take"
   c_info "           several minutes. Do NOT close this terminal until you see 'build done'."
   echo "------------------------------------------------------------"
-  ( cd "$APP_DIR" && npm run tauri -- build --no-bundle ) || { c_err "build failed — see errors above"; exit 1; }
+  ( cd "$APP_DIR" && npm run cli:build && npm run check:built-in-workflows && npm run tauri -- "${build_args[@]}" ) || { c_err "build failed — see errors above"; exit 1; }
   [ -f "$EXE" ] || { c_err "build finished but binary not found at $EXE"; exit 1; }
   write_build_fingerprint
   c_ok "build done: $EXE"
 }
 
 launch_native() {
+  if [ "$(uname -s)" = "Darwin" ] && [ -d "$APP_BUNDLE" ]; then
+    c_info "launching $APP_BUNDLE ..."
+    open "$APP_BUNDLE"
+    c_ok "UltraGameStudio launched. You can close this terminal."
+    return 0
+  fi
   [ -f "$EXE" ] || { c_err "binary not found: $EXE"; exit 1; }
   c_info "launching UltraGameStudio ..."
   # Detach so closing the terminal won't kill the app window.

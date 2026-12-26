@@ -89,7 +89,11 @@ const CONSOLE_HOOK_SCRIPT: &str = r#"(function(){
   var logs = window.__UGS_CONSOLE_LOGS__ = window.__UGS_CONSOLE_LOGS__ || [];
   function fmt(v) {
     if (typeof v === 'string') return v;
-    if (v instanceof Error) return v.stack || v.message || String(v);
+    if (v instanceof Error) {
+      var s = String(v);
+      try { if (v.stack && String(v.stack).indexOf(s) === -1) return s + '\n' + v.stack; } catch (_) {}
+      return v.stack || v.message || s;
+    }
     try { return JSON.stringify(v); } catch (_) { return String(v); }
   }
   function push(level, args) {
@@ -181,10 +185,8 @@ pub struct BrowserBounds {
 fn require_main(webview: &Webview) -> Result<(), String> {
     let url = webview.url().map_err(|error| error.to_string())?;
     let app_url = webview.app_handle().config().build.dev_url.as_ref()
-        .map(|url| url.origin().ascii_serialization());
-    let trusted = matches!(url.origin().ascii_serialization().as_str(),
-        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost")
-        || cfg!(debug_assertions) && app_url.as_deref() == Some(url.origin().ascii_serialization().as_str());
+        .map(crate::url_origin_for_check);
+    let trusted = crate::is_trusted_app_url(&url, app_url.as_deref());
     let allowed = webview.label() == "main" || crate::preview_window::is_preview_window_label(webview.label());
     if allowed && trusted { Ok(()) } else { Err("浏览器接口仅允许应用窗口调用".into()) }
 }
@@ -250,7 +252,12 @@ fn install_console_hook(browser: &Webview) {
     });
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn install_console_hook(browser: &Webview) {
+    crate::floating_browser_macos::install_console_hook(browser, CONSOLE_HOOK_SCRIPT);
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn install_console_hook(_browser: &Webview) {}
 
 #[tauri::command]
@@ -378,7 +385,9 @@ pub async fn floating_browser_page_context(webview: Webview, browser_id: String)
         if !value.is_object() { return Err("无法读取网页正文".into()); }
         Ok(value)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    { crate::floating_browser_macos::page_context(&browser).await }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     { let _ = browser; Err("当前平台暂不支持读取浏览器正文".into()) }
 }
 
@@ -435,7 +444,11 @@ pub async fn page_context_in_browser(app: &AppHandle, browser_id: &str) -> Resul
         }
         Ok(value)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::floating_browser_macos::page_context(&browser).await
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = browser;
         Err("当前平台暂不支持读取浏览器正文".into())
@@ -453,7 +466,7 @@ pub async fn cdp_in_browser(
         return Err("CDP method 不能为空".into());
     }
     let normalized_params = if params_json.trim().is_empty() { "{}" } else { params_json.trim() };
-    let _: serde_json::Value = serde_json::from_str(normalized_params)
+    let params_value: serde_json::Value = serde_json::from_str(normalized_params)
         .map_err(|e| format!("CDP params 不是合法 JSON：{e}"))?;
     let browser = app.get_webview(&browser_label(browser_id)?).ok_or("浏览器尚未打开")?;
     #[cfg(target_os = "windows")]
@@ -492,9 +505,13 @@ pub async fn cdp_in_browser(
         }
         serde_json::from_str(&raw).map_err(|e| format!("CDP 响应解析失败：{e}"))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = browser;
+        crate::floating_browser_macos::cdp_dispatch(&browser, method, &params_value).await
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (browser, params_value);
         Err("当前平台暂不支持内置浏览器 CDP".into())
     }
 }
@@ -643,7 +660,23 @@ pub async fn screenshot_browser(
             height,
         })
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let png_bytes = crate::floating_browser_macos::capture_png(&browser).await?;
+        let (width, height) = image::load_from_memory(&png_bytes)
+            .map(|img| (img.width(), img.height()))
+            .unwrap_or((0, 0));
+        std::fs::write(&target, &png_bytes).map_err(|e| format!("保存截图失败：{e}"))?;
+        let display_path = normalize_display_path(&target);
+        Ok(ScreenshotResult {
+            browser_id: browser_id.to_string(),
+            path: display_path,
+            bytes: png_bytes.len(),
+            width,
+            height,
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (browser, target);
         Err("当前平台暂不支持内置浏览器截图".into())
@@ -671,7 +704,24 @@ pub async fn floating_browser_snapshot(webview: Webview, browser_id: String) -> 
             height,
         })
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        use base64::Engine as _;
+        let png_bytes = crate::floating_browser_macos::capture_png(&browser).await?;
+        let image = image::load_from_memory(&png_bytes).map_err(|e| format!("解析浏览器快照失败：{e}"))?;
+        let (width, height) = (image.width(), image.height());
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode_image(&image)
+            .map_err(|e| format!("编码浏览器快照失败：{e}"))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        Ok(SnapshotResult {
+            data_url: format!("data:image/jpeg;base64,{encoded}"),
+            width,
+            height,
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = browser;
         Err("当前平台暂不支持内置浏览器快照".into())

@@ -44,7 +44,7 @@ import {
   previewWorkspaceFile,
   saveWorkspaceUpload,
 } from './workspace-files.mjs';
-import { createWorkspaceSkillService, assertSafeSkillPath } from './workspace-skill-service.mjs';
+import { createWorkspaceSkillService, assertSafeSkillPath, workspaceBoundary } from './workspace-skill-service.mjs';
 import { createSkillCandidateService } from './skill-candidate-service.mjs';
 import { listWorkspaceSkills } from './workspace-skills.mjs';
 import {
@@ -416,8 +416,9 @@ async function projectSkillDirectory(project) {
   const dir = projectWorkspaceDir(project);
   // Do not clone/pull for a skill mutation: the authenticated checkout must
   // already exist, and no request can select an alternate root or host global.
-  await assertSafeSkillPath(cfg.workdir, { allowMissing: true });
-  await assertSafeSkillPath(dir, { allowMissing: true });
+  const boundary = await workspaceBoundary(cfg.workdir);
+  await assertSafeSkillPath(cfg.workdir, { allowMissing: true, root: boundary });
+  await assertSafeSkillPath(dir, { allowMissing: true, root: boundary });
   const bound = await assertWorkspaceBoundary(cfg.workdir, dir, { create: true });
   return bound.target;
 }

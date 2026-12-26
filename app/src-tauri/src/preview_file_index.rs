@@ -166,15 +166,16 @@ fn is_indexable_file_name(name: &str) -> bool {
 }
 
 fn bare_lookup_name(path: &str, cwd: Option<&str>) -> Option<String> {
-    let trimmed = path.trim();
+    let normalized = path.trim().replace('\\', "/");
+    let trimmed = normalized.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return None;
     }
-    if !trimmed.contains('/') && !trimmed.contains('\\') {
+    if !trimmed.contains('/') {
         return Some(trimmed.to_string());
     }
-    let cwd = cwd?.trim();
-    if cwd.is_empty() {
+    let cwd = cwd?.trim().replace('\\', "/");
+    if cwd.trim().is_empty() {
         return None;
     }
     let candidate = Path::new(trimmed);
@@ -182,8 +183,8 @@ fn bare_lookup_name(path: &str, cwd: Option<&str>) -> Option<String> {
     if file_name.is_empty() {
         return None;
     }
-    let direct_child = Path::new(cwd).join(file_name);
-    if normalize_key(&direct_child) == normalize_key(candidate) {
+    let direct_child = format!("{}/{}", cwd.trim().trim_end_matches('/'), file_name);
+    if normalize_key(Path::new(&direct_child)) == normalize_key(candidate) {
         return Some(file_name.to_string());
     }
     None

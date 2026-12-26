@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fork } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSkillCandidateService } from '../src/skill-candidate-service.mjs';
-const scratch = 'C:/Users/fengwei/AppData/Local/hermes/cache/scratch/ugs-self-review-development/candidate-stream';
+const scratch = join(tmpdir(), 'ugs-self-review-candidate-stream');
+await mkdir(scratch, { recursive: true });
 
 test('independent processes report a CAS conflict rather than lose the other observation', async () => {
   const dir = await mkdtemp(join(scratch, 'process-'));

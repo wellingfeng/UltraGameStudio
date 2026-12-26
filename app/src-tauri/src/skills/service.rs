@@ -24,6 +24,7 @@ pub struct SkillService {
 
 impl SkillService {
     pub fn new(global_root: PathBuf) -> Self {
+        let global_root = super::validation::canonical_root(&global_root).unwrap_or(global_root);
         Self {
             global_root,
             grants: Mutex::new(std::collections::BTreeMap::new()),
@@ -66,12 +67,13 @@ impl SkillService {
         super::validation::safe_chain(&self.global_root)?;
         let cwd = match origin.cwd.as_deref() {
             Some(value) => {
-                let path = Path::new(value);
-                super::validation::safe_chain(path)?;
+                let path = super::validation::canonical_root(Path::new(value))
+                    .map_err(|_| "origin workspace cwd is unavailable".to_string())?;
+                super::validation::safe_chain(&path)?;
                 if !path.is_dir() {
                     return Err("origin workspace cwd is unavailable".into());
                 }
-                Some(std::fs::canonicalize(path).map_err(|e| e.to_string())?)
+                Some(path)
             }
             None if origin.workspace_id == "__default__" => None,
             None => return Err("workspace requires a frozen cwd".into()),

@@ -177,7 +177,8 @@ function normalizeObjectivePath(p: string): string | null {
   if (process.platform === 'win32') {
     return normalizeWindowsExtendedPath(trimmed);
   }
-  if (isWinAbsolute(trimmed)) return null;
+  if (isWinAbsolute(trimmed) && !isAbsolute(trimmed)) return null;
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('\\\\')) return null;
   return isAbsolute(trimmed) ? trimmed : trimmed.replace(/\\/g, '/');
 }
 

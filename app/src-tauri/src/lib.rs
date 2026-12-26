@@ -25,6 +25,8 @@ mod dsh_log;
 mod free_proxy;
 mod gemini_kuro_proxy;
 mod floating_browser;
+#[cfg(target_os = "macos")]
+mod floating_browser_macos;
 mod floating_browser_bridge;
 mod history;
 mod kimi_log;
@@ -508,16 +510,6 @@ fn terminate_child_tree(child: &mut Child) {
     }
 }
 
-fn command_status_bounded(mut command: Command, timeout: std::time::Duration) -> Result<std::process::ExitStatus, String> {
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let result = native_background::wait_child_until(&mut child, std::time::Instant::now() + timeout);
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = native_background::wait_child_until(&mut child, std::time::Instant::now() + std::time::Duration::from_millis(200));
-    }
-    result
-}
-
 fn cli_startup_step<T>(child: &mut Child, run_id: &str, step: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     step().map_err(|error| {
         terminate_ai_cli_tree(child, run_id);
@@ -537,9 +529,9 @@ fn process_is_alive(pid: u32) -> bool {
         alive
     }
     #[cfg(not(windows))] {
-        let mut command = Command::new("kill");
-        command.args(["-0", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null());
-        command_status_bounded(command, std::time::Duration::from_secs(1)).map(|s| s.success()).unwrap_or(true)
+        if pid == 0 || pid > i32::MAX as u32 { return false; }
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 { return true; }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 }
 
@@ -881,6 +873,12 @@ fn unregister_ai_cli_steer(run_id: &str) {
 fn cancelled_ai_cli_ids() -> &'static Mutex<HashSet<String>> {
     static CANCELLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     CANCELLED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn cli_accept_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 const MAX_ACCEPTED_AI_CLI_RUNS: usize = 64;
@@ -2747,13 +2745,74 @@ fn skill_desktop_host() -> Result<&'static Arc<skills::SkillDesktopHost>, String
         .map_err(Clone::clone)
 }
 
+pub(crate) fn url_origin_for_check(url: &url::Url) -> String {
+    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss" | "ftp") {
+        if let Some(host) = url.host_str().filter(|host| !host.is_empty()) {
+            return match url.port() {
+                Some(port) => format!("{}://{}:{port}", url.scheme(), host),
+                None => format!("{}://{}", url.scheme(), host),
+            };
+        }
+    }
+    url.origin().ascii_serialization()
+}
+
+pub(crate) fn is_trusted_app_url(url: &url::Url, dev_origin: Option<&str>) -> bool {
+    let origin = url_origin_for_check(url);
+    matches!(
+        origin.as_str(),
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) || (cfg!(debug_assertions) && dev_origin == Some(origin.as_str()))
+}
+
 fn require_skill_app(window: &tauri::Webview) -> Result<(), String> {
     let url = window.url().map_err(|_| "cannot verify skills IPC caller")?;
-    let origin = match url.port() {
-        Some(port) => format!("{}://{}:{port}", url.scheme(), url.host_str().unwrap_or_default()),
-        None => format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default()),
-    };
+    let origin = url_origin_for_check(&url);
     skills::SkillDesktopHost::validate_app_caller(window.label(), &origin, cfg!(debug_assertions))
+}
+
+#[cfg(test)]
+mod app_origin_tests {
+    use super::{is_trusted_app_url, url_origin_for_check};
+
+    #[test]
+    fn custom_protocol_localhost_is_trusted_despite_opaque_whatwg_origin() {
+        for raw in ["tauri://localhost/", "tauri://localhost/index.html", "tauri://localhost/file-preview.html?id=p1"] {
+            let url = url::Url::parse(raw).unwrap();
+            assert_eq!(url.origin().ascii_serialization(), "null", "url crate treats tauri: as opaque origin");
+            assert_eq!(url_origin_for_check(&url), "tauri://localhost");
+            assert!(is_trusted_app_url(&url, None));
+        }
+    }
+
+    #[test]
+    fn platform_origins_and_dev_origin_are_handled() {
+        for raw in ["http://tauri.localhost/", "https://tauri.localhost/index.html"] {
+            assert!(is_trusted_app_url(&url::Url::parse(raw).unwrap(), None));
+        }
+        let dev = url::Url::parse("http://localhost:5173/file-preview.html?id=p1").unwrap();
+        assert_eq!(url_origin_for_check(&dev), "http://localhost:5173");
+        assert_eq!(is_trusted_app_url(&dev, Some("http://localhost:5173")), cfg!(debug_assertions));
+        assert!(!is_trusted_app_url(&dev, Some("http://localhost:9999")));
+    }
+
+    #[test]
+    fn lookalike_and_opaque_urls_are_rejected() {
+        for raw in [
+            "tauri://evil.localhost/",
+            "tauri://localhost.evil.com/",
+            "tauri://localhost:8080/",
+            "tauri://127.0.0.1/",
+            "http://tauri.localhost.evil.com/",
+            "http://localhost.evil.com/",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "javascript:alert(1)",
+            "https://example.com/",
+        ] {
+            assert!(!is_trusted_app_url(&url::Url::parse(raw).unwrap(), None), "{raw}");
+        }
+    }
 }
 
 /// App orchestration supplies the frozen config/evidence before invoking the
@@ -4648,18 +4707,12 @@ fn preview_depot_path_fallback(path: &str, cwd: Option<&str>) -> Option<PathBuf>
     None
 }
 
-#[cfg(windows)]
 fn display_preview_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
     }
     raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
-}
-
-#[cfg(not(windows))]
-fn display_preview_path(path: &Path) -> String {
-    path.to_string_lossy().to_string()
 }
 
 const WORKSPACE_TREE_ENTRY_LIMIT: usize = 500;
@@ -14756,6 +14809,7 @@ fn validate_comfyui_model_id(model: &str) -> Result<Option<String>, String> {
 }
 
 fn setup_comfyui_blocking(model: Option<String>, skip_model: bool) -> Result<(), String> {
+    let _ = skip_model;
     if !cfg!(target_os = "windows") {
         return Err(
             "ComfyUI 一键安装目前仅支持 Windows（官方便携版）。其他平台请参考 github.com/comfyanonymous/ComfyUI 手动安装。"
@@ -15189,9 +15243,9 @@ fn cli_already_latest(spec: &CliUpdateSpec, exe: Option<&str>) -> Option<String>
 }
 
 fn installer_is_npm(name: &str) -> bool {
-    let file = std::path::Path::new(name)
-        .file_name()
-        .and_then(|n| n.to_str())
+    let file = name
+        .rsplit(['/', '\\'])
+        .next()
         .unwrap_or(name)
         .to_ascii_lowercase();
     file == "npm" || file == "npm.cmd" || file == "npm.exe"
@@ -22892,6 +22946,7 @@ mod tests {
 
     #[test]
     fn native_cancel_unknown_ids_do_not_accumulate() {
+        let _cli_accept_guard = cli_accept_test_guard();
         let before = cancelled_ai_cli_ids().lock().unwrap().len();
         for index in 0..1024 { mark_ai_cli_cancelled(&format!("fixture-unknown-cancel-{index}")); }
         let after = cancelled_ai_cli_ids().lock().unwrap().len();
@@ -22902,6 +22957,7 @@ mod tests {
 
     #[test]
     fn native_cancel_unregister_consumes_failed_or_completed_run() {
+        let _cli_accept_guard = cli_accept_test_guard();
         let id = "fixture-cancel-failed-or-completed";
         let _owner = AiCliCancelOwner::accept(id).unwrap();
         mark_ai_cli_cancelled(id);
@@ -22911,6 +22967,7 @@ mod tests {
 
     #[test]
     fn native_cancel_intent_is_visible_before_pid_registration() {
+        let _cli_accept_guard = cli_accept_test_guard();
         let id = "responsiveness-cancel-before-pid";
         let _owner = AiCliCancelOwner::accept(id).unwrap();
         assert_eq!(mark_ai_cli_cancelled(id), None);
@@ -22944,6 +23001,7 @@ mod tests {
 
     #[test]
     fn native_cancel_accepted_total_is_bounded_and_released() {
+        let _cli_accept_guard = cli_accept_test_guard();
         let before = accepted_ai_cli_ids().lock().unwrap().len();
         let owners: Vec<_> = (before..MAX_ACCEPTED_AI_CLI_RUNS)
             .map(|index| AiCliCancelOwner::accept(&format!("fixture-cap-{index}")).unwrap()).collect();
@@ -22954,6 +23012,7 @@ mod tests {
 
     #[test]
     fn native_cancel_delayed_cleanup_blocks_reused_id_until_real_worker_exit() {
+        let _cli_accept_guard = cli_accept_test_guard();
         let id = "fixture-delayed-cancel-cleanup-reuse";
         let original = AiCliCancelOwner::accept(id).unwrap();
         let original_native = skills::native_launch::NativeSkillCliOwner::register(id).unwrap();
@@ -22981,6 +23040,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn native_cancel_real_spawn_failure_cleans_intent_and_reused_id() {
+        let _cli_accept_guard = cli_accept_test_guard();
         let id = "fixture-cancel-then-real-spawn-failure";
         let root = PathBuf::from(std::env::var("UGS_MEMORY_TEST_ROOT").unwrap()).join("missing-cli");
         std::fs::create_dir_all(&root).unwrap();
@@ -23013,7 +23073,7 @@ mod tests {
     #[test]
     fn native_startup_failure_reaps_real_child_and_unregisters() {
         let run = "responsiveness-failed-startup";
-        let mut child = new_spawn_command("C:/Program Files/nodejs/node.exe")
+        let mut child = new_spawn_command("node")
             .args(["-e", "setTimeout(()=>{},5000)"])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         register_ai_cli(run, child.id());
@@ -23413,7 +23473,7 @@ mod tests {
         let entry =
             r"C:\Users\me\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh\lib\bin.js";
         let cmd = cli_version_probe_command(entry);
-        assert_eq!(cmd.get_program().to_string_lossy(), "node");
+        assert_eq!(cmd.get_program().to_string_lossy(), resolve_spawn_program("node"));
         assert_eq!(command_arg_strings(&cmd), vec![entry, "--version"]);
     }
 
@@ -24371,7 +24431,7 @@ mod tests {
             Some(root.to_string_lossy().to_string()),
         )
         .unwrap();
-        assert_eq!(relative.path, file.to_string_lossy());
+        assert_eq!(relative.path, file.canonicalize().unwrap().to_string_lossy());
 
         let missing_app_absolute = root.join("cli").join("io").join("cli-spawn.ts");
         let absolute = preview_local_file_blocking(
@@ -24379,7 +24439,7 @@ mod tests {
             Some(root.to_string_lossy().to_string()),
         )
         .unwrap();
-        assert_eq!(absolute.path, file.to_string_lossy());
+        assert_eq!(absolute.path, file.canonicalize().unwrap().to_string_lossy());
 
         let _ = std::fs::remove_dir_all(root);
     }

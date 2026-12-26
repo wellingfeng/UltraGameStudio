@@ -220,6 +220,25 @@ pub(super) fn checked_join(base: &Path, relative: &str) -> Result<PathBuf, Strin
 
 /// Check every existing ancestor before canonicalization or creation.
 /// Windows junctions and all reparse points are rejected, not merely symlinks.
+pub(super) fn canonical_root(path: &Path) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(path).map_err(|e| format!("root canonicalize failed: {e}"))?;
+    Ok(strip_verbatim(&canonical))
+}
+
+pub(super) fn strip_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 pub(super) fn safe_chain(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("absolute host path required".into());
@@ -227,17 +246,20 @@ pub(super) fn safe_chain(path: &Path) -> Result<(), String> {
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) => {
-                let mut redirected = meta.file_type().is_symlink();
                 #[cfg(windows)]
-                {
+                let redirected = {
                     use std::os::windows::fs::MetadataExt;
-                    redirected |= meta.file_attributes() & 0x400 != 0;
-                }
+                    meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
+                };
+                #[cfg(not(windows))]
+                let redirected = meta.file_type().is_symlink();
                 if redirected {
                     return Err("symlink/junction/reparse path rejected".into());
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.kind() == std::io::ErrorKind::NotADirectory => {}
             Err(e) => return Err(format!("path metadata failed: {e}")),
         }
     }

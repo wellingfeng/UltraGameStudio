@@ -42,7 +42,7 @@ fn until(mut check: impl FnMut() -> bool, duration: Duration) -> bool {
 fn closure_capture_drop_keeps_root_pending_until_real_wrapper_permit_returns() {
     let root = GatewayRoot::new();
     let key = root.reserve().unwrap();
-    let sink = std::fs::OpenOptions::new().write(true).open("NUL").unwrap();
+    let sink = std::fs::OpenOptions::new().write(true).open(if cfg!(windows) { "NUL" } else { "/dev/null" }).unwrap();
     let writer = PipeWriter::new(sink).unwrap();
     let state = Arc::new(Mutex::new(GatewayState {
         root: root.clone(),

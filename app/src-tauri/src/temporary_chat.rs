@@ -37,9 +37,9 @@ fn http_client() -> Result<&'static reqwest::Client, String> {
 
 fn require_app(window: &tauri::Webview) -> Result<(), String> {
     let url = window.url().map_err(|_| "无法验证聊天请求来源")?;
-    let trusted = matches!(url.as_str().split('/').take(3).collect::<Vec<_>>().join("/").as_str(),
-        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost")
-        || cfg!(debug_assertions) && url.origin().ascii_serialization() == "http://localhost:5173";
+    let app_origin = window.app_handle().config().build.dev_url.as_ref()
+        .map(crate::url_origin_for_check);
+    let trusted = crate::is_trusted_app_url(&url, app_origin.as_deref());
     let allowed = window.label() == "main" || crate::preview_window::is_preview_window_label(window.label());
     if allowed && trusted { Ok(()) } else { Err("聊天接口仅允许主窗口或预览窗口调用".into()) }
 }
@@ -1190,12 +1190,16 @@ pub fn temporary_chat_cancel(window: tauri::Webview, request_id: String) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::{fs, path::PathBuf, time::Duration};
+
+    static NEXT_PROJECT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
     struct ProjectFixture(PathBuf);
     impl ProjectFixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("ugs-chat-project-{}-{}", std::process::id(),
+            let seq = NEXT_PROJECT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("ugs-chat-project-{}-{}-{seq}", std::process::id(),
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
             fs::create_dir(&path).unwrap();
             fs::write(path.join("source.txt"), "第一行\nproject-read-marker\n第三行\n").unwrap();

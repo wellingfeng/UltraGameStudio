@@ -34,9 +34,9 @@ pub(crate) mod test_support {
     pub struct Fixture(pub PathBuf);
     impl Fixture {
         pub fn new(label: &str) -> Self {
-            let base = PathBuf::from(
-                "C:/Users/fengwei/AppData/Local/hermes/cache/scratch/ugs-autoskill-build-20261009",
-            );
+            let scratch = std::env::temp_dir().join("ugs-autoskill-build-scratch");
+            std::fs::create_dir_all(&scratch).unwrap();
+            let base = super::validation::canonical_root(&scratch).unwrap();
             let path = base.join(format!(
                 "{label}-{}-{}-{}",
                 std::process::id(),

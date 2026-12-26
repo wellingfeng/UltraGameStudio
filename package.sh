@@ -22,7 +22,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$SCRIPT_DIR/app"
 TAURI_DIR="$APP_DIR/src-tauri"
 BUNDLE_DIR="$TAURI_DIR/target/release/bundle"
-RELEASE_DIR="$SCRIPT_DIR/release"
+RELEASE_DIR="${RELEASE_DIR:-$SCRIPT_DIR/release}"
 EXE="$TAURI_DIR/target/release/UltraGameStudio"
 
 c_ok()   { printf '\033[32m[OK]\033[0m %s\n' "$*"; }
@@ -85,8 +85,7 @@ choose_targets() {
   case "$OS" in
     Darwin)
       case "$MODE" in
-        auto|all) BUNDLES="app,dmg" ;;
-        dmg)      BUNDLES="dmg" ;;
+        auto|all|dmg) BUNDLES="app,dmg" ;;
         *) c_err "'$MODE' is not a macOS format. Use: dmg | all"; exit 2 ;;
       esac
       ;;
@@ -199,7 +198,7 @@ c_info "building installer(s): tauri build --bundles $BUNDLES"
 c_info "IMPORTANT: the FIRST build downloads + compiles 100+ Rust crates and can take"
 c_info "           several minutes. Do NOT close this terminal until you see 'package done'."
 echo "------------------------------------------------------------"
-( cd "$APP_DIR" && npm run tauri -- build --bundles "$BUNDLES" ) \
+( cd "$APP_DIR" && npm run cli:build && npm run check:built-in-workflows && npm run tauri -- build --bundles "$BUNDLES" ) \
   || { c_err "build failed — see errors above"; exit 1; }
 
 [ -d "$BUNDLE_DIR" ] || { c_err "build finished but no bundle dir at $BUNDLE_DIR"; exit 1; }
@@ -217,10 +216,27 @@ done < <(find "$BUNDLE_DIR" -maxdepth 2 -type f \
            \( -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \
               -o -name '*.rpm' -o -name '*.app.tar.gz' \) 2>/dev/null)
 
-# Also copy the standalone binary as a convenience (rename with version).
-if [ -f "$EXE" ]; then
-  cp "$EXE" "$RELEASE_DIR/${PRODUCT}-${VERSION}-$(uname -m)" \
-    && c_ok "collected: ${PRODUCT}-${VERSION}-$(uname -m) (raw binary)"
+# Collect the macOS .app bundle itself (ditto preserves bundle metadata and signatures).
+if [ -d "$BUNDLE_DIR/macos" ]; then
+  while IFS= read -r app_bundle; do
+    [ -d "$app_bundle" ] || continue
+    dest="$RELEASE_DIR/$(basename "$app_bundle")"
+    rm -rf "$dest"
+    if [ "$(uname -s)" = "Darwin" ] && command -v ditto >/dev/null 2>&1; then
+      ditto "$app_bundle" "$dest" && { c_ok "collected: $(basename "$app_bundle")"; found=1; }
+    else
+      cp -R "$app_bundle" "$RELEASE_DIR/" && { c_ok "collected: $(basename "$app_bundle")"; found=1; }
+    fi
+  done < <(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' 2>/dev/null)
+fi
+
+# Also copy the standalone Linux binary as a convenience (rename with version).
+# On macOS the bare binary lacks bundle resources and Info.plist, so only .app/.dmg ship.
+if [ "$OS" != "Darwin" ] && [ -f "$EXE" ]; then
+  arch="$(uname -m)"
+  if command -v lipo >/dev/null 2>&1; then arch="$(lipo -archs "$EXE" 2>/dev/null | tr ' ' '-' || echo "$arch")"; fi
+  cp "$EXE" "$RELEASE_DIR/${PRODUCT}-${VERSION}-${arch}" \
+    && c_ok "collected: ${PRODUCT}-${VERSION}-${arch} (raw binary)"
 fi
 
 if [ "$found" = "0" ]; then

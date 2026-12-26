@@ -61,9 +61,8 @@ fn origin(project: &Path, run: &str) -> SkillOrigin {
 #[ignore = "invoked only in an isolated child by real process tests"]
 fn process_fixture_helper() {
     let base = PathBuf::from(std::env::var_os("UGS_SKILL_PROCESS_FIXTURE").unwrap());
-    assert!(base.starts_with(
-        "C:/Users/fengwei/AppData/Local/hermes/cache/scratch/ugs-autoskill-build-20261009"
-    ));
+    let expected_base = super::validation::canonical_root(&std::env::temp_dir()).unwrap();
+    assert!(base.starts_with(&expected_base), "fixture must stay under system temp dir");
     let mode = std::env::var("UGS_SKILL_PROCESS_MODE").unwrap();
     let s = SkillService::new(base.join("global"));
     let o = origin(&base.join("project"), &format!("run-{mode}"));

@@ -324,7 +324,7 @@ mod tests {
     }
     #[test]
     fn real_process_wait_respects_cleanup_deadline() {
-        let mut child = crate::new_spawn_command("C:/Program Files/nodejs/node.exe")
+        let mut child = crate::new_spawn_command("node")
             .args(["-e", "setTimeout(()=>{},300)"])
             .spawn()
             .unwrap();

@@ -1,4 +1,4 @@
-import { createWorkspaceSkillService, assertSafeSkillPath, parseSkillFrontmatter } from './workspace-skill-service.mjs';
+import { createWorkspaceSkillService, assertSafeSkillPath, parseSkillFrontmatter, workspaceBoundary } from './workspace-skill-service.mjs';
 import { REMOTE_SKILL_HOST_ID } from '../../packages/protocol/index.js';
 import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, join, relative, sep } from 'node:path';
@@ -271,7 +271,7 @@ export async function listWorkspaceSkills({ dir, hostId = REMOTE_SKILL_HOST_ID, 
     return { scannedAtMs: Date.now(), ready: true, entries: [] };
   }
 
-  await assertSafeSkillPath(dir);
+  await assertSafeSkillPath(dir, { root: await workspaceBoundary(dir) });
   const catalog = await createWorkspaceSkillService({ dir, hostId, workspaceId }).request({
     action: 'list', origin: { hostId, workspaceId, sessionId: 'catalog', turnId: 'catalog', runId: 'catalog' }, mode: 'off',
   });

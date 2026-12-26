@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
 use tauri::{
     Emitter, Manager, PhysicalPosition, PhysicalSize, Webview, WebviewUrl, WebviewWindowBuilder,
@@ -185,12 +186,8 @@ fn require_trusted_app_webview(webview: &Webview, allow_preview: bool) -> Result
         .build
         .dev_url
         .as_ref()
-        .map(|u| u.origin().ascii_serialization());
-    let origin = url.origin().ascii_serialization();
-    let trusted = matches!(
-        origin.as_str(),
-        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
-    ) || (cfg!(debug_assertions) && app_origin.as_deref() == Some(origin.as_str()));
+        .map(crate::url_origin_for_check);
+    let trusted = crate::is_trusted_app_url(&url, app_origin.as_deref());
     let allowed_label =
         webview.label() == "main" || (allow_preview && is_preview_window_label(webview.label()));
     if trusted && allowed_label {

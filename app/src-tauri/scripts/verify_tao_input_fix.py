@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 
 metadata = json.loads(subprocess.check_output(
-    ['cargo', 'metadata', '--format-version', '1', '--locked'], text=True))
+    ['cargo', 'metadata', '--format-version', '1', '--locked', '--manifest-path', str(Path(__file__).resolve().parents[1] / 'Cargo.toml')], text=True))
 tao = [p for p in metadata['packages'] if p['name'] == 'tao']
 assert len(tao) == 1, f'expected exactly one resolved Tao, got {len(tao)}'
 p = tao[0]

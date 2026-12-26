@@ -109,6 +109,7 @@ import {
   type ProviderRuntimeStatus,
 } from '@/lib/apiConfig';
 import { flushSecureStorage } from '@/lib/secureStorage';
+import { SecureStorageBanner } from '@/components/SecureStorageBanner';
 import { registerQuitFlushTask } from '@/lib/quitFlush';
 import { importCcSwitchProviders } from '@/lib/ccSwitchAutoImport';
 import {
@@ -159,6 +160,7 @@ import {
 } from '@/lib/updateCheck';
 import {
   getRunShell,
+  isWindowsShellPlatform,
   setRunShell,
   type RunShellConfig,
   type RunShellKind,
@@ -1558,14 +1560,16 @@ function GeneralSettings({
       >
         <div className="w-full max-w-[32rem] space-y-2">
           <div className="flex flex-wrap gap-2">
-            {(
-              [
-                ['direct', 'settings.shellDirect'],
-                ['cmd', 'settings.shellCmd'],
-                ['powershell', 'settings.shellPowershell'],
-                ['custom', 'settings.shellCustom'],
-              ] as Array<[RunShellKind, TranslationKey]>
-            ).map(([kind, labelKey]) => {
+            {([
+              ['direct', 'settings.shellDirect'],
+              ...(isWindowsShellPlatform()
+                ? ([
+                    ['cmd', 'settings.shellCmd'],
+                    ['powershell', 'settings.shellPowershell'],
+                  ] as Array<[RunShellKind, TranslationKey]>)
+                : []),
+              ['custom', 'settings.shellCustom'],
+            ] as Array<[RunShellKind, TranslationKey]>).map(([kind, labelKey]) => {
               const active = runShell.kind === kind;
               return (
                 <button
@@ -2658,6 +2662,7 @@ function ChannelsSettings({
       </div>
 
       <div role="tabpanel">
+        <SecureStorageBanner locale={locale} />
         {channelTab === 'default' ? (
           <ModelsSettings locale={locale} cliRuntime={cliRuntime} />
         ) : (

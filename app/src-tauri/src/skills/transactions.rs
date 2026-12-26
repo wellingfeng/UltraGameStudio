@@ -258,7 +258,7 @@ pub(super) fn execute(guard: &RootGuard, mut batch: Batch) -> Result<SkillMutati
             {
                 if let Some(base) = std::env::var_os("UGS_SKILL_PROCESS_FIXTURE") {
                     let base = PathBuf::from(base);
-                    if base.starts_with("C:/Users/fengwei/AppData/Local/hermes/cache/scratch/ugs-autoskill-build-20261009") {
+                    if super::validation::canonical_root(&std::env::temp_dir()).map(|root| base.starts_with(&root)).unwrap_or(false) {
                         write_synced(&base.join("published-first"), b"first package published; root gate still held")?;
                         while !base.join("release-writer").exists() {
                             std::thread::sleep(std::time::Duration::from_millis(20));

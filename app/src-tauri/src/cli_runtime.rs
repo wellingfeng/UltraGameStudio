@@ -201,6 +201,97 @@ fn push_path_dir(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, path: PathBuf) 
     out.push(path);
 }
 
+
+#[cfg(not(windows))]
+fn version_dir_key(name: &str) -> Vec<u64> {
+    name.trim_start_matches(['v', 'V'])
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn push_version_bins(out: &mut Vec<PathBuf>, base: &Path, suffix: &[&str]) {
+    let Ok(entries) = std::fs::read_dir(base) else { return };
+    let mut dirs: Vec<(Vec<u64>, PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter_map(|path| {
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            let mut dir = path;
+            for seg in suffix {
+                dir = dir.join(seg);
+            }
+            if dir.is_dir() { Some((version_dir_key(&name), dir)) } else { None }
+        })
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, dir) in dirs {
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+}
+
+/// Node version managers install node/npm outside Finder's default PATH.
+#[cfg(not(windows))]
+fn extra_node_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let nvm_versions = home.join(".nvm").join("versions").join("node");
+    if let Ok(alias_raw) = std::fs::read_to_string(home.join(".nvm").join("alias").join("default")) {
+        let alias = alias_raw.trim();
+        if !alias.is_empty() {
+            let direct = nvm_versions.join(alias).join("bin");
+            if direct.is_dir() {
+                out.push(direct);
+            } else {
+                let alias_key = version_dir_key(alias);
+                if !alias_key.is_empty() {
+                    if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
+                        let mut matches: Vec<(Vec<u64>, PathBuf)> = entries
+                            .filter_map(|entry| entry.ok())
+                            .map(|entry| entry.path())
+                            .filter_map(|path| {
+                                let name = path.file_name()?.to_string_lossy().into_owned();
+                                let key = version_dir_key(&name);
+                                if !key.starts_with(&alias_key) || !path.join("bin").is_dir() {
+                                    return None;
+                                }
+                                Some((key, path.join("bin")))
+                            })
+                            .collect();
+                        matches.sort_by(|a, b| b.0.cmp(&a.0));
+                        for (_, bin) in matches {
+                            if !out.contains(&bin) {
+                                out.push(bin);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    push_version_bins(&mut out, &nvm_versions, &["bin"]);
+    push_version_bins(
+        &mut out,
+        &home.join(".local").join("share").join("mise").join("installs").join("node"),
+        &["bin"],
+    );
+    push_version_bins(
+        &mut out,
+        &home.join("Library").join("Application Support").join("fnm").join("node-versions"),
+        &["installation", "bin"],
+    );
+    push_version_bins(
+        &mut out,
+        &home.join(".local").join("share").join("fnm").join("node-versions"),
+        &["installation", "bin"],
+    );
+    out
+}
+
 fn common_path_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = Vec::new();
@@ -240,7 +331,12 @@ fn common_path_dirs() -> Vec<PathBuf> {
             push_path_dir(&mut out, &mut seen, home.join(".npm-global").join("bin"));
             push_path_dir(&mut out, &mut seen, home.join(".volta").join("bin"));
             push_path_dir(&mut out, &mut seen, home.join("Library").join("pnpm"));
+            for dir in extra_node_bin_dirs(&home) {
+                push_path_dir(&mut out, &mut seen, dir);
+            }
         }
+
+        push_path_dir(&mut out, &mut seen, home.join(".kimi-code").join("bin"));
     }
 
     #[cfg(windows)]
@@ -878,6 +974,30 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(not(windows))]
+    fn extra_node_bin_dirs_prefers_nvm_default_alias_and_finds_version_managers() {
+        let home = std::env::temp_dir().join(format!("ugs-cli-runtime-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for rel in [
+            ".nvm/versions/node/v18.20.0/bin",
+            ".nvm/versions/node/v24.10.0/bin",
+            ".nvm/versions/node/v24.12.0/bin",
+            ".local/share/mise/installs/node/22.11.0/bin",
+        ] {
+            std::fs::create_dir_all(home.join(rel)).unwrap();
+        }
+        std::fs::create_dir_all(home.join(".nvm/alias")).unwrap();
+        std::fs::write(home.join(".nvm/alias/default"), "24\n").unwrap();
+
+        let dirs = extra_node_bin_dirs(&home);
+        assert_eq!(dirs[0], home.join(".nvm/versions/node/v24.12.0/bin"));
+        assert!(dirs.contains(&home.join(".nvm/versions/node/v18.20.0/bin")));
+        assert!(dirs.contains(&home.join(".local/share/mise/installs/node/22.11.0/bin")));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     use super::*;
 
     #[test]

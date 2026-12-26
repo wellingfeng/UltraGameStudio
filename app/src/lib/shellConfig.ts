@@ -63,8 +63,22 @@ function normalizeKind(value: unknown): RunShellKind {
   return 'direct';
 }
 
+export function isWindowsShellPlatform(platform?: string): boolean {
+  const value = (platform ?? (typeof navigator === 'undefined' ? '' : navigator.platform)).toLowerCase();
+  return value.includes('win');
+}
+
+function sanitizeForPlatform(config: RunShellConfig, platform?: string): RunShellConfig {
+  // cmd.exe and Windows PowerShell do not exist on macOS/Linux; never route
+  // launches through a stale Windows shell choice on those platforms.
+  if (!isWindowsShellPlatform(platform) && (config.kind === 'cmd' || config.kind === 'powershell')) {
+    return { ...DEFAULT_CONFIG };
+  }
+  return config;
+}
+
 /** Read the configured launch shell (defaults to `direct`). */
-export function getRunShell(): RunShellConfig {
+export function getRunShell(platform?: string): RunShellConfig {
   const stored = rawGet(RUN_SHELL_STORAGE);
   if (!stored) return { ...DEFAULT_CONFIG };
   try {
@@ -76,26 +90,27 @@ export function getRunShell(): RunShellConfig {
       typeof raw.path === 'string' && raw.path.trim() ? raw.path : undefined;
     // A custom shell without a path is meaningless — fall back to direct.
     if (kind === 'custom' && !path) return { ...DEFAULT_CONFIG };
-    return { kind, path };
+    return sanitizeForPlatform({ kind, path }, platform);
   } catch {
     return { ...DEFAULT_CONFIG };
   }
 }
 
 /** Persist the launch shell and notify listeners (settings panel / dock). */
-export function setRunShell(config: RunShellConfig): void {
+export function setRunShell(config: RunShellConfig, platform?: string): void {
   const kind = normalizeKind(config.kind);
   const path =
     kind === 'custom' && config.path?.trim() ? config.path.trim() : undefined;
-  rawSet(RUN_SHELL_STORAGE, JSON.stringify({ kind, path }));
+  const safe = sanitizeForPlatform({ kind, ...(path ? { path } : {}) }, platform);
+  rawSet(RUN_SHELL_STORAGE, JSON.stringify(safe));
 }
 
 /**
  * Resolve the backend payload. Returns `null` for `direct` (no wrapping) and
  * for an incomplete `custom` config, so the run path stays unchanged.
  */
-export function runShellPayload(): RunShellPayload | null {
-  const config = getRunShell();
+export function runShellPayload(platform?: string): RunShellPayload | null {
+  const config = getRunShell(platform);
   if (config.kind === 'direct') return null;
   if (config.kind === 'custom' && !config.path) return null;
   return { kind: config.kind, ...(config.path ? { path: config.path } : {}) };

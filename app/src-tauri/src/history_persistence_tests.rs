@@ -9,9 +9,10 @@ static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 fn fixture() -> PathBuf {
     let scratch = std::env::var("UGS_PERSIST_FIXTURE_ROOT")
         .or_else(|_| std::env::var("TMPDIR"))
-        .unwrap_or_else(|_| format!("{}/hermes/cache/scratch", std::env::var("LOCALAPPDATA").expect("isolated scratch root")));
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
     let root = PathBuf::from(scratch).join(format!("persist-fixture-{}-{}-{}", std::process::id(), timestamp_token(), FIXTURE_SEQUENCE.fetch_add(1, Ordering::SeqCst)));
-    fs::create_dir_all(&root).unwrap(); root
+    fs::create_dir_all(&root).unwrap();
+    fs::canonicalize(&root).unwrap_or(root)
 }
 const SESSION: &str = "workspaces/fixture/sessions/a.json";
 fn record() -> Value { json!({"id":"a","workspaceId":"fixture","title":"old","messages":[{"id":"m","text":"old"}],"unknown":{"keep":true}}) }

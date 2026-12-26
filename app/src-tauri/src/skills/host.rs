@@ -206,7 +206,8 @@ fn hydrate_source(value: &mut serde_json::Value, session_path: &Path, depth: usi
             let hash = chunk.as_str().filter(|hash| hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))).ok_or("HISTORY_CHUNK_REFERENCE_INVALID")?;
             let path = directory.join(format!("{hash}.json"));
             super::validation::safe_chain(&path)?;
-            let json = crate::history::read_chunk_file(&path, hash)?.ok_or("HISTORY_CHUNK_CORRUPT")?;
+            let root = session_path.parent().ok_or("HISTORY_CHUNK_REFERENCE_INVALID")?;
+            let json = crate::history::read_chunk_file(root, &path, hash)?.ok_or("HISTORY_CHUNK_CORRUPT")?;
             let payload: serde_json::Value = serde_json::from_str(&json).map_err(|_| "HISTORY_CHUNK_CORRUPT")?;
             let part = payload.get("text").and_then(serde_json::Value::as_str).ok_or("HISTORY_CHUNK_CORRUPT")?;
             let count = part.encode_utf16().count() as u64;
@@ -344,8 +345,10 @@ fn persisted_origin(global: &Path, origin: &SkillOrigin) -> Result<(), String> {
             .cwd
             .as_deref()
             .ok_or("project origin requires frozen cwd")?;
-        for path in [Path::new(actual), Path::new(supplied)] {
-            super::validation::safe_chain(path)?;
+        for raw in [actual, supplied] {
+            let path = super::validation::canonical_root(Path::new(raw))
+                .map_err(|_| "persisted workspace cwd unavailable".to_string())?;
+            super::validation::safe_chain(&path)?;
         }
         if std::fs::canonicalize(actual).map_err(|_| "persisted workspace cwd unavailable")?
             != std::fs::canonicalize(supplied).map_err(|_| "supplied cwd unavailable")?

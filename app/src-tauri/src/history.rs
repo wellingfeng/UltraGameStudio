@@ -490,13 +490,21 @@ fn validate_chunk(json: &str, hash: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn reject_chunk_redirects(path: &Path) -> Result<(), String> {
-    for ancestor in path.ancestors() {
-        match fs::symlink_metadata(ancestor) {
+fn reject_chunk_redirects(root: &Path, path: &Path) -> Result<(), String> {
+    let rel = path.strip_prefix(root).map_err(|_| "HISTORY_CHUNK_UNSAFE_PATH".to_string())?;
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        let std::path::Component::Normal(name) = component else { return Err("HISTORY_CHUNK_UNSAFE_PATH".into()) };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
             Ok(metadata) => {
-                let mut redirected = metadata.file_type().is_symlink();
                 #[cfg(windows)]
-                { use std::os::windows::fs::MetadataExt; redirected |= metadata.file_attributes() & 0x400 != 0; }
+                let redirected = {
+                    use std::os::windows::fs::MetadataExt;
+                    metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
+                };
+                #[cfg(not(windows))]
+                let redirected = metadata.file_type().is_symlink();
                 if redirected { return Err("HISTORY_CHUNK_UNSAFE_PATH".into()); }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
@@ -506,8 +514,8 @@ fn reject_chunk_redirects(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn read_chunk_file(path: &Path, hash: &str) -> Result<Option<String>, String> {
-    reject_chunk_redirects(path)?;
+pub(crate) fn read_chunk_file(root: &Path, path: &Path, hash: &str) -> Result<Option<String>, String> {
+    reject_chunk_redirects(root, path)?;
     let Some(parents) = lock_chunk_parents(path)? else { return Ok(None) };
     read_chunk_file_bound(path, hash, &parents)
 }
@@ -534,9 +542,9 @@ fn read_chunk_file_bound(path: &Path, hash: &str, parents: &[fs::File]) -> Resul
     Ok(Some(json))
 }
 
-fn write_chunk_file(path: &Path, hash: &str, json: &str) -> Result<(), String> {
+fn write_chunk_file(root: &Path, path: &Path, hash: &str, json: &str) -> Result<(), String> {
     validate_chunk(json, hash)?;
-    reject_chunk_redirects(path)?;
+    reject_chunk_redirects(root, path)?;
     ensure_parent_dir(path)?;
     let parents = history_journal::history_journal_safety::lock_parents(path).map_err(|error| format!("打开分块目录失败: {error}"))?;
     match history_journal::history_journal_safety::open_bound(path, &parents) {
@@ -659,7 +667,7 @@ fn history_read_chunks_at(root: &Path, rel_paths: &[String]) -> Result<Vec<Optio
             }
         }
         #[cfg(not(windows))]
-        read_chunk_file(path, hash)
+        read_chunk_file(root, path, hash)
     }).collect()
 }
 
@@ -674,7 +682,7 @@ pub(crate) fn history_read_at(root: &Path, rel_path: &str) -> Result<Option<Stri
             return crate::memory_transactions::read_at(&root, &rel_path);
         }
         let path = safe_join(&root, &rel_path)?;
-        if let Some(hash) = chunk_hash(rel_path) { return read_chunk_file(&path, &hash); }
+        if let Some(hash) = chunk_hash(rel_path) { return read_chunk_file(root, &path, &hash); }
         match fs::read_to_string(&path) {
             Ok(s) => {
                 if serde_json::from_str::<serde_json::Value>(&s).is_err() {
@@ -719,7 +727,7 @@ pub(crate) fn history_write_at(root: &Path, rel_path: &str, json: &str, stream_c
             );
         }
         let path = safe_join(&root, &rel_path)?;
-        if let Some(hash) = chunk_hash(rel_path) { return write_chunk_file(&path, &hash, json); }
+        if let Some(hash) = chunk_hash(rel_path) { return write_chunk_file(root, &path, &hash, json); }
         if path.exists() && path.is_dir() {
             return Err(format!("目标是目录，不能写入 JSON: {}", path.display()));
         }

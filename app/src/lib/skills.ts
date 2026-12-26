@@ -75,6 +75,7 @@ async function localSkillRequest<T>(request: SkillServiceRequest): Promise<T> {
 
 /** Fresh storage read, never historyStore's optimistic/session-record cache. */
 export async function readPersistedSkillSourceSession(workspaceId: string, sessionId: string, messageId?: string): Promise<SessionRecord | null> {
+  // eslint-disable-next-line no-control-regex -- rejects NUL and path separators in storage ids
   if ([workspaceId, sessionId].some((id) => !id || id.length > 256 || /[\\/:\u0000]/.test(id) || id === '.' || id === '..')) {
     throw new Error('SKILL_SOURCE_NOT_PERSISTED');
   }

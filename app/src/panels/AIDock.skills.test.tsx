@@ -68,31 +68,28 @@ describe('AIDock explicit skill learning', () => {
     ['', 'zh-CN'],
     ['  \n ', 'en-US'],
     ['⏱ 17:50:58 → 17:51:02 · 耗时 4s\n⚙ 路由：Codex · 模型：review\n', 'zh-CN'],
-  ] as const)('renders a standalone review as only the colored strip, without assistant/time chrome (%j, %s)', async (text, locale) => {
+  ] as const)('keeps unfinished standalone review scaffolding out of chat (%j, %s)', async (text, locale) => {
     const origin = { hostId: 'local', workspaceId: 'ws-strip', sessionId: 'session-strip', turnId: 'turn-strip', runId: 'run-strip' };
     const message = { id: 'review-strip', role: 'assistant' as const, text, localOnly: true,
       createdAt: new Date(2026, 9, 29, 17, 50, 58).getTime(), completedAt: new Date(2026, 9, 29, 17, 51, 2).getTime(),
       skillLearning: { status: 'proposing' as const, origin } };
     useStore.setState({ locale, messages: [message] });
     await renderDock();
-    const assertStripOnly = () => {
-      const row = container.querySelector('[data-ugs-message-row]')!;
-      expect(row.textContent).not.toMatch(/⟳|assistant|17:50:58|17:51:02|耗时|Duration/i);
-      expect(row.querySelector('.ai-stream-text')).toBeNull();
-      expect(row.querySelector('summary [data-ugs-review-glyph]')).not.toBeNull();
-      expect(row.querySelector('summary [role="status"]')?.textContent).toBe(locale === 'zh-CN' ? '正在提炼经验' : 'Extracting lessons');
-      expect(row.querySelector<HTMLDetailsElement>('details[data-ugs-review-diagnostics]')?.open).toBe(false);
+    const assertHidden = () => {
+      expect(container.querySelector('[data-ugs-message-row]')).toBeNull();
+      expect(container.querySelector('article.ugs-skill-review')).toBeNull();
+      expect(container.textContent).not.toMatch(/正在提炼经验|Extracting lessons/);
     };
-    assertStripOnly();
+    assertHidden();
     expect(useStore.getState().messages[0]).toBe(message);
     await act(async () => { useStore.setState({ messages: JSON.parse(JSON.stringify([message])) }); });
-    assertStripOnly();
+    assertHidden();
     expect(useStore.getState().messages[0]).toEqual(message);
     expect(learnSkills).not.toHaveBeenCalled();
     expect(sendPrompt).not.toHaveBeenCalled();
   });
 
-  it('preserves the ordinary answer header, clock and body when a review is attached', async () => {
+  it('preserves the ordinary answer chrome and attaches the card once a review is confirmed saved', async () => {
     const origin = { hostId: 'local', workspaceId: 'ws-answer', sessionId: 'session-answer', turnId: 'turn-answer', runId: 'run-answer' };
     useStore.setState({ messages: [{ id: 'answer-with-review', role: 'assistant', text: '正常回答仍然保留。',
       createdAt: new Date(2026, 9, 29, 17, 50, 58).getTime(), completedAt: new Date(2026, 9, 29, 17, 51, 2).getTime(),
@@ -103,17 +100,22 @@ describe('AIDock explicit skill learning', () => {
     expect(row.textContent).toContain('17:50:58');
     expect(row.textContent).toContain('耗时 4s');
     expect(row.textContent).toContain('正常回答仍然保留。');
-    expect(row.querySelector('summary [data-ugs-review-glyph]')).not.toBeNull();
+    expect(row.querySelector('article.ugs-skill-review')).toBeNull();
+
+    const saved = { status: 'applied' as const, origin,
+      result: { status: 'applied' as const, batchId: 'batch-answer', origin, lesson: '保存的经验', operationsApplied: 1, changes: [], riskReasons: [] } };
+    await act(async () => { useStore.setState({ messages: [{ ...useStore.getState().messages[0], skillLearning: saved }] }); });
+    expect(container.querySelector('[data-ugs-message-row] summary [data-ugs-review-glyph]')).not.toBeNull();
+    expect(container.querySelector('summary [role="status"]')?.textContent).toBe('经验已保存');
   });
 
-  it('hides completed noop rows after live updates and history reload without rewriting stored records or normal answers', async () => {
+  it('keeps completed noop reviews hidden without rewriting stored records or normal answers', async () => {
     const origin = { hostId: 'local', workspaceId: 'ws-noop', sessionId: 'session-noop', turnId: 'turn-noop', runId: 'run-noop' };
     const message = { id: 'learning-noop', role: 'assistant' as const, text: '', localOnly: true, createdAt: 1,
       skillLearning: { status: 'proposing' as const, origin } };
     useStore.setState({ messages: [message] });
     await renderDock();
-    expect(container.textContent).toContain('正在提炼经验');
-    expect(container.querySelector('[data-ugs-message-row]')).not.toBeNull();
+    expect(container.querySelector('[data-ugs-message-row]')).toBeNull();
     const completed = { ...message, skillLearning: { status: 'noop' as const, origin,
       result: { status: 'noop' as const, batchId: 'batch-noop', origin, lesson: '已有规则覆盖本次操作。', operationsApplied: 0, changes: [], riskReasons: [],
         usage: { inputTokens: 13103, outputTokens: 198, calls: 1, estimated: false } } } };
@@ -121,7 +123,6 @@ describe('AIDock explicit skill learning', () => {
       expect(container.textContent).not.toContain('无新经验');
       expect(container.textContent).not.toContain('已有规则覆盖');
       expect(container.textContent).not.toContain('复盘用量');
-      expect(container.textContent).not.toContain('本轮未调用回顾模型');
       expect(container.querySelector('article.ugs-skill-review')).toBeNull();
     };
     await act(async () => { useStore.setState({ messages: [completed] }); });
@@ -151,37 +152,37 @@ describe('AIDock explicit skill learning', () => {
       expect(useStore.getState().messages[0]).toBe(message);
     });
 
-  it('renders a textless source-frozen history card and persists its action result to that message after navigation', async () => {
+  it('persists a saved card rollback action result to its source message after navigation', async () => {
     const origin = { hostId: 'local', workspaceId: 'ws-source', sessionId: 'session-source', turnId: 'turn-source', runId: 'run-source', cwd: 'E:/Source' };
-    const pending: SkillMutationResult = { status: 'awaiting_approval', batchId: 'batch-source', origin, lesson: 'Source-bound review.', operationsApplied: 0, changes: [], riskReasons: [] };
-    const state: SkillReviewState = { status: pending.status, origin, result: pending };
+    const applied: SkillMutationResult = { status: 'applied', batchId: 'batch-source', origin, lesson: 'Source-bound rule.', operationsApplied: 1, rollbackId: 'rollback-source', changes: [], riskReasons: [] };
+    const state: SkillReviewState = { status: applied.status, origin, result: applied };
     let complete!: (value: SkillMutationResult) => void;
     const reviewSkillLearningAction = vi.fn<StoreState['reviewSkillLearningAction']>(() => new Promise<SkillMutationResult>((resolve) => { complete = resolve; }));
     const updateSkillLearningState = vi.fn<StoreState['updateSkillLearningState']>(async () => {});
     useStore.setState({ messages: [{ id: 'learning-message', role: 'assistant', text: '', localOnly: true, createdAt: 1, skillLearning: state }], reviewSkillLearningAction, updateSkillLearningState } satisfies Partial<StoreState>);
     await renderDock();
-    const approve = container.querySelector<HTMLButtonElement>('button[aria-label="批准修改"]');
-    expect(approve).not.toBeNull();
-    await act(async () => { approve!.click(); });
-    expect(reviewSkillLearningAction).toHaveBeenCalledExactlyOnceWith(state, 'approve', 'batch-source');
+    const rollback = container.querySelector<HTMLButtonElement>('button[aria-label="撤销修改"]');
+    expect(rollback).not.toBeNull();
+    await act(async () => { rollback!.click(); });
+    expect(reviewSkillLearningAction).toHaveBeenCalledExactlyOnceWith(state, 'rollback', 'rollback-source');
     await act(async () => { useStore.setState({ activeWorkspaceId: 'ws-other', activeSessionId: 'session-other', messages: [] }); });
-    const result = { ...pending, status: 'applied' as const, operationsApplied: 1, rollbackId: 'rollback-source' };
+    const result = { ...applied, status: 'rejected' as const, operationsApplied: 0, rollbackId: undefined };
     await act(async () => { complete(result); });
-    expect(updateSkillLearningState).toHaveBeenCalledExactlyOnceWith('learning-message', { ...state, status: 'applied', action: 'approve', result, error: undefined });
+    expect(updateSkillLearningState).toHaveBeenCalledExactlyOnceWith('learning-message', { ...state, status: 'rejected', action: 'rollback', result, error: undefined });
   });
 
-  it('does not save or claim an approval result whose cwd differs from the frozen message source', async () => {
+  it('does not save or claim a rollback result whose cwd differs from the frozen message source', async () => {
     const origin = { hostId: 'local', workspaceId: 'ws-cwd', sessionId: 'session-cwd', turnId: 'turn-cwd', runId: 'run-cwd', cwd: 'E:/Source' };
-    const pending: SkillMutationResult = { status: 'awaiting_approval', batchId: 'batch-cwd', origin, lesson: 'Frozen cwd.', operationsApplied: 0, changes: [], riskReasons: [] };
-    const state: SkillReviewState = { status: pending.status, origin, result: pending };
-    const reviewSkillLearningAction = vi.fn<StoreState['reviewSkillLearningAction']>(async () => ({ ...pending, status: 'applied' as const, operationsApplied: 1, origin: { ...origin, cwd: 'E:/Another' } }));
+    const applied: SkillMutationResult = { status: 'applied', batchId: 'batch-cwd', origin, lesson: 'Frozen cwd.', operationsApplied: 1, rollbackId: 'rollback-cwd', changes: [], riskReasons: [] };
+    const state: SkillReviewState = { status: applied.status, origin, result: applied };
+    const reviewSkillLearningAction = vi.fn<StoreState['reviewSkillLearningAction']>(async () => ({ ...applied, origin: { ...origin, cwd: 'E:/Another' } }));
     const updateSkillLearningState = vi.fn<StoreState['updateSkillLearningState']>(async () => {});
     useStore.setState({ messages: [{ id: 'learning-cwd', role: 'assistant', text: '', localOnly: true, createdAt: 1, skillLearning: state }], reviewSkillLearningAction, updateSkillLearningState } satisfies Partial<StoreState>);
     await renderDock();
-    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="批准修改"]')!.click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="撤销修改"]')!.click(); });
     expect(updateSkillLearningState).not.toHaveBeenCalled();
     expect(container.querySelector('article [role="alert"]')?.textContent).toContain('SKILL_RESULT_ORIGIN_MISMATCH');
-    expect(container.querySelector('article [role="status"]')?.textContent).toContain('待批准');
+    expect(container.querySelector('article [role="status"]')?.textContent).toContain('经验已保存');
   });
 
   it('preserves an empty /learn draft and explains that lesson text is required', async () => {

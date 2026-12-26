@@ -380,6 +380,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_claude_runtime_attaches_real_mcp_and_removes_private_config_after_exit() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let f = Fixture::new("production-claude-attach");
         let source = source(&f);
         persisted(&f, &source);
@@ -444,6 +445,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_off_disabled_and_unknown_adapters_never_attach_skill_authority() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let app = headless_app();
         for (label, adapter, enabled, mode) in [
             ("off", "claude-code", true, crate::skills::LearningMode::Off),
@@ -507,6 +509,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_enabled_invalid_source_fails_closed_without_ordinary_fallback() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let f = Fixture::new("production-native-invalid-source");
         let source = source(&f);
         let host = Arc::new(SkillDesktopHost::new(f.global()));
@@ -549,6 +552,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_normal_exit_drains_claude_native_tail_before_owner_revocation() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let f = Fixture::new("production-native-normal-tail");
         let source = source(&f);
         persisted(&f, &source);
@@ -644,6 +648,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_scope_merges_original_project_mcp_servers_without_workspace_config_writes() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let f = Fixture::new("production-project-mcp-merge");
         let source = source(&f);
         persisted(&f, &source);
@@ -716,6 +721,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_failed_terminal_revokes_before_killing_lingering_transport() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let f = Fixture::new("production-failed-terminal-revoke");
         let source = source(&f);
         persisted(&f, &source);
@@ -776,6 +782,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_failed_exit_revokes_before_terminating_remaining_child_tree() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let f = Fixture::new("production-failed-exit-revoke");
         let source = source(&f);
         persisted(&f, &source);
@@ -843,6 +850,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_transport_error_revokes_skill_authority_before_process_termination() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let f = Fixture::new("production-error-revoke-order");
         let source = source(&f);
         persisted(&f, &source);
@@ -915,6 +923,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_cancellation_after_accept_before_register_creates_no_authority() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let f = Fixture::new("production-cancel-accept-register");
         let source = source(&f);
         persisted(&f, &source);
@@ -948,6 +957,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_cancellation_before_spawn_never_launches_a_child() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let f = Fixture::new("production-cancel-before-spawn");
         let source = source(&f);
         persisted(&f, &source);
@@ -1002,6 +1012,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_cancellation_between_spawn_and_pid_registration_remains_cancelled() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let f = Fixture::new("production-cancel-pid-window");
         let source = source(&f);
         persisted(&f, &source);
@@ -1069,6 +1080,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_codex_completion_waits_for_native_tail_drain_without_attaching_skills() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         use tauri::Listener;
         let f = Fixture::new("production-codex-tail");
         let source = source(&f);
@@ -1146,6 +1158,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_native_parser_records_child_evidence_before_ui_with_request_correlation() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         use tauri::Listener;
         let f = Fixture::new("production-parser-ingress");
         let source = source(&f);
@@ -1271,6 +1284,7 @@ mod tests {
 
     #[test]
     fn native_cli_request_cancellation_revokes_dispatcher_before_any_pid_exists() {
+        let _cli_accept_guard = crate::cli_accept_test_guard();
         let f = Fixture::new("native-launch-cancel");
         let source = source(&f);
         persisted(&f, &source);

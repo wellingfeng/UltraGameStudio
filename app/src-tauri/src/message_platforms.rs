@@ -136,6 +136,15 @@ struct GatewayCleanupOwner {
     #[cfg(test)]
     deny_kill: bool,
 }
+fn kill_gateway_transport(child: &mut Child) -> std::io::Result<()> {
+    #[cfg(unix)]
+    unsafe {
+        // Gateway children are spawned with process_group(0); terminate the whole
+        // group so descendants cannot keep stdout/stdin pipes open afterwards.
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    child.kill()
+}
 impl native_background::lifecycle::Cleanup for GatewayCleanupOwner {
     fn poll(&mut self) -> bool {
         if let Some(child) = &mut self.child {
@@ -144,7 +153,7 @@ impl native_background::lifecycle::Cleanup for GatewayCleanupOwner {
             #[cfg(not(test))]
             let kill = true;
             if kill {
-                let _ = child.kill();
+                let _ = kill_gateway_transport(child);
             }
             match child.try_wait() {
                 Ok(Some(_)) => {
@@ -235,7 +244,7 @@ impl GatewayState {
                     "owned fixture kill fault",
                 ))
             } else {
-                child.kill()
+                kill_gateway_transport(child)
             }
         })
     }
@@ -253,19 +262,40 @@ impl GatewayState {
                 let _ = sender.send(Err("消息网关已关闭。".into()));
             }
         }
+        // Retire this generation's request map so a delayed EOF cleanup holding
+        // an old clone cannot drain requests queued on the replacement gateway.
+        self.pending = Default::default();
         let Some(key) = self.root_key else {
             return self.root.state();
         };
         self.root.pending(key);
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
         if let Some(child) = &mut self.child {
             let _ = kill(child);
-            if native_background::wait_child_until(
-                child,
-                std::time::Instant::now() + Duration::from_millis(500),
-            )
-            .is_ok()
-            {
+            if native_background::wait_child_until(child, deadline).is_ok() {
                 self.child.take();
+            }
+        }
+        if self.child.is_none() {
+            if let Some(stdin) = self.stdin.as_ref() {
+                while !stdin.cleanup_complete() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if stdin.cleanup_complete() {
+                    self.stdin = None;
+                }
+            }
+            if let Some(reader) = self.reader.as_ref() {
+                while !reader.is_finished() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if reader.is_finished() {
+                    if let Some(handle) = self.reader.take() {
+                        if handle.join().is_err() {
+                            self.unknown_obligations = true;
+                        }
+                    }
+                }
             }
         }
         if self.child.is_none()
@@ -386,6 +416,7 @@ fn start_gateway_process(
             return Err("消息网关清理 Pending，拒绝替代进程。".into());
         }
         state.root_key = Some(state.root.reserve()?);
+        state.unknown_obligations = false;
         let generation = {
             let mut cache = state.statuses.lock().map_err(|_| "消息网关状态锁失败。")?;
             let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1232,9 +1263,26 @@ mod pipe_receipt_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct GatewayRootTestGuard(Option<std::sync::MutexGuard<'static, ()>>);
+    impl Drop for GatewayRootTestGuard {
+        fn drop(&mut self) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while matches!(gateway_root().state(), native_background::lifecycle::CleanupState::Pending(_))
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.0.take();
+        }
+    }
+    fn gateway_default_root_test_guard() -> GatewayRootTestGuard {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        GatewayRootTestGuard(Some(LOCK.lock().unwrap_or_else(|e| e.into_inner())))
+    }
     #[cfg(windows)]
     #[test]
     fn gateway_cleanup_pending_keeps_original_child_and_blocks_replacement() {
+        let _gateway_root_guard = gateway_default_root_test_guard();
         use std::io::Write;
         use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
@@ -1335,7 +1383,8 @@ mod tests {
         fixture_child_with_code("setInterval(()=>{},1000)")
     }
     fn fixture_child_with_code(code: &str) -> Result<Child, String> {
-        let root = std::path::PathBuf::from(std::env::var("UGS_MEMORY_TEST_ROOT").unwrap()).join("gateway");
+        let base = std::env::var_os("UGS_MEMORY_TEST_ROOT").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = base.join("gateway");
         std::fs::create_dir_all(&root).unwrap();
         crate::new_spawn_command("node").args(["-e", code])
             .current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
@@ -1343,6 +1392,7 @@ mod tests {
     }
     #[test]
     fn gateway_writer_init_failure_restores_clean_state_and_retry_starts() {
+        let _gateway_root_guard = gateway_default_root_test_guard();
         let state = Mutex::new(GatewayState::default());
         let mut pid = 0;
         let began = std::time::Instant::now();
@@ -1367,6 +1417,7 @@ mod tests {
     }
     #[test]
     fn gateway_eof_lingering_child_immediate_retry_starts_new_generation() {
+        let _gateway_root_guard = gateway_default_root_test_guard();
         let mut state = GatewayState::default();
         #[cfg(windows)]
         let spawn_eof = || {

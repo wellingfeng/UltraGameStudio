@@ -539,6 +539,41 @@ async function migrateLocalStorageSecrets(): Promise<void> {
   rawRemove(FREE_PROXY_TOKEN_STORAGE);
 }
 
+export function isKeychainInteractionError(error: unknown): boolean {
+  const message = (
+    error instanceof Error ? error.message : String(error ?? '')
+  ).toLowerCase();
+  if (!message) return false;
+  if (/(?:^|[^0-9])-(?:128|25291|25292|25293|25294|25295|25308|25245)(?:$|[^0-9])/.test(message)) {
+    return true;
+  }
+  if (
+    message.includes('password cannot be utf-8') ||
+    message.includes('longer than platform limit') ||
+    message.includes('attribute ')
+  ) {
+    return false;
+  }
+  return [
+    'usercancel',
+    'user canceled',
+    'user cancelled',
+    'canceled',
+    'cancelled',
+    'errsec',
+    'keychain',
+    'passphrase',
+    'interaction not allowed',
+    'interaction is not allowed',
+    'interactionnotallowed',
+    "couldn't access platform secure storage",
+    'platform secure storage failure',
+    'user name or password is incorrect',
+    '取消',
+    '钥匙串',
+  ].some((token) => message.includes(token));
+}
+
 async function loadSecureStorage(): Promise<void> {
   initializationError = null;
   try {
@@ -553,16 +588,32 @@ async function loadSecureStorage(): Promise<void> {
       for (const name of SECRET_NAMES) {
         cacheLoadedSecret(name, loaded);
       }
-    } catch {
-      // One damaged record must not hide every other healthy secret.
-      await Promise.all(SECRET_NAMES.map(async (name) => {
-        try {
-          const loaded = await secureSecretGetMany([name]);
-          cacheLoadedSecret(name, loaded);
-        } catch (error) {
-          secretReadErrors.set(name, error);
+    } catch (batchError) {
+      if (isKeychainInteractionError(batchError)) {
+        // A denied/cancelled OS keychain prompt must not fan out into per-key prompts.
+        for (const name of SECRET_NAMES) {
+          secretReadErrors.set(name, batchError);
         }
-      }));
+      } else {
+        // One damaged record must not hide every other healthy secret. Retry
+        // sequentially so at most one native prompt can be open at a time.
+        const attempted = new Set<string>();
+        for (const name of SECRET_NAMES) {
+          attempted.add(name);
+          try {
+            const loaded = await secureSecretGetMany([name]);
+            cacheLoadedSecret(name, loaded);
+          } catch (error) {
+            secretReadErrors.set(name, error);
+            if (isKeychainInteractionError(error)) {
+              for (const rest of SECRET_NAMES) {
+                if (!attempted.has(rest)) secretReadErrors.set(rest, error);
+              }
+              break;
+            }
+          }
+        }
+      }
     }
     readsCompleted = true;
     // Neither complete mirrors nor readback prove freshness of an unreadable

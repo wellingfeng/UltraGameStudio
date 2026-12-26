@@ -3,6 +3,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { tauriAvailable } from '@/lib/tauri';
 import AIDock from './AIDock';
+import { MainSurfaceProvider } from '@/components/MainSurface';
+import FilePreviewLightboxHost from '@/components/ai/FilePreviewLightboxHost';
+import { useFilePreviewLightbox } from '@/store/filePreviewLightbox';
 import { MESSAGE_FILE_CHIP_LIMIT } from '@/components/ai/lib/fileChipBudget';
 import { defaultBlueprint } from '@/core/defaultBlueprint';
 import {
@@ -44,6 +47,7 @@ class ResizeObserverStub {
   ResizeObserverStub as typeof ResizeObserver;
 
 function resetStore(): void {
+  useFilePreviewLightbox.getState().close();
   useStore.setState({
     mode: 'design',
     workflow: defaultBlueprint('Paste image'),
@@ -74,7 +78,12 @@ async function renderDock(): Promise<{
   const root: Root = createRoot(container);
 
   await act(async () => {
-    root.render(<AIDock />);
+    root.render(
+      <MainSurfaceProvider>
+        <AIDock />
+        <FilePreviewLightboxHost />
+      </MainSurfaceProvider>,
+    );
   });
 
   return {
@@ -84,6 +93,7 @@ async function renderDock(): Promise<{
         root.unmount();
       });
       container.remove();
+      useFilePreviewLightbox.getState().close();
     },
   };
 }
@@ -417,9 +427,8 @@ describe('AIDock pasted clipboard images', () => {
         'app/src/App.tsx',
         { cwd: 'E:\\UltraGameStudio' },
       );
-      expect(view.container.textContent).toContain(
-        'E:\\UltraGameStudio\\app\\src\\App.tsx',
-      );
+      expect(document.body.querySelector('[data-file-lightbox]')).not.toBeNull();
+      expect(document.body.querySelector('[data-file-lightbox]')?.textContent).toContain('export {}');
     } finally {
       await view.cleanup();
     }

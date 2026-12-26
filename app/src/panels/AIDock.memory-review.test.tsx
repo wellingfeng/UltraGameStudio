@@ -99,7 +99,7 @@ it('records a completed review without changes in diagnostics without displaying
   expect(useStore.getState().messages).toBe(messages);
 });
 
-it('mounts resultless skill retry with the existing persisted-state controller', async () => {
+it('keeps resultless failed skill reviews and automatic retries out of chat', async () => {
   const origin = { hostId: 'local', workspaceId: source.workspaceId, sessionId: source.sessionId, turnId: 'u1', runId: 'resultless-retry' };
   const state: SkillReviewState = { status: 'failed', origin, error: 'SKILL_REVIEW_INTERRUPTED', resume: {
     job: { origin, userText: 'saved source fixture', finalAnswer: 'saved answer', evidence: [], loadedSkills: [], config: DEFAULT_SKILL_LEARNING_CONFIG },
@@ -108,11 +108,10 @@ it('mounts resultless skill retry with the existing persisted-state controller',
   const retry = vi.spyOn(storeApi, 'retryPersistedSkillLearning').mockResolvedValue(undefined);
   useStore.setState({ messages: useStore.getState().messages.map(message => message.id === 'a1' ? { ...message, skillLearning: state } : message) });
   await act(async () => root!.render(<AIDock layout="chat" />));
-  const button = container.querySelector<HTMLButtonElement>('[aria-label="重新复盘"]');
-  expect(button).not.toBeNull();
-  await act(async () => button!.click());
-  expect(retry).toHaveBeenCalledExactlyOnceWith(state);
-  expect(button?.closest('[data-ugs-message-row]')?.textContent).not.toContain('经验已保存');
+  expect(container.querySelector('[aria-label="重新复盘"]')).toBeNull();
+  expect(container.querySelector('article.ugs-skill-review')).toBeNull();
+  expect(retry).not.toHaveBeenCalled();
+  expect(useStore.getState().messages.find(message => message.id === 'a1')?.text).toBe('第一轮原始回答');
 });
 
 it('keeps the exact producer assistant binding when a queued user input precedes its reply', async () => {
@@ -204,21 +203,28 @@ it('keeps an unconfirmed saved in-flight phase out of chat after remount', async
   expect(model.review).not.toHaveBeenCalled();
 });
 
-it('opens the actual settings dialog from a queued result and can reach Memory approvals', async () => {
+it('keeps queued memory approvals out of chat while still reaching Memory approvals in settings', async () => {
   const journal = await loadMemoryReviewJournal();
   await saveMemoryReviewJournal(journal.raw, { ...journal.value, jobs: [{ id: 'approval', source: { ...source, runId: 'approval' },
     phase: 'awaiting_approval', appliedOps: 0, queuedOps: 1, updatedAt: 12 }] });
   await act(async () => root!.render(<AIDock layout="chat" />));
-  const open = container.querySelector<HTMLButtonElement>('[data-ugs-memory-review="approval"] button');
-  expect(open).not.toBeNull();
-  await act(async () => open!.click());
-  await act(async () => { await import('./SettingsModal'); });
-  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
-  const tab = document.querySelector<HTMLButtonElement>('#settings-tab-memory');
-  expect(tab).not.toBeNull();
-  await act(async () => tab!.click());
-  expect(document.querySelector('#settings-panel-memory')).not.toBeNull();
-  expect(model.review).not.toHaveBeenCalled();
+  expect(container.querySelector('[data-ugs-memory-review="approval"]')).toBeNull();
+  const { default: SettingsModal } = await import('./SettingsModal');
+  const settingsHost = document.createElement('div');
+  document.body.appendChild(settingsHost);
+  const settingsRoot = createRoot(settingsHost);
+  try {
+    await act(async () => { settingsRoot.render(<SettingsModal onClose={() => {}} />); });
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    const tab = document.querySelector<HTMLButtonElement>('#settings-tab-memory');
+    expect(tab).not.toBeNull();
+    await act(async () => tab!.click());
+    expect(document.querySelector('#settings-panel-memory')).not.toBeNull();
+    expect(model.review).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => settingsRoot.unmount());
+    settingsHost.remove();
+  }
 });
 
 it.each(['workspace', 'session', 'turn', 'source'] as const)('never attaches a %s mismatch to the latest answer', async mismatch => {

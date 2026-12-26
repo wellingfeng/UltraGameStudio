@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, link, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
-import { hostname } from 'node:os';
+import { homedir, hostname, tmpdir } from 'node:os';
 import { isMap, parseDocument } from 'yaml';
 import { createSkillCandidateService } from './skill-candidate-service.mjs';
 
@@ -10,7 +10,7 @@ const MAX_SUPPORT_CHARS = 1_000_000;
 const SUPPORT_ROOTS = new Set(['references', 'templates', 'scripts', 'assets']);
 const EXTERNAL_ROOTS = ['skills', '.claude/skills', '.codex/skills', '.agents/skills', '.gemini/skills'];
 const sha = (value) => createHash('sha256').update(value).digest('hex');
-const inside = (root, path) => { const rel = relative(root, path); return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel)); };
+const inside = (root, path) => { const rel = relative(root, path); return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)); };
 
 /** Real YAML parsing, shared by the legacy slash catalog and the write host. */
 export function parseSkillFrontmatter(text, fallbackName = '', { strict = false } = {}) {
@@ -83,32 +83,61 @@ function skillFilePath(path = 'SKILL.md') {
   return path;
 }
 
-/** Fail closed for symlinks/junctions on EVERY existing ancestor, not just leaf. */
-export async function assertSafeSkillPath(path, { allowMissing = false } = {}) {
+/** Fail closed for symlinks/junctions on EVERY existing ancestor below the trusted root. */
+export async function assertSafeSkillPath(path, { allowMissing = false, root } = {}) {
   const target = resolve(path);
-  const base = parse(target).root;
-  let current = base;
-  for (const segment of relative(base, target).split(sep).filter(Boolean)) {
+  const lexicalBase = root ? resolve(root) : parse(target).root;
+  if (root && !inside(lexicalBase, target)) throw new Error('skill path escapes trusted root');
+  const baseReal = root ? await realpath(lexicalBase).catch((error) => {
+    if (allowMissing && error.code === 'ENOENT') return null;
+    throw error;
+  }) : lexicalBase;
+  if (baseReal === null) return target;
+  let current = lexicalBase;
+  let canonicalCurrent = baseReal;
+  for (const segment of relative(lexicalBase, target).split(sep).filter(Boolean)) {
     current = join(current, segment);
+    canonicalCurrent = join(canonicalCurrent, segment);
     let info;
-      try {
-        const siblings = await readdir(dirname(current));
-        if (siblings.some((name) => name.toLowerCase() === segment.toLowerCase() && name !== segment)) throw new Error('case-insensitive skill path alias rejected');
-        info = await lstat(current);
-      } catch (error) {
+    try {
+      const siblings = await readdir(dirname(current));
+      if (siblings.some((name) => name.toLowerCase() === segment.toLowerCase() && name !== segment)) throw new Error('case-insensitive skill path alias rejected');
+      info = await lstat(current);
+    } catch (error) {
       if (allowMissing && error.code === 'ENOENT') return target;
       throw error;
     }
     if (info.isSymbolicLink()) throw new Error('skill path contains a symlink or junction');
     const resolved = await realpath(current).catch((error) => { if (allowMissing && error.code === 'ENOENT') return null; throw error; });
     if (resolved === null) return target;
-    if (resolve(resolved).toLowerCase() !== resolve(current).toLowerCase()) throw new Error('skill path contains a redirected ancestor');
+    if (resolve(resolved).toLowerCase() !== resolve(canonicalCurrent).toLowerCase()) throw new Error('skill path contains a redirected ancestor');
   }
   return target;
 }
 
-async function readText(path, main = false) {
-  await assertSafeSkillPath(path);
+export async function workspaceBoundary(workspace) {
+  workspace = resolve(workspace);
+  const candidates = [tmpdir(), homedir()].map((value) => resolve(value)).filter((value) => inside(value, workspace));
+  if (candidates.length) {
+    candidates.sort((a, b) => b.length - a.length);
+    return candidates[0];
+  }
+  let cursor = workspace;
+  for (;;) {
+    try {
+      const [info, real] = await Promise.all([lstat(cursor), realpath(cursor)]);
+      if (!info.isSymbolicLink() && resolve(real).toLowerCase() === cursor.toLowerCase()) return cursor;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) return cursor;
+    cursor = parent;
+  }
+}
+
+async function readTextAt(path, main = false, boundary) {
+  await assertSafeSkillPath(path, { root: boundary });
   const info = await lstat(path);
   if (!info.isFile() || info.size > (main ? MAX_MAIN_CHARS * 4 : MAX_SUPPORT_CHARS * 4)) throw new Error('skill file exceeds full-read limit or is not a regular file');
   const bytes = await readFile(path);
@@ -116,11 +145,11 @@ async function readText(path, main = false) {
   if (content.length > (main ? MAX_MAIN_CHARS : MAX_SUPPORT_CHARS) || content.includes('\0')) throw new Error('skill file exceeds full-read limit or is binary');
   return { content, hash: sha(bytes) };
 }
-async function packageFiles(dir) {
+async function packageFilesAt(dir, boundary) {
   const files = [];
   async function walk(path, prefix, depth) {
     if (depth > 12 || files.length > 400) throw new Error('skill package exceeds limits');
-    await assertSafeSkillPath(path);
+    await assertSafeSkillPath(path, { root: boundary });
     const children = await readdir(path, { withFileTypes: true });
     children.sort((a, b) => a.name.localeCompare(b.name));
     for (const child of children) {
@@ -136,17 +165,17 @@ async function packageFiles(dir) {
   return files.sort();
 }
 
-async function fullPackageSnapshot(dir) {
+async function fullPackageSnapshotAt(dir, boundary) {
   const files = [];
   const directories = [];
   async function walk(path, prefix, depth) {
     if (depth > 12 || files.length > 400) throw new Error('skill package exceeds archive limits');
-    await assertSafeSkillPath(path);
+    await assertSafeSkillPath(path, { root: boundary });
     for (const child of (await readdir(path, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
       validateSegment(child.name);
       const filePath = prefix ? `${prefix}/${child.name}` : child.name;
       const target = join(path, child.name);
-      await assertSafeSkillPath(target);
+      await assertSafeSkillPath(target, { root: boundary });
       if (child.isDirectory()) { directories.push(filePath); await walk(target, filePath, depth + 1); }
       else if (child.isFile()) {
         if ((await lstat(target)).size > MAX_SUPPORT_CHARS * 4) throw new Error('skill package file exceeds archive limits');
@@ -205,18 +234,18 @@ function remoteSkillConfig(value, prior = DEFAULT_REMOTE_SKILL_CONFIG) {
   return next;
 }
 
-async function durableJson(path, value) {
-  await assertSafeSkillPath(path, { allowMissing: true });
+async function durableJsonAt(path, value, boundary) {
+  await assertSafeSkillPath(path, { allowMissing: true, root: boundary });
   const temp = `${path}.${randomUUID()}.tmp`;
   const handle = await open(temp, 'wx', 0o600);
   try { await handle.writeFile(JSON.stringify(value)); await handle.sync(); } finally { await handle.close(); }
   await rename(temp, path);
 }
 
-async function installRecoveryCopy(source, target, main) {
+async function installRecoveryCopyAt(source, target, main, boundary) {
   // A writable restored target must not share an inode with its only backup.
   // Link a detached fsynced copy exclusively; a concurrent target wins EEXIST.
-  const snapshot = await readText(source, main);
+  const snapshot = await readTextAt(source, main, boundary);
   const copy = join(dirname(source), `restore-${randomUUID()}`);
   const handle = await open(copy, 'wx', 0o600);
   try { await handle.writeFile(snapshot.content); await handle.sync(); } finally { await handle.close(); }
@@ -227,7 +256,7 @@ function knownDeadOwner(owner) {
   if (owner?.hostname !== hostname() || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false;
   try { process.kill(owner.pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; }
 }
-async function claimDeadLockReaper(stateDir, existing, candidate, owner) {
+async function claimDeadLockReaper(stateDir, existing, candidate, owner, boundary) {
   // Immutable per-owner claims serialize compare-and-unlink. A crashed reaper
   // is superseded by another immutable claim, never by deleting its live guard.
   // Keep the small claims as tombstones: removing one could revive a delayed
@@ -238,7 +267,7 @@ async function claimDeadLockReaper(stateDir, existing, candidate, owner) {
     if (typeof token !== 'string' || !/^[a-f0-9-]{36}$/.test(token) || seen.has(token)) return false;
     seen.add(token);
     const claim = join(stateDir, `reap-${token}.json`);
-    await assertSafeSkillPath(claim, { allowMissing: true });
+    await assertSafeSkillPath(claim, { allowMissing: true, root: boundary });
     try { await link(candidate, claim); return true; } catch (error) { if (error.code !== 'EEXIST') throw error; }
     const reaper = await readFile(claim, 'utf8').then(JSON.parse).catch(() => null);
     if (reaper?.token === owner.token) return true;
@@ -248,7 +277,7 @@ async function claimDeadLockReaper(stateDir, existing, candidate, owner) {
   return false;
 }
 
-async function acquireRootLock(stateDir, timeoutMs) {
+async function acquireRootLockAt(stateDir, timeoutMs, boundary) {
   const lock = join(stateDir, 'root.lock');
   const token = randomUUID();
   const owner = { version: 1, pid: process.pid, hostname: hostname(), token, acquiredAt: Date.now() };
@@ -260,11 +289,11 @@ async function acquireRootLock(stateDir, timeoutMs) {
   try { await handle.writeFile(JSON.stringify(owner)); await handle.sync(); } finally { await handle.close(); }
   try {
     for (;;) {
-      await assertSafeSkillPath(lock, { allowMissing: true });
+      await assertSafeSkillPath(lock, { allowMissing: true, root: boundary });
       try { await link(candidate, lock); break; } catch (error) { if (error.code !== 'EEXIST') throw error; }
       const existing = await readFile(lock, 'utf8').then(JSON.parse).catch((error) => { if (error.code === 'ENOENT') return null; return {}; });
       if (!existing) continue;
-      if (knownDeadOwner(existing) && await claimDeadLockReaper(stateDir, existing, candidate, owner)) {
+      if (knownDeadOwner(existing) && await claimDeadLockReaper(stateDir, existing, candidate, owner, boundary)) {
         const current = await readFile(lock, 'utf8').then(JSON.parse).catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
         if (current?.token === existing.token && knownDeadOwner(current)) await unlink(lock).catch((error) => { if (error.code !== 'ENOENT') throw error; });
         continue;
@@ -283,6 +312,14 @@ async function acquireRootLock(stateDir, timeoutMs) {
 export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInjector, lockTimeoutMs = 5000, candidateService }) {
   if (!dir || !hostId || !workspaceId) throw new Error('trusted dir/hostId/workspaceId are required');
   const workspace = resolve(dir);
+  const boundaryPromise = workspaceBoundary(workspace);
+  const checkPath = async (target, opts) => assertSafeSkillPath(target, { ...opts, root: await boundaryPromise });
+  const readText = async (target, main) => readTextAt(target, main, await boundaryPromise);
+  const packageFiles = async (dir) => packageFilesAt(dir, await boundaryPromise);
+  const fullPackageSnapshot = async (dir) => fullPackageSnapshotAt(dir, await boundaryPromise);
+  const durableJson = async (target, value) => durableJsonAt(target, value, await boundaryPromise);
+  const installRecoveryCopy = async (source, target, main) => installRecoveryCopyAt(source, target, main, await boundaryPromise);
+  const acquireRootLock = async (dir, timeoutMs) => acquireRootLockAt(dir, timeoutMs, await boundaryPromise);
   // Node CLI shares the local authoritative file. Remote hosts inject a
   // server-derived namespaced service, never a namespace supplied in a request.
   const candidates = candidateService ?? createSkillCandidateService({ dir: workspace });
@@ -300,12 +337,12 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
     return bound.sessionId === origin.sessionId;
   }
   async function loadState() {
-    await assertSafeSkillPath(workspace);
-    await assertSafeSkillPath(stateDir, { allowMissing: true });
+    await checkPath(workspace);
+    await checkPath(stateDir, { allowMissing: true });
     await mkdir(stateDir, { recursive: true });
-    await assertSafeSkillPath(stateDir);
+    await checkPath(stateDir);
     const path = join(stateDir, 'state.json');
-    await assertSafeSkillPath(path, { allowMissing: true });
+    await checkPath(path, { allowMissing: true });
     try { return JSON.parse(await readFile(path, 'utf8')); } catch (error) {
       if (error.code !== 'ENOENT') throw error;
       return { version: 1, policies: {}, receipts: {}, history: [], usage: {} };
@@ -317,7 +354,7 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
   async function catalog(state) {
     const entries = [];
     async function scan(sourceRoot, id, scope, source, readOnly) {
-      await assertSafeSkillPath(sourceRoot, { allowMissing: true });
+      await checkPath(sourceRoot, { allowMissing: true });
       let names;
       try { names = await readdir(sourceRoot, { withFileTypes: true }); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
       names.sort((a, b) => a.name.localeCompare(b.name));
@@ -343,7 +380,7 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
     for (const [skillId, archived] of Object.entries(state.archives ?? {})) {
       if (entries.some((entry) => entry.skillId === skillId)) throw new Error('archived skill has an external active duplicate; manual recovery required');
       const dir = join(root, archived.storage);
-      await assertSafeSkillPath(dir);
+      await checkPath(dir);
       const files = await packageFiles(dir);
       const main = await readText(join(dir, 'SKILL.md'), true);
       const meta = parseSkillFrontmatter(main.content, archived.entry.name);
@@ -506,7 +543,7 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
       const operation = intent.operations[index];
       await faultInjector?.({ point: 'before_operation', index, batchId: intent.batchId });
       const target = join(root, operation.target);
-      await assertSafeSkillPath(target, { allowMissing: true });
+      await checkPath(target, { allowMissing: true });
       operation.phase = 'reserving';
       await durableJson(join(transactionDir, 'intent.json'), intent);
       if (operation.createPackage) {
@@ -542,7 +579,7 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
       if (operation.phase === 'staged' || operation.phase === 'recovered') continue;
       await faultInjector?.({ point: 'before_recovery', index, batchId: intent.batchId });
       const target = join(root, operation.target);
-      await assertSafeSkillPath(target, { allowMissing: true });
+      await checkPath(target, { allowMissing: true });
       const reservedPath = join(transactionDir, `reserved-${index}`);
       const reservedInfo = await lstat(reservedPath).catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
       const current = await readText(target, operation.filePath === 'SKILL.md').catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
@@ -636,7 +673,7 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
   async function approve(input, state) {
     if (typeof input.batchId !== 'string' || !/^batch_[a-f0-9-]{36}$/.test(input.batchId)) throw new Error('invalid approval batchId');
     const transactionDir = join(stateDir, 'transactions', input.batchId);
-    await assertSafeSkillPath(join(transactionDir, 'intent.json'));
+    await checkPath(join(transactionDir, 'intent.json'));
     const intent = JSON.parse(await readFile(join(transactionDir, 'intent.json'), 'utf8'));
     bindOrigin(intent.origin);
     const result = intent.result;
@@ -682,7 +719,7 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
     if (typeof input.batchId !== 'string' || !/^batch_[a-f0-9-]{36}$/.test(input.batchId)) throw new Error('invalid rejection batchId');
     const transactionDir = join(stateDir, 'transactions', input.batchId);
     const intentPath = join(transactionDir, 'intent.json');
-    await assertSafeSkillPath(intentPath);
+    await checkPath(intentPath);
     const intent = JSON.parse(await readFile(intentPath, 'utf8'));
     bindOrigin(intent.origin);
     if (intent.status !== 'awaiting_approval') return intent.result;
@@ -698,7 +735,7 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
   async function rollback(input, origin, state) {
     if (typeof input.rollbackId !== 'string' || !/^rollback_batch_[a-f0-9-]{36}$/.test(input.rollbackId)) throw new Error('invalid rollbackId');
     const originalDir = join(stateDir, 'transactions', input.rollbackId.slice('rollback_'.length));
-    await assertSafeSkillPath(join(originalDir, 'intent.json'));
+    await checkPath(join(originalDir, 'intent.json'));
     const original = JSON.parse(await readFile(join(originalDir, 'intent.json'), 'utf8'));
     bindOrigin(original.origin);
     const result = mutation(origin, `Rollback: ${original.result.lesson}`);
@@ -746,7 +783,7 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
     if ((await readdir(root)).some((item) => item.toLowerCase() === name.toLowerCase())) throw new Error('CAS conflict: imported skill already exists');
     const result = mutation(origin, `Import ${source.name} from ${source.source}.`);
     const transactionDir = join(stateDir, 'transactions', result.batchId);
-    await assertSafeSkillPath(transactionDir, { allowMissing: true });
+    await checkPath(transactionDir, { allowMissing: true });
     await mkdir(transactionDir, { recursive: true });
     const operations = [];
     for (const filePath of source.files) {
@@ -794,13 +831,13 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
     if (!restoring && (entry.pinned || entry.contentLocked)) throw new Error('pinned or content-locked skill cannot be archived');
     const result = mutation(origin, restoring ? 'Restore archived skill package.' : 'Archive managed skill package.');
     const transactionDir = join(stateDir, 'transactions', result.batchId);
-    await assertSafeSkillPath(transactionDir, { allowMissing: true });
+    await checkPath(transactionDir, { allowMissing: true });
     await mkdir(transactionDir, { recursive: true });
     const from = restoring ? join(root, stored.storage) : entryDir(entry);
     const storage = `.state/archives/${result.batchId}/${entry.relativePath}`;
     const to = restoring ? join(root, entry.relativePath) : join(root, storage);
-    await assertSafeSkillPath(from);
-    await assertSafeSkillPath(to, { allowMissing: true });
+    await checkPath(from);
+    await checkPath(to, { allowMissing: true });
     if (await lstat(to).catch((error) => { if (error.code === 'ENOENT') return null; throw error; })) throw new Error('CAS conflict: archive/restore destination exists');
     const snapshot = await fullPackageSnapshot(from);
     const move = { from: relative(root, from).split(sep).join('/'), to: relative(root, to).split(sep).join('/'), snapshot, entry, restoring, storage: restoring ? stored.storage : storage, phase: 'prepared' };
@@ -815,7 +852,7 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
         move.phase = 'installing';
         await durableJson(join(transactionDir, 'intent.json'), intent);
         for (const dir of snapshot.directories) await mkdir(join(to, dir), { recursive: true });
-        for (const file of snapshot.files) { await assertSafeSkillPath(join(to, file.filePath), { allowMissing: true }); await link(join(from, file.filePath), join(to, file.filePath)); }
+        for (const file of snapshot.files) { await checkPath(join(to, file.filePath), { allowMissing: true }); await link(join(from, file.filePath), join(to, file.filePath)); }
       } else {
         await rename(from, to); // destination is a private unique transaction slot
         move.phase = 'moved';
@@ -850,8 +887,8 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
     const from = join(root, move.from);
     const to = join(root, move.to);
     if (!inside(root, from) || !inside(root, to)) throw new Error('invalid package recovery target');
-    await assertSafeSkillPath(from, { allowMissing: true });
-    await assertSafeSkillPath(to, { allowMissing: true });
+    await checkPath(from, { allowMissing: true });
+    await checkPath(to, { allowMissing: true });
     const sourceExists = await lstat(from).catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
     const targetExists = await lstat(to).catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
     if (move.restoring) {
@@ -876,13 +913,13 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
   }
   async function recoverPending(state) {
     const transactions = join(stateDir, 'transactions');
-    await assertSafeSkillPath(transactions, { allowMissing: true });
+    await checkPath(transactions, { allowMissing: true });
     const names = await readdir(transactions, { withFileTypes: true }).catch((error) => { if (error.code === 'ENOENT') return []; throw error; });
     const blocked = [];
     const pendingNames = [];
     for (const name of names) {
       const path = join(transactions, name.name, 'intent.json');
-      await assertSafeSkillPath(path, { allowMissing: true });
+      await checkPath(path, { allowMissing: true });
       const value = await readFile(path, 'utf8').then(JSON.parse).catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
       pendingNames.push({ name, createdAt: value?.result?.createdAt ?? 0 });
     }
@@ -890,7 +927,7 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
       if (!name.isDirectory() || !/^batch_[a-f0-9-]{36}$/.test(name.name)) throw new Error('invalid transaction directory; manual recovery required');
       const transactionDir = join(transactions, name.name);
       const intentPath = join(transactionDir, 'intent.json');
-      await assertSafeSkillPath(intentPath, { allowMissing: true });
+      await checkPath(intentPath, { allowMissing: true });
       const intent = await readFile(intentPath, 'utf8').then(JSON.parse).catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
       if (!intent) continue; // staging-only orphan never touched a target
       validateIntent(intent, name.name);
@@ -959,7 +996,7 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
       // keep this auxiliary diagnostic with that receipt, not only state.json.
       try {
         const intentPath = join(stateDir, 'transactions', result.batchId, 'intent.json');
-        await assertSafeSkillPath(intentPath);
+        await checkPath(intentPath);
         const persisted = JSON.parse(await readFile(intentPath, 'utf8'));
         validateIntent(persisted, result.batchId);
         if (persisted.result.status === result.status) {
@@ -976,10 +1013,10 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
   async function request(input) {
     const origin = bindOrigin(input?.origin);
     const run = chain.then(async () => {
-      await assertSafeSkillPath(workspace);
-      await assertSafeSkillPath(stateDir, { allowMissing: true });
+      await checkPath(workspace);
+      await checkPath(stateDir, { allowMissing: true });
       await mkdir(stateDir, { recursive: true });
-      await assertSafeSkillPath(stateDir);
+      await checkPath(stateDir);
       const release = await acquireRootLock(stateDir, lockTimeoutMs);
       try {
       const state = await loadState();
@@ -1038,9 +1075,9 @@ export function createWorkspaceSkillService({ dir, hostId, workspaceId, faultInj
   }
   async function configRequest(value) {
     const run = chain.then(async () => {
-      await assertSafeSkillPath(stateDir, { allowMissing: true });
+      await checkPath(stateDir, { allowMissing: true });
       await mkdir(stateDir, { recursive: true });
-      await assertSafeSkillPath(stateDir);
+      await checkPath(stateDir);
       const release = await acquireRootLock(stateDir, lockTimeoutMs);
       try {
         const state = await loadState();
