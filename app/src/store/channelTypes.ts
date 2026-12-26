@@ -92,12 +92,13 @@ export interface AiEditChannel {
    * queued follow-up into this turn without cancelling it. Normal sends remain
    * in the per-session FIFO queue.
    *
-   * `native: true` means the CLI has a real in-turn steer channel (codex
-   * `turn/steer`, claude stream-json stdin, zcode `session/send`). `native:
-   * false` is the queue-steer fallback for adapters without one (gemini, kimi,
-   * grok, dsh, …): the queued message is confirmed immediately and leaves the
-   * "pending" badge, then rides the existing FIFO + full-history replay so it
-   * fires right after the current turn drains.
+   * `native: true` means the CLI has a native steer channel (codex `turn/steer`,
+   * claude stream-json stdin, zcode `session/send` run mid-turn; gemini/`agy`
+   * stream-json stdin queues a follow-up turn in the SAME process/conversation
+   * right after the current turn's `result`). `native: false` is the queue-steer
+   * fallback for adapters without one (kimi, grok, dsh, …): the queued message
+   * is confirmed immediately and leaves the "pending" badge, then rides the
+   * existing FIFO so it fires right after the current turn drains.
    */
   liveSteer?: {
     adapter: GatewaySelection['adapter'];

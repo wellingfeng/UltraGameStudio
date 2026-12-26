@@ -4,6 +4,7 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { FileActionsMenu, type FileActionItem } from './FileActionsMenu';
 
 const MENU_WIDTH = 176;
@@ -80,13 +81,14 @@ export function useFileActionsMenu() {
     };
   }, [menu, close]);
 
-  const element = menu ? (
+  const element = menu && typeof document !== 'undefined' ? createPortal(
     <FileActionsMenu
       x={menu.x}
       y={menu.y}
       items={menu.items}
       onDismiss={close}
-    />
+    />,
+    document.body,
   ) : null;
 
   return { menu, open, close, element };

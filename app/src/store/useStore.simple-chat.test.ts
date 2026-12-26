@@ -127,6 +127,7 @@ vi.mock('@/lib/sessionNotification', async () => {
 });
 
 import { useStore } from './useStore';
+import { runKey } from './sessionKey';
 import {
   addAiEditChannel,
   aiEditCommitMessages,
@@ -137,6 +138,7 @@ import {
   isActiveAiEditingSession,
   isWorkflowReadOnly,
   removeAiEditChannel,
+  runningChatSteerBehavior,
   sessionFromRecord,
   syncAndPersistSessionRunStatus,
   __resetSimpleChatRuntimeForTests,
@@ -911,6 +913,42 @@ describe('simple-workflow chat mode', () => {
     expect(orderDisplayMessages(useStore.getState().messages).filter((message) => message.role === 'user')
       .map((message) => message.text)).toEqual(['第二次修订 `E:/photo.png`']);
     expect(useStore.getState().messages.some((message) => message.text.includes('会话已中断'))).toBe(false);
+  });
+
+  it('steers a running Gemini revision into the same agy process turn queue instead of starting a second turn', async () => {
+    resetStore(simpleBlueprint('Gemini revision steer'));
+    tauriMocks.isTauri.mockReturnValue(true);
+    gatewayMocks.resolveDirectGatewayRoute.mockReturnValue(null);
+    gatewayMocks.resolveCliGatewayRoute.mockResolvedValue({ selection: { adapter: 'gemini', modelClass: 'default' },
+      adapter: 'gemini', modelClass: 'default', model: 'gemini-4-neon', transport: 'cli', mode: 'cli',
+      label: 'Gemini', source: 'global', cliCommand: 'agy' });
+    tauriMocks.aiCliSteerSupported.mockImplementation(async (adapter: string) => adapter === 'gemini');
+    let finish!: (text: string) => void;
+    tauriMocks.aiEditViaCli.mockImplementation(() => new Promise<string>((resolve) => { finish = resolve; }));
+    tauriMocks.steerAiCli.mockResolvedValue(true);
+
+    useStore.getState().sendPrompt('原始输入');
+    await waitFor(() => tauriMocks.aiEditViaCli.mock.calls.length === 1, 'running Gemini turn');
+    const runId = tauriMocks.aiEditViaCli.mock.calls[0][2].runId;
+    const { activeWorkspaceId, activeSessionId } = useStore.getState();
+    const sessionKey = runKey(activeWorkspaceId, activeSessionId);
+    expect(runningChatSteerBehavior(sessionKey)).toBe('after-turn');
+
+    const original = useStore.getState().messages.find((message) => message.role === 'user')!;
+    expect(useStore.getState().reviseChatMessage(original.id, '修订后的输入')).toBe(true);
+    await waitFor(() => tauriMocks.steerAiCli.mock.calls.length === 1, 'Gemini revision steer call');
+    expect(tauriMocks.steerAiCli).toHaveBeenCalledWith(runId, '修订后的输入');
+    await waitFor(() => useStore.getState().queuedChatMessageIds.length === 0, 'steered revision leaves pending badge');
+
+    // When the first turn's result drains, the queued revision must NOT fire a
+    // second aiEditViaCli process — agy runs it inside the same conversation.
+    finish('当前轮结果\n\n接续结果');
+    await waitFor(() => !useStore.getState().aiStreaming, 'Gemini turn completes');
+    expect(tauriMocks.aiEditViaCli).toHaveBeenCalledTimes(1);
+    expect(tauriMocks.cancelAiCli).not.toHaveBeenCalled();
+    expect(runningChatSteerBehavior(sessionKey)).toBe('idle');
+    expect(orderDisplayMessages(useStore.getState().messages).filter((m) => m.role === 'user')
+      .map((m) => m.text)).toEqual(['修订后的输入']);
   });
 
   it('keeps a rejected edited steer queued without cancelling or losing the edit', async () => {
@@ -6015,10 +6053,10 @@ describe('simple-workflow chat mode', () => {
     tauriMocks.isTauri.mockReturnValue(true);
     tauriMocks.tauriAvailable.mockReturnValue(true);
     gatewayMocks.resolveDirectGatewayRoute.mockReturnValue(null);
-    // gemini has no in-turn steer channel: aiCliSteerSupported resolves false,
-    // so liveSteer.native is false and the lightning action takes the
-    // queue-steer path — confirm the message (drop the pending badge) but
-    // leave it in the FIFO to fire after the current turn drains.
+    // When the backend probe reports no native steer channel (aiCliSteerSupported
+    // resolves false, e.g. an agy build without stream-json), liveSteer.native is
+    // false and the lightning action falls back to confirm-only: drop the pending
+    // badge but leave it in the FIFO to fire after the current turn drains.
     gatewayMocks.resolveCliGatewayRoute.mockResolvedValue({
       selection: { adapter: 'gemini', modelClass: 'gemini' },
       adapter: 'gemini',

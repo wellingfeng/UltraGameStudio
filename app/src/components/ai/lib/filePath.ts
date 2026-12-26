@@ -231,7 +231,9 @@ const KNOWN_EXT = new Set([
   'sublime-workspace', 'rules', 'mdc',
   // shaders / GPU
   'glsl', 'vert', 'frag', 'geom', 'tesc', 'tese', 'comp', 'hlsl', 'fx', 'fxh',
-  'wgsl', 'metal', 'shader', 'slang',
+  'wgsl', 'metal', 'shader', 'slang', 'usf', 'ush',
+  // unreal project / plugin descriptors
+  'uproject', 'uplugin',
   // browser-previewable images
   'png', 'apng', 'jpg', 'jpeg', 'jpe', 'jfif', 'pjpeg', 'pjp', 'gif', 'webp',
   'bmp', 'dib', 'ico', 'cur', 'svg', 'avif',

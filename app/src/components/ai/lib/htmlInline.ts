@@ -10,12 +10,18 @@
  *
  * This pure pre-pass rewrites a small allowlist of inline formatting tags to
  * their Markdown equivalents (`<b>`/`<strong>` -> `**`, `<i>`/`<em>` -> `*`,
- * `<code>` -> `` ` ``, `<del>`/`<s>`/`<strike>` -> `~~`, `<br>` -> line break) and
+ * `<code>` -> `` ` ``, `<del>`/`<s>`/`<strike>` -> `~~`, `<br>` -> line break,
+ * or a protected marker inside GFM table cells so rows never split) and
  * drops a couple of harmless wrappers (`<u>`, `<span>`). Tags are matched with
  * optional inner whitespace (`< / b >`) and optional attributes so sloppy output
  * is still cleaned. Code fences and inline code are masked out first so literal
  * tags inside code samples are preserved verbatim.
  */
+
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import { TABLE_BR_MARK } from './tableBr';
 
 const FENCE = /```[\s\S]*?```|~~~[\s\S]*?~~~/g;
 const INLINE_CODE = /`[^`\n]*`/g;
@@ -45,6 +51,46 @@ const TAG = new RegExp(
   'gi',
 );
 const BR = /<\s*br\s*\/?\s*>/gi;
+const HAS_BR = /<\s*br[\s/>]/i;
+const tableParser = unified().use(remarkParse).use(remarkGfm);
+
+interface MdNodeLike {
+  type: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+  children?: MdNodeLike[];
+}
+
+function collectTableRanges(node: MdNodeLike, ranges: Array<[number, number]>): void {
+  if (node.type === 'table') {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start !== undefined && end !== undefined) ranges.push([start, end]);
+    return;
+  }
+  for (const child of node.children ?? []) collectTableRanges(child, ranges);
+}
+
+/**
+ * Outside tables `<br>` becomes `\n` (remark-breaks renders the line break).
+ * Inside GFM tables a physical `\n` ends the row, and raw `<br>` would render as
+ * literal text (no rehype-raw), so protect table-cell `<br>` with TABLE_BR_MARK
+ * and let rehypeTableBreaks restore real `<br>` elements. Table ranges come from
+ * remark-gfm itself so non-`|`-prefixed rows, `<br>`-free body rows and tables
+ * following a single newline after prose match the parser exactly.
+ */
+function replaceBreaks(input: string): string {
+  if (!HAS_BR.test(input)) return input.replace(BR, '\n');
+  const ranges: Array<[number, number]> = [];
+  collectTableRanges(tableParser.parse(input) as unknown as MdNodeLike, ranges);
+  ranges.sort((a, b) => a[0] - b[0]);
+  let r = 0;
+  return input.replace(BR, (full: string, offset: number) => {
+    while (r < ranges.length && offset >= ranges[r][1]) r++;
+    const inTable =
+      r < ranges.length && offset >= ranges[r][0] && offset + full.length <= ranges[r][1];
+    return inTable ? TABLE_BR_MARK : '\n';
+  });
+}
 
 function hasConvertibleTag(md: string): boolean {
   TAG.lastIndex = 0;
@@ -106,7 +152,7 @@ export function convertInlineHtml(md: string): string {
 
   let out = md.replace(FENCE, mask).replace(INLINE_CODE, mask);
 
-  out = out.replace(BR, '\n');
+  out = replaceBreaks(out);
   out = replaceTags(out);
 
   out = out.replace(

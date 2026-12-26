@@ -28,6 +28,7 @@ main>*{zoom:var(--chat-zoom,1)}
 h1{font-size:18px;font-weight:500;line-height:1.5;margin:0 0 7px}p{margin:0;color:#96969c;font-size:12px}
 .composer{position:relative;flex-shrink:0;background:#202022;border:1px solid #303033;border-radius:20px;padding:12px 12px 8px}
 .composer:focus-within{border-color:#56565d}
+body.drop-active .composer{border-color:#a8c7fa;box-shadow:0 0 0 2px #a8c7fa33}
 .composer-resize{position:absolute;z-index:1;top:-5px;left:14px;right:14px;height:11px;cursor:ns-resize;touch-action:none}.composer-resize:hover::after,.composer-resize:focus-visible::after{content:"";position:absolute;top:5px;left:0;right:0;border-top:2px solid #a8c7fa}.composer-resize:focus-visible{outline:2px solid #a8c7fa;outline-offset:2px}
 .reference{display:flex;align-items:center;gap:7px;margin:0 0 10px;padding:6px 8px;border-radius:10px;background:#303137;color:#cbd9f4;font-size:11px;line-height:1.4}.reference[hidden]{display:none}.reference-label{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.reference button{width:22px;height:22px;font-size:17px}
 .composer textarea{display:block;resize:none;width:100%;height:64px;max-height:128px;max-height:min(128px,40vh);min-height:64px;padding:0;border:0;outline:0;background:none;color:#ececef;font:calc(14px * var(--chat-zoom,1))/1.7 system-ui,"Microsoft YaHei",sans-serif;scrollbar-width:thin}
@@ -221,6 +222,23 @@ function finishPaste({id,paths,error}){
   if(error)pasteErrors.set(sessionId,error);
   if(current)updateDraft();
 }
+function insertDroppedPaths(paths){
+  if(!state.sessionId||state.historyLoading)return;
+  if(!Array.isArray(paths))return;
+  const unique=[...new Set(paths.map(path=>typeof path==='string'?path.trim():'').filter(Boolean))];
+  if(!unique.length)return;
+  const start=input.selectionStart,end=input.selectionEnd;
+  const insert=unique.map(path=>'\x60'+path+'\x60').join('\\n');
+  if(input.value.length-(end-start)+insert.length>input.maxLength){
+    pasteErrors.set(state.sessionId,'拖动过来的路径过长，输入框放不下。');
+    updateDraft();return;
+  }
+  input.setRangeText(insert,start,end,'end');
+  pasteErrors.delete(state.sessionId);
+  updateDraft();
+  input.focus();
+  post('paths-dropped',{paths:unique});
+}
 function textNode(tag,className,text){const node=document.createElement(tag);node.className=className;node.textContent=text;return node;}
 function channelLabel(model){return model.providerName||model.label.split(' · ')[0];}
 function thinkingOptions(index){return state.showThinking?state.thinkingOptions?.[index]||[]:[];}
@@ -378,6 +396,8 @@ window.addEventListener('message',event=>{
     sendShortcut=event.data.binding;sendShortcutLabel=event.data.label;updateSendTitle();return;
   }
   if(event.data.type==='paste-result'){finishPaste(event.data);return;}
+  if(event.data.type==='drop-active'){document.body.classList.toggle('drop-active',!!event.data.active);return;}
+  if(event.data.type==='insert-paths'){insertDroppedPaths(event.data.paths);return;}
   if(event.data.type!=='state')return;
   const next=event.data.state;
   if(!next||!Array.isArray(next.turns)||!Array.isArray(next.models))return;
@@ -430,8 +450,25 @@ input.addEventListener('paste',event=>{
   post('paste-images',{id,files});
 });
 window.addEventListener('resize',()=>{fitInput();restoreScroll();});
-document.addEventListener('dragover',event=>event.preventDefault());
-document.addEventListener('drop',event=>event.preventDefault());
+document.addEventListener('dragover',event=>{event.preventDefault();if(event.dataTransfer)event.dataTransfer.dropEffect='copy';});
+document.addEventListener('drop',event=>{
+  event.preventDefault();
+  document.body.classList.remove('drop-active');
+  const transfer=event.dataTransfer;
+  if(!transfer)return;
+  let projectPaths=null;
+  try{
+    const raw=transfer.getData('application/x-ultragamestudio-project-file-paths');
+    if(raw){const parsed=JSON.parse(raw);if(Array.isArray(parsed?.paths))projectPaths=parsed.paths;}
+  }catch{}
+  if(projectPaths?.length){insertDroppedPaths(projectPaths);return;}
+  const paths=Array.from(transfer.files??[]).map(file=>{
+    const withPath=file;
+    return withPath.path||withPath.webkitRelativePath||'';
+  }).filter(Boolean);
+  if(paths.length)insertDroppedPaths(paths);
+});
+document.addEventListener('dragleave',event=>{if(!event.relatedTarget)document.body.classList.remove('drop-active');});
 document.addEventListener('paste',event=>{if(Array.from(event.clipboardData?.items??[]).some(item=>item.kind==='file'))event.preventDefault();});
 input.focus();post('ready');
 </script></body></html>`;

@@ -109,6 +109,127 @@ describe('WorkspaceReviewPane', () => {
     });
   });
 
+  it('shows only code and shaders by default, then reveals selected file types', async () => {
+    const file = (path: string, binary = false) => ({
+      path,
+      oldPath: null,
+      status: 'modified' as const,
+      binary,
+      truncated: false,
+      lines: [],
+    });
+    useWorkspaceReviewStore.getState().applySnapshot('E:\\DemoTypes', {
+      rootPath: 'E:\\DemoTypes',
+      generatedAtMs: Date.now(),
+      source: 'p4',
+      truncated: false,
+      files: [
+        file('Source/Actor.cpp'),
+        file('Shaders/Shadow.usf'),
+        file('Config/DefaultEngine.ini'),
+        file('Content/Textures/Noise.PNG'),
+        file('Content/Game.dll'),
+        file('Docs/Notes.md'),
+      ],
+    });
+
+    await act(async () => {
+      root.render(<WorkspaceReviewPane rootPath={'E:\\DemoTypes'} locale="zh-CN" panelWidth={780} />);
+    });
+
+    const visibleFileNames = () =>
+      Array.from(container.querySelectorAll('.ugs-review-file-name')).map(
+        (element) => element.textContent,
+      );
+    expect(visibleFileNames()).toEqual(['Actor.cpp', 'Shadow.usf']);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-ugs-review-type-filter="true"]')?.click();
+    });
+    const typeInput = (type: string) =>
+      container.querySelector<HTMLInputElement>(`[data-ugs-review-file-type="${type}"]`);
+    expect(typeInput('code')?.checked).toBe(true);
+    expect(typeInput('shader')?.checked).toBe(true);
+    expect(typeInput('config')?.checked).toBe(false);
+    expect(typeInput('image')?.checked).toBe(false);
+    expect(typeInput('binary')?.checked).toBe(false);
+    expect(typeInput('other')?.checked).toBe(false);
+
+    for (const type of ['config', 'image', 'binary', 'other']) {
+      await act(async () => {
+        typeInput(type)?.click();
+      });
+    }
+    expect(visibleFileNames()).toEqual([
+      'Actor.cpp',
+      'Shadow.usf',
+      'DefaultEngine.ini',
+      'Noise.PNG',
+      'Game.dll',
+      'Notes.md',
+    ]);
+
+    await act(async () => {
+      typeInput('code')?.click();
+      typeInput('shader')?.click();
+    });
+    expect(visibleFileNames()).toEqual([
+      'DefaultEngine.ini',
+      'Noise.PNG',
+      'Game.dll',
+      'Notes.md',
+    ]);
+  });
+
+  it('resizes the diff and file list by dragging their divider', async () => {
+    useWorkspaceReviewStore.getState().applySnapshot('E:\\DemoResize', {
+      rootPath: 'E:\\DemoResize',
+      generatedAtMs: Date.now(),
+      source: 'p4',
+      truncated: false,
+      files: [
+        {
+          path: 'Source/Actor.cpp',
+          oldPath: null,
+          status: 'modified',
+          binary: false,
+          truncated: false,
+          lines: [],
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<WorkspaceReviewPane rootPath={'E:\\DemoResize'} locale="zh-CN" panelWidth={780} />);
+    });
+
+    const divider = container.querySelector<HTMLDivElement>('[data-ugs-review-split="true"]');
+    const fileList = container.querySelector<HTMLDivElement>('.ugs-review-files-col');
+    expect(divider).not.toBeNull();
+    expect(fileList?.style.width).toBe('248px');
+
+    await act(async () => {
+      divider?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 500 }));
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 380 }));
+    });
+    expect(fileList?.style.width).toBe('368px');
+
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent('mouseup'));
+    });
+    expect(document.body.style.cursor).toBe('');
+    expect(document.body.style.userSelect).toBe('');
+
+    await act(async () => {
+      divider?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 500 }));
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 1000 }));
+    });
+    expect(fileList?.style.width).toBe('160px');
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent('mouseup'));
+    });
+  });
+
   it('shows on-demand diff badge for centralized VCS (P4)', async () => {
     useWorkspaceReviewStore.getState().applySnapshot('E:\\DemoP4', {
       rootPath: 'E:\\DemoP4',

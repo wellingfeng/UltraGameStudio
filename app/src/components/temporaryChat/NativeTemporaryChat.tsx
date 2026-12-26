@@ -3,7 +3,9 @@ import { emitTo, listen } from '@tauri-apps/api/event';
 import { LogicalSize, PhysicalSize } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ChevronUp, Minus, X } from 'lucide-react';
+import { tauriAvailable } from '@/lib/tauri';
 import { temporaryChatDocument, TEMPORARY_CHAT_PERMISSIONS, TEMPORARY_CHAT_SANDBOX } from './document';
+import { nativePointInsideElement, postTemporaryChatDropActive, postTemporaryChatDroppedPaths } from './fileDrop';
 import { useTemporaryChatSendShortcut } from './useTemporaryChatSendShortcut';
 import './nativeTemporaryChat.css';
 
@@ -32,6 +34,45 @@ export default function NativeTemporaryChat({ id, number }: { id: string; number
     window.addEventListener('message', receive);
     return () => { disposed = true; unlisten?.(); window.removeEventListener('message', receive); };
   }, [id]);
+
+  useEffect(() => {
+    if (!tauriAvailable()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let dropActive = false;
+    const setDropActive = (active: boolean) => {
+      if (active === dropActive) return;
+      dropActive = active;
+      postTemporaryChatDropActive(frame.current, active);
+    };
+    void import('@tauri-apps/api/webview').then(({ getCurrentWebview }) =>
+      getCurrentWebview().onDragDropEvent(({ payload }) => {
+        if (disposed) return;
+        const iframe = frame.current;
+        if (!iframe || iframe.hidden) return;
+        if (payload.type === 'leave') {
+          setDropActive(false);
+          return;
+        }
+        const inside = nativePointInsideElement(iframe, payload.position);
+        if (payload.type === 'enter' || payload.type === 'over') {
+          setDropActive(inside);
+          return;
+        }
+        if (payload.type === 'drop') {
+          setDropActive(false);
+          if (inside && payload.paths.length) postTemporaryChatDroppedPaths(iframe, payload.paths);
+        }
+      }),
+    ).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   const perform = (action: () => Promise<unknown>) => {
     void action().catch(reason => setError(`窗口操作失败：${String(reason)}`));

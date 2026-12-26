@@ -30,7 +30,7 @@ export function FileActionsMenu({
   return (
     <div
       role="menu"
-      className="ai-file-chip-menu fixed z-[70] min-w-[176px] rounded-md border border-border bg-panel py-1 text-xs text-fg shadow-xl"
+      className="ai-file-chip-menu fixed z-[90] min-w-[176px] rounded-md border border-border bg-panel py-1 text-xs text-fg shadow-xl"
       style={{ left: x, top: y }}
       onPointerDown={(event) => event.stopPropagation()}
       onMouseDown={(event) => {

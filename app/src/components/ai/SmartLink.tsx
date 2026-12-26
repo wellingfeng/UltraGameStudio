@@ -77,7 +77,7 @@ export default function SmartLink({
         type="button"
         onClick={() => void onOpenFile(createImagePreviewRef(url, labelText))}
         data-file-preview-trigger="true"
-        title="在右侧预览"
+        title="居中预览"
         className="inline-flex items-center gap-0.5 text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent"
       >
         {children}

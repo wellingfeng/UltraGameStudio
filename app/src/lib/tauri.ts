@@ -731,6 +731,11 @@ export interface ProviderUsageBalance {
   granted: string;
   toppedUp: string;
   available: boolean;
+  /** `prepaid`：Grok 预付费余额。缺省是 DeepSeek 的充值/赠送拆分。 */
+  kind?: 'prepaid' | null;
+  /** 本月附加用量（美元字符串）。 */
+  spent?: string | null;
+  spentResetsAt?: string | null;
 }
 
 export interface ProviderUsageEntry {

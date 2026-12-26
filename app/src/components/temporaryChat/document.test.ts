@@ -51,6 +51,25 @@ it('保存剪贴板截图后把路径插入选区，普通文字仍可直接粘�
   expect(post.mock.lastCall?.[0]).toMatchObject({ type: 'send', text: input.value });
 });
 
+it('拖入路径后按选区插入反引号路径并回传授权路径', () => {
+  const { doc, post, publish, receive, parent } = mount();
+  const input = doc.querySelector('textarea')!;
+  const send = doc.querySelector<HTMLButtonElement>('#send')!;
+  publish({ models: [{ label: '模型' }], selected: 0, turns: [], sessions: [], sessionId: 'first' });
+  input.value = '请看这两个文件';
+  input.setSelectionRange(2, 2);
+  receive({ source: parent, data: { scope: 'ugs-temporary-chat', type: 'insert-paths', paths: ['E:\\Drop\\a.txt', ' E:\\Drop\\b b.txt ', ''] } });
+  expect(input.value).toBe('请看`E:\\Drop\\a.txt`\n`E:\\Drop\\b b.txt`这两个文件');
+  expect(input.selectionStart).toBe('请看`E:\\Drop\\a.txt`\n`E:\\Drop\\b b.txt`'.length);
+  expect(post).toHaveBeenLastCalledWith({ scope: 'ugs-temporary-chat', type: 'paths-dropped', paths: ['E:\\Drop\\a.txt', 'E:\\Drop\\b b.txt'] }, '*');
+  expect(send.disabled).toBe(false);
+
+  receive({ source: parent, data: { scope: 'ugs-temporary-chat', type: 'drop-active', active: true } });
+  expect(doc.body.classList.contains('drop-active')).toBe(true);
+  receive({ source: parent, data: { scope: 'ugs-temporary-chat', type: 'drop-active', active: false } });
+  expect(doc.body.classList.contains('drop-active')).toBe(false);
+});
+
 it('缩放工具条与 Ctrl 滚轮同步，并在上限和下限禁用对应按钮', () => {
   const { doc, win } = mount();
   const wheel = (target: Element, deltaY: number, ctrlKey: boolean, deltaMode = 0) => target.dispatchEvent(

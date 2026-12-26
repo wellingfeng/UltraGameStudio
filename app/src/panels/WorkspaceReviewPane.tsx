@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ChevronDown,
   Clock,
   ExternalLink,
   FileDiff,
+  Filter,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
@@ -15,15 +17,20 @@ import { highlightCode } from '@/components/ai/lib/highlight';
 import type { FileRef } from '@/components/ai/lib/filePath';
 import type { Locale } from '@/lib/i18n';
 import { t } from '@/lib/i18n';
+import { useResizableWidth } from '@/lib/useResizableWidth';
 import type { WorkspaceChangeFile, WorkspaceChangeLine } from '@/lib/tauri';
 import { workspacePathKey } from '@/lib/workspaceHistory';
 import {
+  DEFAULT_REVIEW_FILE_TYPES,
   REVIEW_AUTO_REFRESH_INTERVAL_MS,
+  REVIEW_FILE_TYPES,
+  classifyReviewFile,
   countDiffLines,
   nextAutoRefreshDelayMs,
   shouldAutoRefreshProjectReview,
   summarizeProjectReview,
   useWorkspaceReviewStore,
+  type ReviewFileType,
 } from '@/lib/workspaceReview';
 import './WorkspaceReviewPane.css';
 
@@ -47,6 +54,15 @@ export type ReviewDiffBlock =
   | { type: 'collapsed'; id: string; hiddenCount: number; startIndex: number; endIndex: number };
 
 const HUNK_CONTEXT_LINES = 3;
+const EMPTY_REVIEW_FILES: WorkspaceChangeFile[] = [];
+const REVIEW_FILE_TYPE_LABEL_KEYS = {
+  code: 'review.fileType.code',
+  shader: 'review.fileType.shader',
+  config: 'review.fileType.config',
+  image: 'review.fileType.image',
+  binary: 'review.fileType.binary',
+  other: 'review.fileType.other',
+} as const;
 
 function splitLines(text: string): string[] {
   if (!text) return [];
@@ -326,19 +342,49 @@ export default function WorkspaceReviewPane({
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [filterText, setFilterText] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'modified' | 'added' | 'deleted'>('all');
+  const [selectedFileTypes, setSelectedFileTypes] = useState<Set<ReviewFileType>>(
+    () => new Set(DEFAULT_REVIEW_FILE_TYPES),
+  );
   const [diffMode, setDiffMode] = useState<'hunks' | 'full'>('hunks');
   const [showFileList, setShowFileList] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [typeFilterOpen, setTypeFilterOpen] = useState(false);
   const [expandedHunks, setExpandedHunks] = useState<Set<string>>(() => new Set());
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const typeFilterRef = useRef<HTMLDivElement>(null);
 
   const compactLayout = panelWidth < 520;
+  const { width: fileListWidth, onResizeStart: onFileListResizeStart } = useResizableWidth({
+    storageKey: 'ultragamestudio.reviewFileListWidth.v1',
+    defaultWidth: 248,
+    min: 160,
+    max: Math.max(160, panelWidth - 280),
+    edge: 'left',
+  });
 
   // Tick relative time label once per minute while mounted.
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (!typeFilterOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!typeFilterRef.current?.contains(event.target as Node)) {
+        setTypeFilterOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setTypeFilterOpen(false);
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [typeFilterOpen]);
 
   // Hydrate disk cache first, then auto-refresh ONLY if 30min cooldown elapsed (or never refreshed).
   useEffect(() => {
@@ -367,15 +413,28 @@ export default function WorkspaceReviewPane({
     return () => window.clearTimeout(timer);
   }, [projectState?.lastRefreshedAtMs, projectState?.status, refreshProject, rootPath]);
 
-  const files = projectState?.files ?? [];
+  const files = projectState?.files ?? EMPTY_REVIEW_FILES;
+  const fileTypeCounts = useMemo(() => {
+    const counts: Record<ReviewFileType, number> = {
+      code: 0,
+      shader: 0,
+      config: 0,
+      image: 0,
+      binary: 0,
+      other: 0,
+    };
+    for (const file of files) counts[classifyReviewFile(file)] += 1;
+    return counts;
+  }, [files]);
   const filteredFiles = useMemo(() => {
     const q = filterText.trim().toLowerCase();
     return files.filter((file) => {
+      if (!selectedFileTypes.has(classifyReviewFile(file))) return false;
       if (statusFilter !== 'all' && file.status !== statusFilter) return false;
       if (!q) return true;
       return file.path.toLowerCase().includes(q);
     });
-  }, [files, filterText, statusFilter]);
+  }, [files, filterText, selectedFileTypes, statusFilter]);
 
   const activeFile = useMemo(() => {
     if (filteredFiles.length === 0) return null;
@@ -439,6 +498,15 @@ export default function WorkspaceReviewPane({
     if (!rootPath) return;
     void cancelRefresh(rootPath);
   }, [cancelRefresh, rootPath]);
+
+  const toggleFileType = useCallback((type: ReviewFileType) => {
+    setSelectedFileTypes((previous) => {
+      const next = new Set(previous);
+      if (next.has(type)) next.delete(type);
+      else next.add(type);
+      return next;
+    });
+  }, []);
 
   const handleSelectFile = useCallback(
     (file: WorkspaceChangeFile) => {
@@ -533,6 +601,45 @@ export default function WorkspaceReviewPane({
             <option value="added">{t(locale, 'review.filterAdded')}</option>
             <option value="deleted">{t(locale, 'review.filterDeleted')}</option>
           </select>
+          <div className="ugs-review-type-filter" ref={typeFilterRef}>
+            <button
+              type="button"
+              onClick={() => setTypeFilterOpen((open) => !open)}
+              title={t(locale, 'review.filterTypes')}
+              aria-label={t(locale, 'review.filterTypes')}
+              aria-expanded={typeFilterOpen}
+              aria-controls="ugs-review-file-type-menu"
+              data-ugs-review-type-filter="true"
+              className={
+                'ugs-review-type-trigger' + (typeFilterOpen ? ' ugs-review-type-trigger--open' : '')
+              }
+            >
+              <Filter size={12} />
+              <span>{t(locale, 'review.filterTypes')}</span>
+              <ChevronDown size={11} />
+            </button>
+            {typeFilterOpen && (
+              <div
+                id="ugs-review-file-type-menu"
+                className="ugs-review-type-menu"
+                role="group"
+                aria-label={t(locale, 'review.filterTypes')}
+              >
+                {REVIEW_FILE_TYPES.map((type) => (
+                  <label key={type} className="ugs-review-type-option">
+                    <input
+                      type="checkbox"
+                      checked={selectedFileTypes.has(type)}
+                      onChange={() => toggleFileType(type)}
+                      data-ugs-review-file-type={type}
+                    />
+                    <span>{t(locale, REVIEW_FILE_TYPE_LABEL_KEYS[type])}</span>
+                    <span className="ugs-review-type-count">{fileTypeCounts[type]}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
           {summary.hasLineStats ? (
             <span className="ugs-review-stats" data-ugs-review-summary="lines">
               <span className="ugs-review-stat-added">+{summary.addedLines}</span>
@@ -796,11 +903,26 @@ export default function WorkspaceReviewPane({
           </div>
         )}
 
+        {!compactLayout && showFileList && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t(locale, 'common.resizeSplit')}
+            title={t(locale, 'common.resizeSplit')}
+            onMouseDown={onFileListResizeStart}
+            data-ugs-review-split="true"
+            className="group relative z-20 flex w-1.5 shrink-0 cursor-col-resize items-stretch justify-center"
+          >
+            <div className="h-full w-0.5 bg-transparent transition-colors group-hover:bg-accent/40 group-active:bg-accent/60" />
+          </div>
+        )}
+
         {showFileList && (
           <div
             className={
               'ugs-review-files-col' + (compactLayout ? ' ugs-review-files-col--full' : '')
             }
+            style={compactLayout ? undefined : { width: fileListWidth }}
           >
             {searchOpen && (
               <div className="ugs-review-files-search">

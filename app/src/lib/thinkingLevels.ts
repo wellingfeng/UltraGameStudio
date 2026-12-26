@@ -17,16 +17,17 @@
  *
  * 依据（公开接口文档）：
  * - OpenAI `reasoning_effort`：minimal / low / medium / high（o 系列、gpt-5+）
- * - DeepSeek `reasoning_effort`：low / high / max；关闭思考是 `thinking.type=disabled`
+ * - DeepSeek `reasoning_effort`：low / medium / high / max；关闭思考是 `thinking.type=disabled`
  * - Anthropic adaptive thinking effort：low / medium / high
- * - Gemini `thinkingLevel`：low / high（2.5 走 thinkingBudget）
+ * - Gemini `agy` `--effort`：low / medium / high / xhigh（按模型与网关收敛）；
+ *   HTTP 直连族表仍为 low / high
  * - xAI `reasoning_effort`：low / high
  * - Qwen `enable_thinking` / `thinking_budget`、Z.ai `thinking.type`
  * - pi-ai 的档位词汇表（`ModelThinkingLevel`）：off / minimal / low / medium /
  *   high / xhigh / max（`dsh-llm-pi-ai` 的 `reasoningEfforts` 键必须落在其中）
  */
 import type { TranslationKey } from '@/lib/i18n';
-import { agyVariantLevels } from '@/lib/agyModelCatalog';
+import { agyVariantLevels, splitAgyModelId } from '@/lib/agyModelCatalog';
 import { GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY, getCachedModels } from '@/lib/modelLists';
 
 export interface ThinkingLevelOption {
@@ -45,6 +46,10 @@ export type ThinkingWireChannel =
   | 'cli-claude-effort'
   | 'cli-codex-effort'
   | 'cli-agy-effort'
+  | 'cli-kimi-effort'
+  | 'cli-grok-effort'
+  | 'cli-zcode-effort'
+  | 'cli-minimax-effort'
   | 'dsh-deepseek-native'
   | 'dsh-pi-ai'
   | 'http-openai'
@@ -58,8 +63,9 @@ export interface ThinkingLevelSource {
   baseUrl?: string;
   /** 传输方式（GatewayTransport）；缺省按 `'cli'` 处理。 */
   transport?: string;
-  /** 渠道是 Google 账号（Antigravity CLI）登录态：档位通过目录匹配转成
-   * `--model <base>-<level>` 下发，不走 `--effort` 类参数。 */
+  /** 渠道是 Google 账号（Antigravity CLI OAuth）登录态：可选档位取自
+   * `agy models` 目录变体；非 Google 账号按模型表给出。两者都通过 agy
+   * `--effort <level>` 下发，不拼模型名后缀。 */
   googleAccount?: boolean;
   /** 用户显式声明的档位列表（覆盖模型族判定）。 */
   declaredLevels?: readonly string[];
@@ -108,6 +114,7 @@ function level(
 /** i18n key 表：档位 id → 文案 key 后缀。文案缺失时退回 id 本身。 */
 const LABEL_KEYS: Record<string, TranslationKey> = {
   off: 'dock.thinkingLevel.off',
+  enabled: 'dock.thinkingLevel.enabled',
   none: 'dock.thinkingLevel.none',
   minimal: 'dock.thinkingLevel.minimal',
   low: 'dock.thinkingLevel.low',
@@ -125,6 +132,7 @@ export function thinkingLevelLabelKey(id: string): TranslationKey | null {
 
 const HINT_KEYS: Record<string, TranslationKey> = {
   off: 'dock.thinkingHint.off',
+  enabled: 'dock.thinkingHint.enabled',
   none: 'dock.thinkingHint.none',
   minimal: 'dock.thinkingHint.minimal',
   low: 'dock.thinkingHint.low',
@@ -168,11 +176,11 @@ const NON_REASONING =
 
 const FAMILIES: readonly ThinkingFamily[] = [
   {
-    // DeepSeek 官方 `reasoning_effort`：low / high / max；关闭走 thinking.type。
+    // DeepSeek 官方与 Kuro 网关实测 `reasoning_effort`：low / medium / high / max；关闭走 thinking.type。
     id: 'deepseek',
     match: /(^|[/-])deepseek|deepseek-(chat|reasoner|coder|v\d|r\d)/,
-    levels: ['off', 'low', 'high', 'max'],
-    wire: { off: null, low: 'low', high: 'high', max: 'max' },
+    levels: ['off', 'low', 'medium', 'high', 'max'],
+    wire: { off: null, low: 'low', medium: 'medium', high: 'high', max: 'max' },
     format: 'deepseek',
     offBody: { thinking: { type: 'disabled' } },
   },
@@ -234,24 +242,193 @@ const FAMILIES: readonly ThinkingFamily[] = [
  */
 const GENERIC_LEVELS: readonly string[] = ['low', 'medium', 'high'];
 
-/** Claude Code CLI：`claude --help` 的 `--effort` 枚举（5 档）。 */
+/** Claude Code CLI：`claude --effort` 常规五档（Kuro /v1/messages 实测）。 */
 const CLAUDE_CODE_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+/** GLM-5.3 在 Anthropic `/v1/messages` 实测只收 low / high / max（medium、xhigh 回 400）。 */
+const GLM_53_MESSAGES_LEVELS: readonly string[] = ['low', 'high', 'max'];
 
-/** Codex CLI：`model_reasoning_effort` 的枚举（6 档）。 */
-const CODEX_LEVELS: readonly string[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+const CODEX_DEFAULT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh'];
+const CODEX_ASTRA_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const CODEX_NONE_MAX_LEVELS: readonly string[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+const CODEX_NONE_XHIGH_LEVELS: readonly string[] = ['none', 'low', 'medium', 'high', 'xhigh'];
+
+const KIMI_SWITCHABLE_LEVELS: readonly string[] = ['off', 'low', 'high', 'max'];
+const KIMI_ALWAYS_ON_LEVELS: readonly string[] = ['low', 'high', 'max'];
+const GROK_CLI_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh'];
+const MINIMAX_MCODE_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * ZCode 运行时 `optionSpecs.reasoningLevel.values` 规则镜像（提取自本机
+ * `~/.zcode/v2/runtime/provider/.../zcode-builtin.json` 的 modelRules，顺序一致，
+ * 后面的规则覆盖前面同名档位集合，`i` 标志大小写不敏感）。首条 `.*` 是 ZCode
+ * 自身的兜底开关档，与 ZCode `settings.model.available[].reasoning.levels` 一致。
+ */
+const ZCODE_REASONING_RULES: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
+  [/.*/i, ['disabled', 'enabled']],
+  [/(?:^|.*\/)glm[^/]*/i, ['low', 'high', 'max']],
+  [/(?:.*\/)?glm-5(?:-[0-9]{6,8})?/i, ['disabled', 'enabled']],
+  [/.*glm-5\.2.*/i, ['disabled', 'high', 'max']],
+  [/.*glm-5-turbo.*/i, ['disabled', 'enabled']],
+  [/.*glm-5\.3.*/i, ['low', 'high', 'max']],
+  [/.*glm-5\.1-highspeed.*/i, ['disabled', 'enabled']],
+  [/.*glm-5\.1.*/i, ['disabled', 'enabled']],
+  [/.*glm-5v-turbo.*/i, ['disabled', 'enabled']],
+  [/.*glm-4\.7-flashx.*/i, ['disabled', 'enabled']],
+  [/.*glm-4\.7-flash.*/i, ['disabled', 'enabled']],
+  [/.*glm-4\.7.*/i, ['disabled', 'enabled']],
+  [/.*glm-4\.6.*/i, ['disabled', 'enabled']],
+  [/.*glm-4\.5-air.*/i, ['disabled', 'enabled']],
+  [/.*glm-4\.5.*/i, ['disabled', 'enabled']],
+  [/.*glm-4\.1v-thinking-flash.*/i, ['disabled', 'enabled']],
+  [/.*glm-4-flashx-250414.*/i, ['disabled', 'enabled']],
+  [/.*glm-4-flash-250414.*/i, ['disabled', 'enabled']],
+  [/.*glm-4v-flash.*/i, ['disabled', 'enabled']],
+  [/.*gpt-5\.6.*/i, ['none', 'low', 'medium', 'high', 'xhigh', 'max']],
+  [/.*gpt-5\.3-codex.*/i, ['low', 'medium', 'high', 'xhigh']],
+  [/.*gpt-6-astra.*/i, ['low', 'medium', 'high', 'xhigh', 'max']],
+  [/.*gpt-5\.4-pro.*/i, ['medium', 'high', 'xhigh']],
+  [/.*gpt-5\.4-mini.*/i, ['none', 'low', 'medium', 'high', 'xhigh']],
+  [/.*gpt-5\.4-nano.*/i, ['none', 'low', 'medium', 'high', 'xhigh']],
+  [/.*gpt-5\.4.*/i, ['none', 'low', 'medium', 'high', 'xhigh']],
+  [/.*claude-(?:fable|mythos)-5[.-]1.*/i, ['low', 'medium', 'high', 'xhigh', 'max']],
+  [/.*claude-(?:fable|opus|sonnet)-5.*/i, ['low', 'medium', 'high', 'xhigh', 'max']],
+  [/.*grok-4\.6.*/i, ['low', 'medium', 'high', 'xhigh']],
+  [/.*gemini-4-(?:carbon|neon|hydrogen|argon).*/i, ['low', 'medium', 'high']],
+  [/.*gemini-4-(?:neon|hydrogen).*/i, ['low', 'medium', 'high', 'xhigh']],
+  [/.*k3-256k.*/i, ['low', 'high', 'max']],
+  [/.*kimi-k3.*/i, ['low', 'high', 'max']],
+  [/.*k3.*/i, ['low', 'high', 'max']],
+  [/.*kimi-k2\.7-code.*/i, ['enabled']],
+  [/.*kimi-k2\.6.*/i, ['disabled', 'enabled']],
+  [/.*kimi-k2\.5.*/i, ['disabled', 'enabled']],
+  [/.*deepseek-v4[.-]1-flash.*/i, ['disabled', 'low', 'high', 'max']],
+  [/.*deepseek-v4-flash.*/i, ['disabled', 'low', 'high', 'max']],
+  [/.*deepseek-v4-pro.*/i, ['disabled', 'low', 'high', 'max']],
+  [/.*deepseek-flash.*/i, ['disabled', 'low', 'high', 'max']],
+  [/.*qwen3\.8-omni-flash.*/i, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']],
+  [/.*qwen3\.8-(?:max|flash).*/i, ['low', 'medium', 'xhigh']],
+  [/.*qwen3\.5-plus.*/i, ['disabled', 'enabled']],
+  [/.*qwen3\.5-flash.*/i, ['disabled', 'enabled']],
+  [/.*qwen-plus.*/i, ['disabled', 'enabled']],
+  [/.*qwen-flash.*/i, ['disabled', 'enabled']],
+  [/.*qwen3-vl-plus.*/i, ['disabled', 'enabled']],
+  [/.*qwen3\.7-max.*/i, ['disabled', 'enabled']],
+  [/.*qwen3\.7-plus.*/i, ['disabled', 'enabled']],
+  [/.*qwen3\.7-flash.*/i, ['disabled', 'enabled']],
+  [/.*qwen3\.6-plus.*/i, ['disabled', 'enabled']],
+  [/.*qwen3\.6-flash.*/i, ['disabled', 'enabled']],
+  [/.*mimo-v2\.6-(?:pro|flash).*/i, ['disabled', 'enabled']],
+  [/.*mimo-v2\.5-pro.*/i, ['disabled', 'enabled']],
+  [/.*mimo-v2\.5.*/i, ['disabled', 'enabled']],
+  [/.*mimo-v2-flash.*/i, ['disabled', 'enabled']],
+];
 
 /** 各通道在模型族无法判定时使用的兜底档位。 */
 function fallbackLevels(channel: ThinkingWireChannel): readonly string[] {
   switch (channel) {
-    case 'cli-claude-effort':
-      return CLAUDE_CODE_LEVELS;
-    case 'cli-codex-effort':
-      return CODEX_LEVELS;
     case 'dsh-deepseek-native':
-      return ['off', 'low', 'high', 'max'];
+      return ['off', 'low', 'medium', 'high', 'max'];
     default:
       return GENERIC_LEVELS;
   }
+}
+
+/** Claude Code CLI：模型实测集合（glm-5.3 系在 /v1/messages 只收 low/high/max）。 */
+function claudeCliOptions(model: string | undefined): ThinkingLevelOption[] {
+  if (isNonReasoningModel(model)) return [];
+  const levels = /^glm-5\.3/.test(normalizeModelId(model))
+    ? GLM_53_MESSAGES_LEVELS
+    : CLAUDE_CODE_LEVELS;
+  return levels.map((id) => makeOption(id, id));
+}
+
+/** Codex CLI `model_reasoning_effort`：按 Kuro `/responses` 实测收敛各 GPT 代际枚举。 */
+function codexCliOptions(model: string | undefined): ThinkingLevelOption[] {
+  if (isNonReasoningModel(model)) return [];
+  const id = normalizeModelId(model);
+  const levels = /^gpt-6-astra|^gpt-6\.2/.test(id)
+    ? CODEX_ASTRA_LEVELS
+    : /^gpt-6-sol|^gpt-5\.6/.test(id)
+      ? CODEX_NONE_MAX_LEVELS
+      : /^gpt-5\.5|^gpt-5\.4/.test(id)
+        ? CODEX_NONE_XHIGH_LEVELS
+        : CODEX_DEFAULT_LEVELS;
+  return levels.map((value) => makeOption(value, value));
+}
+
+/**
+ * Kimi Code CLI：经 `KIMI_MODEL_THINKING_EFFORT` 下发，CLI 写入
+ * `thinking: {type:'enabled', effort}`（`off` 写 `thinking:{type:'disabled'}`）。
+ * 官方 `api.kimi.com/coding/v1` 实测：k3.1-pro / k3.1-pro-highspeed / k3.2-flash
+ * 强制思考（off 400，medium/xhigh 400），仅 low/high/max；k3 / kimi-k3 /
+ * kimi-for-coding / k3-256k 支持 off/low/high/max（medium/xhigh 400）。同一集合
+ * 在 Kuro 网关也全部 200。
+ */
+function kimiCliOptions(model: string | undefined): ThinkingLevelOption[] {
+  if (isNonReasoningModel(model)) return [];
+  const id = normalizeModelId(model);
+  const levels = /^k3\.1-pro|^k3\.2-flash/.test(id)
+    ? KIMI_ALWAYS_ON_LEVELS
+    : KIMI_SWITCHABLE_LEVELS;
+  return levels.map((value) => makeOption(value, value));
+}
+
+function grokCliOptions(model: string | undefined): ThinkingLevelOption[] {
+  if (isNonReasoningModel(model)) return [];
+  return GROK_CLI_LEVELS.map((value) => makeOption(value, value));
+}
+
+function zcodeCliOptions(model: string | undefined): ThinkingLevelOption[] {
+  if (isNonReasoningModel(model)) return [];
+  const raw = (model ?? '').trim().toLowerCase();
+  let values: readonly string[] = ['disabled', 'enabled'];
+  for (const [pattern, ruleValues] of ZCODE_REASONING_RULES) {
+    if (pattern.test(raw)) values = ruleValues;
+  }
+  return values.map((value) => {
+    if (value === 'disabled') return makeOption('off', 'disabled');
+    return makeOption(value, value);
+  });
+}
+
+/**
+ * MiniMax mcode：本地按模型 roster 的 `effortOptions` 强校验 `--effort`。实测
+ * MiniMax-M4 / MiniMax-M3.1-Flash 支持 5 档；MiniMax-M3 与 `custom_provider` 下
+ * 无 `effortOptions` 的条目传 `--effort` 会直接 exit 2，故只给实测支持的模型。
+ * 未列出的模型仍可用「思考档位覆盖」（declaredLevels）显式开启。
+ */
+function minimaxCliOptions(model: string | undefined): ThinkingLevelOption[] {
+  if (isNonReasoningModel(model)) return [];
+  if (!/^minimax-(m4|m3\.1-flash)(?:-|$)/.test(normalizeModelId(model))) return [];
+  return MINIMAX_MCODE_LEVELS.map((value) => makeOption(value, value));
+}
+
+/** agy `modelProvider: "gemini"`（非 Google 账号）基础三档：所有受测模型均接受。 */
+const AGY_API_GEMINI_BASE_LEVELS: readonly string[] = ['low', 'medium', 'high'];
+/** neon / helium 在 agy 与 Kuro 网关双侧实测支持到 xhigh（max 被 Kuro 拒绝）。 */
+const AGY_API_GEMINI_XHIGH_LEVELS: readonly string[] = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+];
+
+/**
+ * 非 Google 账号 `agy` 自定义模型可选档位。只列出 agy 本地校验与上游网关
+ * 都接受的档位（2026-12-22 对 agy 1.6.1 抓包 + Kuro 网关实测）：
+ * - `gemini-4-neon` / `gemini-helium`：agy 与 Kuro 均收 low/medium/high/xhigh；
+ *   helium 虽在 agy 本地放行 `max`，Kuro 会回 400 `THINKING_LEVEL_MAX`，故剔除。
+ * - `gemini-3.8-flash` / `gemini-3.7-flash` 等 flash：两侧均只到 low/medium/high。
+ * - 其余 / 未指定模型保守给基础三档（agy 对所有 customModels 均放行这三档），
+ *   特殊网关可用「思考档位覆盖」自行扩展。
+ */
+function agyApiGeminiLevels(model: string | undefined): string[] {
+  const base = splitAgyModelId(normalizeModelId(model)).base;
+  if (/(image|imagen|veo|embed|rerank|tts|audio|whisper)/.test(base)) return [];
+  if (/^gemini-(4-neon|helium)(-|$)/.test(base)) {
+    return [...AGY_API_GEMINI_XHIGH_LEVELS];
+  }
+  return [...AGY_API_GEMINI_BASE_LEVELS];
 }
 
 /** 模型 id 归一化：去掉 `provider/` 前缀、版本标签后缀与大小写差异。 */
@@ -292,14 +469,22 @@ export function resolveThinkingChannel(source: ThinkingLevelSource): ThinkingWir
     case 'codex':
       return 'cli-codex-effort';
     case 'gemini':
-      // Google 账号（Antigravity CLI）通道：gemini / claude / gpt 模型共用
-      // 一条 CLI，档位靠「目录匹配」拼进 `--model`（如 claude-opus-5-5-high）。
-      if (source.googleAccount) return 'cli-agy-effort';
-      return null;
+      // Gemini CLI 已废弃：所有 gemini CLI 渠道（Google 账号 OAuth 与非 Google
+      // API Key / 中转网关）统一由 Antigravity CLI（`agy`）执行，思考深度统一
+      // 走 `--effort <level>`，由 agy 写入 Gemini `thinkingConfig.thinkingLevel`。
+      return 'cli-agy-effort';
     case 'deepseek-harness':
       // CLI 子进程通道：官方端点走 dsh native 适配器，其余端点走 pi-ai
       // 通用兼容路由（UGS 在 overlap 层按同一判据切换）。
       return isOfficialDeepSeekBaseUrl(source.baseUrl) ? 'dsh-deepseek-native' : 'dsh-pi-ai';
+    case 'kimi':
+      return 'cli-kimi-effort';
+    case 'grok':
+      return 'cli-grok-effort';
+    case 'zcode':
+      return 'cli-zcode-effort';
+    case 'minimax':
+      return 'cli-minimax-effort';
     default:
       return null;
   }
@@ -336,17 +521,23 @@ export function thinkingLevelOptions(source: ThinkingLevelSource): ThinkingLevel
     );
   }
 
-  // CLI 通道的档位枚举由 CLI 自身决定（`claude --effort` 5 档、
-  // `model_reasoning_effort` 6 档），不按模型族收缩：CLI 对不支持的模型会自己
-  // 忽略该档，而在这里收缩只会让用户平白少一个可用档位。
-  if (channel === 'cli-claude-effort' || channel === 'cli-codex-effort') {
-    return fallbackLevels(channel).map((id) => makeOption(id, id));
-  }
+  // CLI 通道各自按 CLI 本地校验 + 上游网关实测给档：CLI 或网关对不支持的档位
+  // 会直接 400 / exit 2（并非都会忽略），所以这里只展示真实可用的档位。
+  if (channel === 'cli-claude-effort') return claudeCliOptions(source.model);
+  if (channel === 'cli-codex-effort') return codexCliOptions(source.model);
+  if (channel === 'cli-kimi-effort') return kimiCliOptions(source.model);
+  if (channel === 'cli-grok-effort') return grokCliOptions(source.model);
+  if (channel === 'cli-zcode-effort') return zcodeCliOptions(source.model);
+  if (channel === 'cli-minimax-effort') return minimaxCliOptions(source.model);
 
-  // agy（Google 账号）通道：可选档位 = 模型目录里该基础模型真实存在的
-  // 后缀变体（如 claude-opus-5-5 有 low / medium / high）。无变体的模型
-  // （如编排器）不渲染选择器；目录未缓存时同样不给档位，避免虚构 id。
+  // agy 通道：Google 账号可选档位 = `agy models` 目录里该基础模型真实存在的
+  // 后缀变体（如 gemini-4-neon 有 low / medium / high / xhigh），无变体的模型
+  // （如编排器）或目录未缓存时不虚构档位；非 Google 账号按上面的实测表给出。
+  // 两种模式都通过 `--effort` 过线，不靠模型 id 后缀传档。
   if (channel === 'cli-agy-effort') {
+    if (!source.googleAccount) {
+      return agyApiGeminiLevels(source.model).map((id) => makeOption(id, id));
+    }
     const variants = agyVariantLevels(
       source.model,
       getCachedModels(GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY)?.models ?? [],
@@ -416,6 +607,11 @@ export function thinkingDefault(source: ThinkingLevelSource): ThinkingDefault {
       return { level: null, hintKey: 'dock.thinkingDefaultCodex' };
     case 'cli-agy-effort':
       return { level: null, hintKey: 'dock.thinkingDefaultAgy' };
+    case 'cli-kimi-effort':
+    case 'cli-grok-effort':
+    case 'cli-zcode-effort':
+    case 'cli-minimax-effort':
+      return { level: null, hintKey: 'dock.thinkingDefaultCli' };
     case 'dsh-deepseek-native':
       return { level: null, hintKey: 'dock.thinkingDefaultDeepseek' };
     case 'dsh-pi-ai':

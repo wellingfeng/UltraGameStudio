@@ -75,6 +75,19 @@ function BucketRow({ bucket, zh }: { bucket: ProviderUsageBucket; zh: boolean })
 
 function BalanceBlock({ balance, zh }: { balance: ProviderUsageBalance; zh: boolean }) {
   const symbol = balance.currency === 'CNY' ? '¥' : '$';
+  const prepaid = balance.kind === 'prepaid';
+  const spentReset = balance.spentResetsAt ? resetCountdown(balance.spentResetsAt, zh) : null;
+  const detail = prepaid
+    ? [
+        zh ? `充值 ${symbol}${balance.toppedUp}` : `Topped up ${symbol}${balance.toppedUp}`,
+        balance.spent
+          ? (zh ? `本月附加已用 ${symbol}${balance.spent}` : `Additional used ${symbol}${balance.spent}`)
+          : null,
+        spentReset,
+      ].filter(Boolean).join(zh ? ' · ' : ' · ')
+    : (zh
+      ? `充值 ${symbol}${balance.toppedUp} · 赠送 ${symbol}${balance.granted}`
+      : `Topped up ${symbol}${balance.toppedUp} · Granted ${symbol}${balance.granted}`);
   return (
     <div className="ugs-provider-usage-balance">
       <div className="ugs-provider-usage-balance-main">
@@ -84,11 +97,14 @@ function BalanceBlock({ balance, zh }: { balance: ProviderUsageBalance; zh: bool
           {balance.available ? (zh ? '余额可用' : 'Available') : (zh ? '余额不足' : 'Insufficient')}
         </span>
       </div>
-      <div className="ugs-provider-usage-balance-detail">
-        {zh
-          ? `充值 ${symbol}${balance.toppedUp} · 赠送 ${symbol}${balance.granted}`
-          : `Topped up ${symbol}${balance.toppedUp} · Granted ${symbol}${balance.granted}`}
-      </div>
+      <div className="ugs-provider-usage-balance-detail">{detail}</div>
+      {prepaid && (
+        <div className="ugs-provider-usage-balance-detail">
+          {zh
+            ? 'Claude Code、Codex 按此预付费额度计费'
+            : 'Claude Code and Codex bill against this prepaid credit'}
+        </div>
+      )}
     </div>
   );
 }

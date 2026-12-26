@@ -1,10 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 import { savePastedClipboardMedia } from '@/lib/clipboardMedia';
+import {
+  PROJECT_FILE_DRAG_END_EVENT,
+  PROJECT_FILE_DRAG_MOVE_EVENT,
+  type ProjectFileDragEndDetail,
+  type ProjectFileDragMoveDetail,
+} from '@/lib/projectFileDrag';
 import { tauriAvailable } from '@/lib/tauri';
 import { useStore } from '@/store/useStore';
 import { TemporaryChat, handleChatAction } from './chat';
 import { observeCurrentSource, type ContextSource } from './context';
 import { temporaryChatDocument, TEMPORARY_CHAT_PERMISSIONS, TEMPORARY_CHAT_SANDBOX } from './document';
+import {
+  nativePointInsideElement,
+  postTemporaryChatDropActive,
+  postTemporaryChatDroppedPaths,
+  temporaryChatFramePointInsideFrame,
+} from './fileDrop';
 import { useTemporaryChatSendShortcut } from './useTemporaryChatSendShortcut';
 
 // The frame and controller live together so hidden file tabs keep their own conversation.
@@ -54,6 +66,65 @@ export default function TemporaryChatFrame({ source, title, hidden = false, file
     pasteCwd.current = source?.cwd;
     controllerRef.current?.setSource(source);
   }, [updateSource, source?.key, source?.cwd]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlistenNative: (() => void) | undefined;
+    let dropActive = false;
+    const setDropActive = (active: boolean) => {
+      if (active === dropActive) return;
+      dropActive = active;
+      postTemporaryChatDropActive(frame.current, active);
+    };
+    const acceptNativeDrop = (paths: string[]) => {
+      setDropActive(false);
+      postTemporaryChatDroppedPaths(frame.current, paths);
+    };
+    const onProjectDragMove = (event: Event) => {
+      const detail = (event as CustomEvent<ProjectFileDragMoveDetail>).detail;
+      if (!detail?.paths?.length) return;
+      setDropActive(temporaryChatFramePointInsideFrame(frame.current, detail));
+    };
+    const onProjectDragEnd = (event: Event) => {
+      const detail = (event as CustomEvent<ProjectFileDragEndDetail>).detail;
+      const inside = !!detail?.paths?.length && temporaryChatFramePointInsideFrame(frame.current, detail);
+      setDropActive(false);
+      if (inside) postTemporaryChatDroppedPaths(frame.current, detail.paths);
+    };
+    window.addEventListener(PROJECT_FILE_DRAG_MOVE_EVENT, onProjectDragMove);
+    window.addEventListener(PROJECT_FILE_DRAG_END_EVENT, onProjectDragEnd);
+    if (tauriAvailable()) {
+      void import('@tauri-apps/api/webview').then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent(({ payload }) => {
+          if (disposed) return;
+          const iframe = frame.current;
+          if (!iframe || iframe.hidden) return;
+          if (payload.type === 'leave') {
+            setDropActive(false);
+            return;
+          }
+          const inside = nativePointInsideElement(iframe, payload.position);
+          if (payload.type === 'enter' || payload.type === 'over') {
+            setDropActive(inside);
+            return;
+          }
+          if (payload.type === 'drop') {
+            setDropActive(false);
+            if (inside && payload.paths.length) acceptNativeDrop(payload.paths);
+          }
+        }),
+      ).then((stop) => {
+        if (disposed) stop();
+        else unlistenNative = stop;
+      }).catch(() => undefined);
+    }
+    return () => {
+      disposed = true;
+      window.removeEventListener(PROJECT_FILE_DRAG_MOVE_EVENT, onProjectDragMove);
+      window.removeEventListener(PROJECT_FILE_DRAG_END_EVENT, onProjectDragEnd);
+      unlistenNative?.();
+    };
+  }, []);
 
   return <iframe ref={frame} title={title} srcDoc={document} onLoad={syncSendShortcut}
     sandbox={TEMPORARY_CHAT_SANDBOX} allow={TEMPORARY_CHAT_PERMISSIONS} referrerPolicy="no-referrer"

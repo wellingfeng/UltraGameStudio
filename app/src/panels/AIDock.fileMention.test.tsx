@@ -14,6 +14,10 @@ import {
   saveRemoteWorkspace,
 } from '@/lib/remoteWorkspace';
 import { CLOUD_PROJECTS_ENABLED } from '@/lib/cloudProjects';
+import { MainSurfaceProvider } from '@/components/MainSurface';
+import FilePreviewLightboxHost from '@/components/ai/FilePreviewLightboxHost';
+import { useFilePreviewLightbox } from '@/store/filePreviewLightbox';
+import { useFilePreviewTabs } from '@/store/filePreviewTabs';
 
 const tauriMocks = vi.hoisted(() => ({
   listWorkspaceDirectory: vi.fn(),
@@ -33,6 +37,21 @@ vi.mock('@/lib/tauri', async (importOriginal) => {
     ...actual,
     tauriAvailable: () => true,
     fileExists: vi.fn(async () => true),
+    previewLocalFile: vi.fn(async (path: string) => {
+      const isImage = /\.(?:png|jpe?g|gif|webp)$/i.test(path);
+      return {
+        path,
+        fileName: path.split(/[\\/]/).pop() ?? path,
+        kind: (isImage ? 'image' : 'text') as 'image' | 'text',
+        text: isImage ? null : 'export const value = 1;',
+        mime: isImage ? 'image/png' : 'text/plain',
+        sizeBytes: 24,
+        truncated: false,
+        base64: null,
+        streamPath: path,
+      };
+    }),
+    workspaceFileDiff: vi.fn(async () => null),
     listWorkspaceDirectory: tauriMocks.listWorkspaceDirectory,
     slashCatalog: async () => ({
       scannedAtMs: 1,
@@ -105,7 +124,12 @@ async function renderDock(): Promise<{
   const root: Root = createRoot(container);
 
   await act(async () => {
-    root.render(<AIDock />);
+    root.render(
+      <MainSurfaceProvider>
+        <AIDock />
+        <FilePreviewLightboxHost />
+      </MainSurfaceProvider>,
+    );
   });
   await act(async () => {
     await Promise.resolve();
@@ -162,6 +186,8 @@ async function waitForExpect(assertion: () => void): Promise<void> {
 }
 
 afterEach(() => {
+  useFilePreviewLightbox.getState().close();
+  useFilePreviewTabs.setState({ tabs: [], activeId: null, browserTabs: [], tabOrder: [], chatOpen: false });
   tauriMocks.listWorkspaceDirectory.mockReset();
   dialogMocks.open.mockReset();
   remoteWorkspaceMocks.listRemoteWorkspaceDirectory.mockReset();
@@ -170,7 +196,7 @@ afterEach(() => {
 });
 
 describe('AIDock file mentions', () => {
-  it('routes clicked chat file chips into the project right panel when available', async () => {
+  it('opens clicked chat file chips in the magnified lightbox and moves to pinned right preview on demand', async () => {
     resetStore();
     useStore.setState({
       messages: [
@@ -182,13 +208,11 @@ describe('AIDock file mentions', () => {
         },
       ],
     });
-    const capturedDetail: {
-      current: OpenProjectRightPanelFilePreviewEventDetail | null;
-    } = { current: null };
+    const capturedDetails: OpenProjectRightPanelFilePreviewEventDetail[] = [];
     const handlePreviewRequest = (event: Event) => {
-      capturedDetail.current =
-        (event as CustomEvent<OpenProjectRightPanelFilePreviewEventDetail>)
-          .detail;
+      capturedDetails.push(
+        (event as CustomEvent<OpenProjectRightPanelFilePreviewEventDetail>).detail,
+      );
       event.preventDefault();
     };
     window.addEventListener(
@@ -204,10 +228,97 @@ describe('AIDock file mentions', () => {
       await act(async () => {
         chip?.click();
       });
+      await act(async () => {
+        await flushAsync();
+      });
 
-      expect(capturedDetail.current?.ref.path).toBe('app/src/App.tsx');
-      expect(capturedDetail.current?.cwd).toBe('E:\\UltraGameStudio');
-      expect(view.container.querySelector('.fixed.inset-0')).toBeNull();
+      expect(capturedDetails).toHaveLength(0);
+      const lightbox = document.querySelector<HTMLElement>('[data-file-lightbox="true"]');
+      expect(lightbox).not.toBeNull();
+      expect(lightbox?.classList.contains('backdrop-blur-xl')).toBe(false);
+      expect(lightbox?.classList.contains('bg-transparent')).toBe(true);
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"][aria-label="放大预览"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog?.classList.contains('h-[82%]')).toBe(true);
+      expect(dialog?.classList.contains('w-[89%]')).toBe(true);
+      expect(lightbox?.querySelector('button[aria-label="右侧预览"]')).not.toBeNull();
+      expect(lightbox?.querySelector('button[aria-label="在主区域预览"]')).not.toBeNull();
+
+      const sidebarButton = lightbox!.querySelector<HTMLButtonElement>('button[aria-label="右侧预览"]')!;
+      await act(async () => {
+        sidebarButton.click();
+      });
+
+      expect(capturedDetails).toHaveLength(1);
+      expect(capturedDetails[0]?.ref.path).toBe('app/src/App.tsx');
+      expect(capturedDetails[0]?.cwd).toBe('E:\\UltraGameStudio');
+      expect(capturedDetails[0]?.lock).toBe(true);
+      expect(document.querySelector('[data-file-lightbox="true"]')).toBeNull();
+    } finally {
+      window.removeEventListener(
+        OPEN_PROJECT_RIGHT_PANEL_FILE_PREVIEW_EVENT,
+        handlePreviewRequest,
+      );
+      await view.cleanup();
+    }
+  });
+
+  it('opens a clicked chat image in a centered modal instead of the project right panel', async () => {
+    resetStore();
+    useStore.setState({
+      messages: [
+        {
+          id: 'a_image_preview',
+          role: 'assistant',
+          createdAt: 1,
+          text: '![屏幕截图](E:/UltraGameStudio/.ultragamestudio/temp/screen.png)',
+        },
+      ],
+    });
+    const handlePreviewRequest = vi.fn((event: Event) => event.preventDefault());
+    window.addEventListener(
+      OPEN_PROJECT_RIGHT_PANEL_FILE_PREVIEW_EVENT,
+      handlePreviewRequest,
+    );
+    const tauriWindow = window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: (p: string) => string } };
+    const originalInternals = tauriWindow.__TAURI_INTERNALS__;
+    tauriWindow.__TAURI_INTERNALS__ = {
+      ...originalInternals,
+      convertFileSrc: (p: string) => `http://asset.localhost/${encodeURIComponent(p)}`,
+    };
+    const view = await renderDock();
+
+    try {
+      const trigger = view.container.querySelector<HTMLButtonElement>('.ai-generated-image-trigger');
+      expect(trigger).toBeInstanceOf(HTMLButtonElement);
+
+      await act(async () => {
+        trigger?.click();
+      });
+
+      expect(handlePreviewRequest).not.toHaveBeenCalled();
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label="图片查看"]');
+      const backdrop = dialog?.parentElement;
+      expect(dialog?.getAttribute('aria-modal')).toBe('true');
+      expect(backdrop?.classList.contains('items-center')).toBe(true);
+      expect(backdrop?.classList.contains('justify-center')).toBe(true);
+      expect(backdrop?.classList.contains('backdrop-blur-xl')).toBe(false);
+      expect(backdrop?.classList.contains('bg-transparent')).toBe(true);
+      expect(backdrop?.classList.contains('bg-black/35')).toBe(false);
+      expect(dialog?.classList.contains('h-[82%]')).toBe(true);
+      expect(dialog?.classList.contains('w-[89%]')).toBe(true);
+      expect(document.querySelector('#ugs-project-file-panel')).toBeNull();
+
+      const streamSurface = document.getElementById('ugs-stream-surface')!;
+      expect(streamSurface).not.toBeNull();
+      const anchoredBackdrop = document.querySelector<HTMLElement>('[data-image-lightbox="true"]');
+      expect(anchoredBackdrop?.parentElement).toBe(document.body);
+      expect(streamSurface.contains(anchoredBackdrop)).toBe(false);
+      expect(anchoredBackdrop?.dataset.anchor).toBe('viewport');
+      expect(anchoredBackdrop?.classList.contains('fixed')).toBe(true);
+      expect(anchoredBackdrop?.classList.contains('inset-0')).toBe(true);
+      expect(anchoredBackdrop?.classList.contains('absolute')).toBe(false);
+      tauriWindow.__TAURI_INTERNALS__ = originalInternals;
     } finally {
       window.removeEventListener(
         OPEN_PROJECT_RIGHT_PANEL_FILE_PREVIEW_EVENT,

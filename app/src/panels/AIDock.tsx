@@ -76,9 +76,14 @@ import {
 } from "@/lib/modelGateway/resolver";
 import { RUNTIME_ADAPTERS, type RuntimeAdapterId } from "@/lib/adapters";
 import {
+  PROVIDER_CONTEXT_WINDOW_OPTIONS,
+  formatContextWindowLabel,
   getProviderRuntimeInfo,
   listProviders,
   providerDisplayModel,
+  providerTransport,
+  resolveProviderContextWindow,
+  updateProvider,
   usesGeminiGoogleAccount,
   usesGrokAccount,
   type Provider,
@@ -244,6 +249,7 @@ import {
 } from "@/lib/tauri";
 import { downscalePastedImage } from "@/lib/pastedImage";
 import { clipboardMediaFiles, fileToBase64, savePastedClipboardMedia } from "@/lib/clipboardMedia";
+import { authorizeDroppedPaths } from "@/lib/droppedPathAccess";
 import {
   applyProjectFileDragDropEffect,
   clearProjectFileDragData,
@@ -273,6 +279,34 @@ import {
   GOOGLE_ACCOUNT_SWITCH_EVENT,
   splitAgyModelId,
 } from "@/lib/agyModelCatalog";
+import { evaluateVoiceCapabilities } from "@/lib/voiceCapabilities";
+import {
+  VOICE_SETTINGS_CHANGED_EVENT,
+  getVoiceModelOverride,
+  loadVoiceSettings,
+} from "@/lib/voice/voiceSettings";
+import { openaiV1BaseUrl } from "@/lib/voice/dictationClient";
+import {
+  buildVoiceInstructions,
+  pickVoiceHistoryMessages,
+} from "@/lib/voice/liveTypes";
+import {
+  startLive,
+  stopAllVoice,
+  stopLive,
+  toggleDictation,
+  useVoiceUiStore,
+  type DictationStartContext,
+  type LiveStartContext,
+} from "@/lib/voice/voiceSessionController";
+import {
+  VoiceDictationBar,
+  VoiceInputButton,
+} from "@/components/voice/VoiceInputButton";
+import {
+  VoiceChatBar,
+  VoiceLiveToggleButton,
+} from "@/components/voice/VoiceChatBar";
 import {
   DEFAULT_PROVIDER_OPTION_PREFIX,
   PINNED_CHANNELS_STORAGE,
@@ -308,7 +342,7 @@ import { getExplicitActiveGatewaySelection } from "@/lib/gatewayConfig";
 import GameTeamPanel, {
   OPEN_GAME_TEAM_DETAILS_EVENT,
 } from "@/panels/GameTeamPanel";
-import { requestProjectRightPanelFilePreview, requestProjectRightPanelToggle, requestProjectRightPanelSessionFiles,
+import { requestProjectRightPanelToggle, requestProjectRightPanelSessionFiles,
   PROJECT_RIGHT_PANEL_VISIBILITY_EVENT } from "@/panels/projectRightPanelEvents";
 import { activeChatTitle, formatMessageTime } from "@/panels/aidock/chatTitle";
 import {
@@ -350,10 +384,11 @@ import {
   type StreamScrollSnapshot,
 } from "@/panels/aidock/streamScroll";
 import FileText from "@/components/ai/FileText";
-import FilePreviewDrawer, {
+import {
   FILE_PREVIEW_DRAWER_LAYOUT_EVENT,
   type FilePreviewDrawerLayoutDetail,
 } from "@/components/ai/FilePreviewDrawer";
+import { openFilePreviewMode } from "@/store/filePreviewLightbox";
 import type { FileRef } from "@/components/ai/lib/filePath";
 import {
   displayFileRefLabel,
@@ -367,7 +402,7 @@ import FileChip, {
   type OpenFileIntent,
 } from "@/components/ai/FileChip";
 import { shallow } from "zustand/shallow";
-import { isActiveAiEditingSession, useStore, retryPersistedSkillLearning } from "@/store/useStore";
+import { isActiveAiEditingSession, useStore, retryPersistedSkillLearning, runningChatSteerBehavior } from "@/store/useStore";
 import {
   getRemoteWorkspace,
   getCachedRemoteWorkspaceSkills,
@@ -1820,7 +1855,6 @@ export default function AIDock({
   const [stickyDropActive, setStickyDropActive] = useState(false);
   const activePreviewId = useFilePreviewTabs((state) => state.activeId);
   const showMainPreview = isChat && Boolean(activePreviewId);
-  const [filePreviewRef, setFilePreviewRef] = useState<FileRef | null>(null);
   const [filePreviewDrawerWidth, setFilePreviewDrawerWidth] = useState(0);
   const [chatVisibleRightInset, setChatVisibleRightInset] = useState(0);
   const [chatTitleEditing, setChatTitleEditing] = useState(false);
@@ -3297,10 +3331,9 @@ export default function AIDock({
           selectedDefaultProvider.provider,
         ))
       : runSelection.modelClass || "default";
-  // 思考深度档位由 `thinkingLevelOptions` 按「协议通道 + 模型族」给出，只列出
-  // 该接口真正支持的等级：claude-code 5 档、codex 6 档、DeepSeek 官方 4 档、
-  // 第三方兼容网关按模型族（deepseek / claude / gpt-5 / gemini / grok / qwen /
-  // glm …）各取其真实档位，未识别模型给通用三档。明确不推理的模型返回空数组。
+  // 思考深度档位由 `thinkingLevelOptions` 按「协议通道 + 模型」给出，只列出
+  // 该 CLI / 接口真正接受的等级（CLI 与 HTTP 直连通道分开判定）。明确不推理的
+  // 模型返回空数组。
   //
   // 「默认（不指定）」不是一句含糊的「用渠道默认」：`thinkingDefault` 会算出
   // 它真正等价于哪一档（claude CLI 按模型目录的 `default_effort` 实测值），
@@ -3321,14 +3354,11 @@ export default function AIDock({
           : modelId;
     // 直连渠道用真实协议（anthropic / openai-compatible）解析档位，CLI 渠道才
     // 按适配器解析——这样选择器列出的档位与请求真正走的那条通道一致。
-    const transport =
-      provider?.transport === "direct"
-        ? provider?.kind === "anthropic"
-          ? "anthropic"
-          : "openai-compatible"
-        : "cli";
+    // 统一走 providerTransport / providerKindToAdapter：兼容 transport 缺省的
+    // 旧渠道记录与 Google 账号 transport:"direct" 实际仍走 agy 的情况。
+    const transport = provider ? providerTransport(provider) : "cli";
     const source = {
-      adapter: selectedAdapter,
+      adapter: provider ? providerKindToAdapter(provider.kind) : selectedAdapter,
       baseUrl: provider?.baseUrl ?? "",
       model,
       transport,
@@ -3432,6 +3462,93 @@ export default function AIDock({
       ...ui.options,
     ];
   }, [getThinkingUi, locale, thinkingLevelsEnabled]);
+  const getModelContextOptions = useCallback(
+    (modelId: string): SelectOption[] => {
+      const provider = selectedDefaultProvider?.provider;
+      if (!provider) return [];
+      const current =
+        modelId === "default"
+          ? provider.contextWindowTokens
+          : provider.modelContextWindows?.[modelId.trim()];
+      const base: SelectOption[] = [
+        {
+          id: "auto",
+          label: t(locale, "settings.models.contextWindowAuto"),
+        },
+        ...PROVIDER_CONTEXT_WINDOW_OPTIONS.map((opt) => ({
+          id: String(opt.value),
+          label: opt.label,
+        })),
+      ];
+      if (
+        current &&
+        current > 0 &&
+        !PROVIDER_CONTEXT_WINDOW_OPTIONS.some((opt) => opt.value === current)
+      ) {
+        base.push({
+          id: String(current),
+          label: formatContextWindowLabel(current) ?? current.toLocaleString(),
+        });
+      }
+      return base;
+    },
+    [locale, selectedDefaultProvider],
+  );
+  const getModelContextValue = useCallback(
+    (modelId: string): string | undefined => {
+      const provider = selectedDefaultProvider?.provider;
+      if (!provider) return undefined;
+      const current =
+        modelId === "default"
+          ? provider.contextWindowTokens
+          : provider.modelContextWindows?.[modelId.trim()];
+      return current && current > 0 ? String(Math.round(current)) : "auto";
+    },
+    [selectedDefaultProvider],
+  );
+  const getModelContextLabel = useCallback(
+    (modelId: string): string | undefined => {
+      const provider = selectedDefaultProvider?.provider;
+      if (!provider) return undefined;
+      const effective =
+        modelId === "default"
+          ? provider.contextWindowTokens
+          : resolveProviderContextWindow(provider, modelId);
+      return (
+        formatContextWindowLabel(effective) ?? (locale.startsWith("zh") ? "自动" : "Auto")
+      );
+    },
+    [locale, selectedDefaultProvider],
+  );
+  const onModelContextChange = useCallback(
+    (modelId: string, value: string) => {
+      const provider = selectedDefaultProvider?.provider;
+      if (!provider) return;
+      const parsed = value === "auto" ? undefined : Number(value);
+      const nextTokens =
+        parsed !== undefined && Number.isFinite(parsed) && parsed > 0
+          ? Math.round(parsed)
+          : undefined;
+      if (modelId === "default") {
+        updateProvider(provider.id, { contextWindowTokens: nextTokens });
+        return;
+      }
+      const key = modelId.trim();
+      if (!key) return;
+      const nextMap: Record<string, number> = {
+        ...(provider.modelContextWindows ?? {}),
+      };
+      if (nextTokens === undefined) {
+        delete nextMap[key];
+      } else {
+        nextMap[key] = nextTokens;
+      }
+      updateProvider(provider.id, {
+        modelContextWindows: Object.keys(nextMap).length > 0 ? nextMap : undefined,
+      });
+    },
+    [selectedDefaultProvider],
+  );
   const [keyModalChannel, setKeyModalChannel] = useState<FreeChannel | null>(
     null,
   );
@@ -3645,11 +3762,12 @@ export default function AIDock({
     ],
   );
   const onFastToggle = useCallback((modelId: string, on: boolean) => {
+    const resolvedModel = fastModeSourceFor(modelId).model || modelId;
     setSessionRunSelection({
       ...runSelection,
-      fastModeModels: toggleFastModeModel(runSelection.fastModeModels, modelId, on),
+      fastModeModels: toggleFastModeModel(runSelection.fastModeModels, resolvedModel, on),
     });
-  }, [runSelection, setSessionRunSelection]);
+  }, [fastModeSourceFor, runSelection, setSessionRunSelection]);
   // 配额面板（ProviderUsage）发现 Gemini 额度见底、Claude 额度充足时广播
   // 「切换到 Claude 模型」；仅当前渠道确实是 Google 账号时响应，避免误伤。
   useEffect(() => {
@@ -4203,16 +4321,13 @@ export default function AIDock({
         void openLocalPath(parent, { cwd: workspaceCwd || undefined });
         return;
       }
-      if (
-        requestProjectRightPanelFilePreview({
-          ref,
-          cwd: workspaceCwd || undefined,
-        })
-      ) {
-        setFilePreviewRef(null);
-        return;
-      }
-      setFilePreviewRef(ref);
+      const cwd = workspaceCwd || undefined;
+      openFilePreviewMode(intent?.previewMode ?? "lightbox", {
+        ref,
+        cwd,
+        diffEnabled: Boolean(cwd && !isRemoteWorkspacePath(cwd)),
+        canOpenExternally: !cwd || !isRemoteWorkspacePath(cwd),
+      });
     },
     [activeRemoteWorkspaceRoot, workspaceCwd],
   );
@@ -4343,6 +4458,9 @@ export default function AIDock({
     [steerableQueuedChatMessageIds],
   );
   const aiBusy = mode === "running" || activeAiEditing || activeChatting;
+  // Re-evaluated on every render; `steerableQueuedChatMessageIds` /
+  // `queuedChatMessageIds` subscriptions above re-render on liveSteer changes.
+  const chatSteerBehavior = runningChatSteerBehavior(runKey(activeWorkspaceId, activeSessionId));
 
   useLayoutEffect(() => {
     if (renderFullMessageList || normalizedSearch) return;
@@ -5311,6 +5429,175 @@ export default function AIDock({
     [isReadOnly, setComposerDraft],
   );
 
+  const [voiceSettings, setVoiceSettings] = useState(loadVoiceSettings);
+  useEffect(() => {
+    const refreshVoiceSettings = () => setVoiceSettings(loadVoiceSettings());
+    window.addEventListener(VOICE_SETTINGS_CHANGED_EVENT, refreshVoiceSettings);
+    window.addEventListener("ugs:gateway-config-changed", refreshVoiceSettings);
+    return () => {
+      window.removeEventListener(VOICE_SETTINGS_CHANGED_EVENT, refreshVoiceSettings);
+      window.removeEventListener("ugs:gateway-config-changed", refreshVoiceSettings);
+    };
+  }, []);
+
+  const voiceProvider = selectedDefaultProvider?.provider ?? null;
+  const voiceIsRemote =
+    (voiceProvider ? isRemoteRunnerProvider(voiceProvider) : false) ||
+    Boolean(activeRemoteWorkspaceId);
+  const voiceModel = modelSelectValue;
+  const voiceCapabilities = useMemo(
+    () =>
+      evaluateVoiceCapabilities({
+        provider: voiceProvider,
+        model: voiceModel,
+        generationMode,
+        isChatLayout: isChat,
+        isRemoteRunner: voiceIsRemote,
+        allowCustomGateway: voiceSettings.allowCustomGateway,
+        voiceChatModelPolicy: voiceSettings.voiceChatModelPolicy,
+        override: getVoiceModelOverride(
+          voiceSettings,
+          voiceProvider?.id,
+          voiceModel,
+        ),
+      }),
+    [voiceProvider, voiceModel, generationMode, isChat, voiceIsRemote, voiceSettings],
+  );
+
+  const insertDictationDraft = useCallback(
+    (rawText: string) => {
+      const text = rawText.trim();
+      if (!text) return;
+      const current = draftRef.current;
+      const sel = inputRef.current
+        ? {
+            start: inputRef.current.selectionStart,
+            end: inputRef.current.selectionEnd,
+          }
+        : selectionRef.current;
+      const start = clampSelection(sel.start, current.length);
+      const end = clampSelection(sel.end, current.length);
+      const before = current.slice(0, start);
+      const after = current.slice(end);
+      const leadingSpace = /[A-Za-z0-9]$/.test(before) && /^[A-Za-z0-9]/.test(text) ? " " : "";
+      const trailingSpace = /[A-Za-z0-9]$/.test(text) && /^[A-Za-z0-9]/.test(after) ? " " : "";
+      insertComposerText(`${leadingSpace}${text}${trailingSpace}`, { start, end });
+    },
+    [insertComposerText],
+  );
+
+  const insertVoiceConclusion = useCallback(
+    (text: string) => {
+      const clean = text.trim();
+      if (!clean) return;
+      const current = draftRef.current;
+      const separator = current.trim() ? "\n" : "";
+      insertComposerText(`${separator}${clean}`, {
+        start: current.length,
+        end: current.length,
+      });
+    },
+    [insertComposerText],
+  );
+
+  const getDictationContext = useCallback((): DictationStartContext | null => {
+    if (
+      !voiceProvider ||
+      !voiceCapabilities.showInput ||
+      !voiceCapabilities.inputAdapter ||
+      !voiceCapabilities.resolvedInputModel
+    ) {
+      return null;
+    }
+    return {
+      provider: voiceProvider,
+      model: voiceCapabilities.resolvedInputModel,
+      adapter: voiceCapabilities.inputAdapter,
+      maxSeconds: voiceSettings.maxRecordingSeconds,
+      onInsertText: insertDictationDraft,
+    };
+  }, [voiceProvider, voiceCapabilities, voiceSettings, insertDictationDraft]);
+
+  const handleVoiceInputClick = useCallback(() => {
+    const ctx = getDictationContext();
+    if (ctx) toggleDictation(ctx);
+  }, [getDictationContext]);
+
+  const getLiveContext = useCallback((): LiveStartContext | null => {
+    if (
+      !voiceProvider ||
+      !voiceCapabilities.showLive ||
+      !voiceCapabilities.liveAdapter ||
+      !voiceCapabilities.resolvedLiveModel
+    ) {
+      return null;
+    }
+    const model = voiceCapabilities.resolvedLiveModel;
+    const adapter = voiceCapabilities.liveAdapter;
+    const wsId = activeWorkspaceId;
+    const sessId = activeSessionId;
+    const providerLabel = voiceProvider.name || voiceProvider.kind;
+    return {
+      adapter,
+      provider: voiceProvider,
+      model,
+      voice:
+        adapter === "openai-gpt-live-webrtc"
+          ? voiceSettings.openaiVoice
+          : voiceSettings.geminiVoice,
+      instructions: buildVoiceInstructions({
+        locale,
+        workspacePath: channelWorkspacePath,
+      }),
+      history: pickVoiceHistoryMessages(useStore.getState().messages),
+      signalingUrl:
+        adapter === "openai-gpt-live-webrtc"
+          ? `${openaiV1BaseUrl(voiceProvider.baseUrl)}/live/sessions`
+          : undefined,
+      onPersistTurn: (userText, assistantText) => {
+        void useStore
+          .getState()
+          .appendVoiceTranscriptTurn({
+            workspaceId: wsId,
+            sessionId: sessId,
+            userText,
+            assistantText,
+            routeLabel: `Voice · ${providerLabel} · ${model}`,
+          })
+          .catch((err) =>
+            console.error("[voice] transcript persistence failed", err),
+          );
+      },
+    };
+  }, [voiceProvider, voiceCapabilities, voiceSettings, locale, channelWorkspacePath, activeWorkspaceId, activeSessionId]);
+
+  const handleVoiceLiveClick = useCallback(() => {
+    if (useVoiceUiStore.getState().live.active) {
+      stopLive({ force: true });
+      return;
+    }
+    const ctx = getLiveContext();
+    if (ctx) void startLive(ctx);
+  }, [getLiveContext]);
+
+  const handleVoiceLiveRetry = useCallback(() => {
+    const ctx = getLiveContext();
+    if (ctx) void startLive(ctx);
+  }, [getLiveContext]);
+
+  const voiceSessionKey = `${activeWorkspaceId ?? ""}:${activeSessionId ?? ""}`;
+  const voiceProviderModelKey = `${voiceProvider?.id ?? ""}:${voiceModel}:${voiceCapabilities.resolvedLiveModel ?? ""}`;
+  useEffect(() => {
+    return () => {
+      stopAllVoice();
+    };
+  }, [voiceSessionKey, voiceProviderModelKey]);
+  useEffect(() => {
+    return () => {
+      stopAllVoice();
+    };
+  }, []);
+
   const applySlashSuggestion = useCallback(
     (suggestion: SlashSuggestion) => {
       if (isReadOnly) return;
@@ -5867,7 +6154,9 @@ export default function AIDock({
         uploadRemoteFile(activeRemoteWorkspaceRoot, file),
       )).then((results) => insert(uploadedPathsFromResults(results, { remote: true })));
     } else {
-      insert(pathsFromDataTransfer(event.dataTransfer));
+      const paths = pathsFromDataTransfer(event.dataTransfer);
+      void authorizeDroppedPaths(paths);
+      insert(paths);
     }
   }, [activeRemoteWorkspaceRoot, prepareStickyFileDrop, stickyCanAcceptFiles, uploadedPathsFromResults]);
 
@@ -5953,7 +6242,9 @@ export default function AIDock({
         });
         return;
       }
-      insertFilePaths(pathsFromDataTransfer(event.dataTransfer), targetSelection);
+      const paths = pathsFromDataTransfer(event.dataTransfer);
+      void authorizeDroppedPaths(paths);
+      insertFilePaths(paths, targetSelection);
     },
     [
       activeRemoteWorkspaceRoot,
@@ -6273,6 +6564,8 @@ export default function AIDock({
         if (payload.type === "drop") {
           setDropActive(false);
           setStickyDropActive(false);
+          if (!overSticky && !overComposer) return;
+          if (!activeRemoteWorkspaceRoot) void authorizeDroppedPaths(payload.paths);
           if (overSticky) {
             const insert = prepareStickyFileDrop();
             if (!insert) return;
@@ -6285,7 +6578,6 @@ export default function AIDock({
             }
             return;
           }
-          if (!overComposer) return;
           if (activeRemoteWorkspaceRoot) {
             void Promise.allSettled(
               payload.paths.map((path) =>
@@ -8366,7 +8658,7 @@ export default function AIDock({
                 (stickyDropActive ? "border-accent" : "border-accent/25")}
               style={{ right: `${Math.max(48, chatVisibleRightInset + 24)}px` }}>
               {stickyEditing ? <UserMessageEditor value={queuedEditDraft} onChange={setQueuedEditDraft}
-                queued={!historyEdit} onCancel={cancelQueuedMessageEdit} onSave={() => commitQueuedMessageEdit(stickyPrompt.id)} onPaste={handleQueuedEditPaste} />
+                queued={!historyEdit} steerBehavior={chatSteerBehavior} onCancel={cancelQueuedMessageEdit} onSave={() => commitQueuedMessageEdit(stickyPrompt.id)} onPaste={handleQueuedEditPaste} />
                 : <button type="button" aria-label="编辑当前输入" title={stickyPrompt.localOnly || stickyPrompt.interaction ? "此输入暂不支持修改" : queuedChatMessageIdSet.has(stickyPrompt.id) ? "点击编辑排队输入" : "点击编辑，保存后重新发送"} disabled={isReadOnly || !!stickyPrompt.localOnly || !!stickyPrompt.interaction}
                   onClick={() => queuedChatMessageIdSet.has(stickyPrompt.id) ? beginQueuedMessageEdit(stickyPrompt) : beginHistoryMessageEdit(stickyPrompt)}
                   className="block w-full min-w-0 truncate rounded-lg px-3 py-2 text-left text-xs text-fg-dim hover:text-fg disabled:opacity-40">
@@ -8673,7 +8965,7 @@ export default function AIDock({
                       ) : editingHistoryMessage ? (
                         <div className="ai-stream-user-bubble w-[min(100%,46rem)] max-w-[96%] rounded-md px-3 py-2.5">
                           <UserMessageEditor value={queuedEditDraft} onChange={setQueuedEditDraft}
-                            onCancel={cancelQueuedMessageEdit} onSave={() => commitQueuedMessageEdit(m.id)} onPaste={handleQueuedEditPaste} />
+                            steerBehavior={chatSteerBehavior} onCancel={cancelQueuedMessageEdit} onSave={() => commitQueuedMessageEdit(m.id)} onPaste={handleQueuedEditPaste} />
                         </div>
                       ) : editingQueuedMessage ? (
                         <div className="ai-stream-user-bubble flex w-[min(100%,46rem)] max-w-[96%] flex-col gap-2 rounded-md px-3 py-2.5 text-left">
@@ -9318,6 +9610,16 @@ export default function AIDock({
         </div>
 
         )}
+        {isChat && !generationMode && (
+          <>
+            <VoiceDictationBar locale={locale} />
+            <VoiceChatBar
+              locale={locale}
+              onInsertText={insertVoiceConclusion}
+              onRetry={handleVoiceLiveRetry}
+            />
+          </>
+        )}
         {/* `z-30`：卡片带 backdrop-filter（global.css 的 .ugs-ai-input-card），
             本身就是一个层叠上下文，里面下拉菜单的 z-index 压不过 DOM 靠后的
             兄弟面板（右栏「会话文件」）。给卡片一个正的 z-index，菜单才能画在
@@ -9911,6 +10213,11 @@ export default function AIDock({
                   subValue={!generationMode ? thinkingValue : undefined}
                   subTitle={!generationMode ? t(locale, "dock.thinkingTitle") : undefined}
                   onSubChange={!generationMode ? onModelChange : undefined}
+                  getContextSubOptions={!generationMode && selectedDefaultProvider ? getModelContextOptions : undefined}
+                  getContextSubValue={!generationMode && selectedDefaultProvider ? getModelContextValue : undefined}
+                  getContextSubLabel={!generationMode && selectedDefaultProvider ? getModelContextLabel : undefined}
+                  contextSubTitle={!generationMode && selectedDefaultProvider ? t(locale, "settings.models.contextWindow") : undefined}
+                  onContextSubChange={!generationMode && selectedDefaultProvider ? onModelContextChange : undefined}
                   supportsFast={!generationMode ? (id) => fastModeWire(fastModeSourceFor(id)) !== null : undefined}
                   fastOn={!generationMode ? (id) => fastModeIsOn(runSelection.fastModeModels, fastModeSourceFor(id).model) : undefined}
                   onFastToggle={!generationMode ? onFastToggle : undefined}
@@ -9921,6 +10228,22 @@ export default function AIDock({
                       : thinkingUi.options.find((option) => option.id === thinkingValue)?.label
                     : undefined}
                 />
+              )}
+              {isChat && !generationMode && (
+                <>
+                  <VoiceInputButton
+                    locale={locale}
+                    show={voiceCapabilities.showInput}
+                    disabled={isReadOnly || activeAiEditing}
+                    onClick={handleVoiceInputClick}
+                  />
+                  <VoiceLiveToggleButton
+                    locale={locale}
+                    show={voiceCapabilities.showLive}
+                    disabled={isReadOnly || activeAiEditing}
+                    onClick={handleVoiceLiveClick}
+                  />
+                </>
               )}
               <button
                 type="button"
@@ -10045,14 +10368,6 @@ export default function AIDock({
         </div>
       )}
       {isChat && <MainFilePreview />}
-      <FilePreviewDrawer
-        refData={filePreviewRef}
-        cwd={workspaceCwd || undefined}
-        diffEnabled={Boolean(
-          workspaceCwd && !isRemoteWorkspacePath(workspaceCwd),
-        )}
-        onClose={() => setFilePreviewRef(null)}
-      />
       {keyModalChannel && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-bg/75 px-4 backdrop-blur-sm">
           <div className="w-full max-w-md rounded-lg border border-border bg-panel p-4 shadow-2xl">

@@ -120,6 +120,63 @@ export interface Provider {
   model?: string;
   /** User-added model ids kept selectable for this provider. */
   models?: string[];
+  /** Optional user-configured context window cap (tokens). */
+  contextWindowTokens?: number;
+  /** Optional per-model context window overrides (tokens), keyed by model id. */
+  modelContextWindows?: Record<string, number>;
+}
+
+/** Preset context window options shown in the coding channel editor. */
+export const PROVIDER_CONTEXT_WINDOW_OPTIONS: ReadonlyArray<{
+  value: number;
+  label: string;
+}> = [
+  { value: 128_000, label: '128K' },
+  { value: 200_000, label: '200K' },
+  { value: 256_000, label: '256K' },
+  { value: 512_000, label: '512K' },
+  { value: 1_000_000, label: '1M' },
+  { value: 2_000_000, label: '2M' },
+];
+
+/**
+ * Resolve the effective user-configured context window cap for a provider/model:
+ * per-model override > provider-level cap > undefined.
+ */
+export function resolveProviderContextWindow(
+  provider: Provider | undefined,
+  modelId: string | undefined,
+): number | undefined {
+  if (!provider) return undefined;
+  const key = modelId?.trim();
+  if (key && provider.modelContextWindows) {
+    const modelCap = provider.modelContextWindows[key];
+    if (typeof modelCap === 'number' && Number.isFinite(modelCap) && modelCap > 0) {
+      return Math.round(modelCap);
+    }
+  }
+  const channelCap = provider.contextWindowTokens;
+  return typeof channelCap === 'number' && Number.isFinite(channelCap) && channelCap > 0
+    ? Math.round(channelCap)
+    : undefined;
+}
+
+/** Format a context window token count as a compact badge label (e.g. 256K, 1M). */
+export function formatContextWindowLabel(tokens: number | undefined): string | undefined {
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) {
+    return undefined;
+  }
+  const rounded = Math.round(tokens);
+  const preset = PROVIDER_CONTEXT_WINDOW_OPTIONS.find((opt) => opt.value === rounded);
+  if (preset) return preset.label;
+  if (rounded >= 1_000_000) {
+    const m = rounded / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  if (rounded >= 1_000) {
+    return `${Math.round(rounded / 1_000)}K`;
+  }
+  return String(rounded);
 }
 
 export type ProviderRuntimeStatus = 'direct' | 'cli' | 'unavailable';
@@ -548,6 +605,8 @@ function normalizeRemoteProfileProvider(value: unknown): Provider | null {
     transport: normalizeProviderTransport(kind, v.transport),
     model: typeof v.model === 'string' ? v.model : undefined,
     models: normalizeProviderModels(v.models),
+    contextWindowTokens: normalizeProviderContextWindow(v.contextWindowTokens),
+    modelContextWindows: normalizeModelContextWindows(v.modelContextWindows),
   };
 }
 
@@ -631,7 +690,33 @@ function normalizeStoredProvider(value: unknown): Provider | null {
     ),
     model: typeof v.model === 'string' ? v.model : undefined,
     models: normalizeProviderModels(v.models),
+    contextWindowTokens: normalizeProviderContextWindow(v.contextWindowTokens),
+    modelContextWindows: normalizeModelContextWindows(v.modelContextWindows),
   };
+}
+
+function normalizeProviderContextWindow(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return undefined;
+  }
+  return Math.round(value);
+}
+
+function normalizeModelContextWindows(
+  value: unknown,
+): Record<string, number> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  const out: Record<string, number> = {};
+  for (const [rawKey, rawVal] of Object.entries(value as Record<string, unknown>)) {
+    const key = rawKey.trim();
+    const tokens = normalizeProviderContextWindow(rawVal);
+    if (key && tokens !== undefined) {
+      out[key] = tokens;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function normalizeProviderModels(value: unknown): string[] | undefined {
@@ -755,7 +840,7 @@ function providerAdapter(provider: Pick<Provider, 'kind'>): RuntimeAdapterId {
   return 'claude-code';
 }
 
-function providerTransport(provider: Provider): GatewayTransport {
+export function providerTransport(provider: Provider): GatewayTransport {
   // Normalize first so legacy records without an explicit transport keep their
   // per-kind default (anthropic -> direct, codex/gemini -> cli).
   const transport = normalizeProviderTransport(provider.kind, provider.transport);
@@ -899,6 +984,8 @@ function normalizeImportProvider(value: unknown): Provider | null {
     ),
     model: typeof v.model === 'string' ? v.model : undefined,
     models: normalizeProviderModels(v.models),
+    contextWindowTokens: normalizeProviderContextWindow(v.contextWindowTokens),
+    modelContextWindows: normalizeModelContextWindows(v.modelContextWindows),
   };
 }
 

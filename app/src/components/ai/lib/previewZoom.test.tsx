@@ -88,6 +88,27 @@ describe('document preview interactions', () => {
     dom.window.close();
   });
 
+  it('injects auto-hide scrollbar styles and reveals the thumb only while scrolling or near the edge', () => {
+    const dom = new JSDOM(withPreviewInteractions('<html><head></head><body><p style="height:3000px">长文</p></body></html>', { scriptNonce: 'abc' }), { runScripts: 'dangerously' });
+    const { window } = dom;
+    try {
+      const root = window.document.documentElement;
+      const style = window.document.querySelector('style[data-ugs-preview-scrollbar]');
+      expect(style?.textContent).toContain('html.ugs-preview-scrolling::-webkit-scrollbar-thumb');
+      expect(style?.textContent).toContain('scrollbar-color:transparent transparent');
+      expect(root.classList.contains('ugs-preview-scrolling')).toBe(false);
+      window.dispatchEvent(new window.Event('scroll'));
+      expect(root.classList.contains('ugs-preview-scrolling')).toBe(true);
+      expect(root.classList.contains('ugs-preview-edge')).toBe(false);
+      window.document.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: window.innerWidth - 4, clientY: 100 }));
+      expect(root.classList.contains('ugs-preview-edge')).toBe(true);
+      window.document.dispatchEvent(new window.MouseEvent('pointerleave'));
+      expect(root.classList.contains('ugs-preview-edge')).toBe(false);
+    } finally {
+      window.close();
+    }
+  });
+
   it('bounds zoom and converts PDF image coordinates to visible rectangles', () => {
     expect(zoomFromWheel(1, -10000)).toBe(4);
     expect(zoomFromWheel(1, 10000)).toBe(0.25);

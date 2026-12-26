@@ -34,6 +34,7 @@ const NEW_PRESETS = [
   'aurora',
   'daylight',
   'ember',
+  'wave-cyan',
   'campbell',
   'campbell-powershell',
   'one-half-dark',
@@ -123,13 +124,14 @@ describe('appearance presets', () => {
       'aurora',
       'daylight',
       'ember',
+      'wave-cyan',
       'campbell',
       'campbell-powershell',
       'one-half-dark',
       'solarized-dark',
       'terminal',
     ]);
-    expect(STYLE_PRESET_LIST).toHaveLength(13);
+    expect(STYLE_PRESET_LIST).toHaveLength(14);
   });
 
   it('uses black style as the default startup style', () => {

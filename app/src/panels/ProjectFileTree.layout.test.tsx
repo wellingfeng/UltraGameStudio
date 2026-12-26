@@ -11,6 +11,9 @@ import * as sessionChanges from '@/lib/sessionChanges';
 import { encodeToolPatch } from '@/components/ai/lib/toolEvent';
 import { requestProjectRightPanelFilePreview, requestProjectRightPanelToggle, requestProjectRightPanelSessionFiles, requestProjectRightPanelTab } from './projectRightPanelEvents';
 import { listWorkspaceDirectory, previewLocalFile, workspaceFileDiff } from '@/lib/tauri';
+import FilePreviewLightboxHost from '@/components/ai/FilePreviewLightboxHost';
+import { useFilePreviewLightbox } from '@/store/filePreviewLightbox';
+import { useFilePreviewTabs } from '@/store/filePreviewTabs';
 
 // Only the desktop filesystem boundary is stubbed; the panel, store, resize
 // hook, file tree, and embedded preview remain their real implementations.
@@ -43,6 +46,8 @@ let root: Root | null = null;
 let container: HTMLDivElement;
 
 beforeEach(() => {
+  useFilePreviewLightbox.getState().close();
+  useFilePreviewTabs.setState({ tabs: [], activeId: null, browserTabs: [], tabOrder: [], chatOpen: false });
   window.localStorage.clear();
   Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1600 });
   useStore.setState({
@@ -62,6 +67,8 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(async () => { root?.unmount(); });
+  useFilePreviewLightbox.getState().close();
+  useFilePreviewTabs.setState({ tabs: [], activeId: null, browserTabs: [], tabOrder: [], chatOpen: false });
   root = null;
   container.remove();
   window.localStorage.clear();
@@ -71,7 +78,7 @@ afterEach(async () => {
 
 async function renderPanel(): Promise<void> {
   root = createRoot(container);
-  await act(async () => { root!.render(<ProjectFileTree />); });
+  await act(async () => { root!.render(<><ProjectFileTree /><FilePreviewLightboxHost /></>); });
 }
 
 function panel(): HTMLElement {
@@ -448,6 +455,66 @@ describe('ProjectFileTree on-demand layout', () => {
     const list = container.querySelector<HTMLElement>('.ugs-autohide-scroll')!;
     list.dispatchEvent(new Event('scroll'));
     expect(list.classList.contains('is-scrolling')).toBe(true);
+  });
+  it('embeds image previews in the right panel and switches to stream lightbox without losing the sidebar', async () => {
+    vi.mocked(previewLocalFile).mockImplementation(async (path: string) => ({
+      path,
+      fileName: 'pic.png',
+      kind: 'image' as const,
+      text: null,
+      base64: 'cG5n',
+      mime: 'image/png',
+      sizeBytes: 3,
+      truncated: false,
+    }));
+    await renderPanel();
+    await act(async () => {
+      requestProjectRightPanelFilePreview({
+        ref: { path: 'E:/Game/pic.png', basename: 'pic.png' }, cwd: 'E:/Game',
+      });
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.querySelector('#ugs-project-file-panel')).not.toBeNull();
+    expect(container.querySelector('#ugs-project-file-panel .ai-file-preview-image')).not.toBeNull();
+    expect(document.querySelector('[data-image-lightbox="true"]')).toBeNull();
+
+    const lightboxButton = panel().querySelector<HTMLButtonElement>('button[aria-label="放大预览模式"]');
+    expect(lightboxButton).not.toBeNull();
+    await act(async () => { lightboxButton!.click(); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const lightbox = document.querySelector<HTMLElement>('[data-image-lightbox="true"]');
+    expect(lightbox).not.toBeNull();
+    expect(lightbox?.classList.contains('backdrop-blur-xl')).toBe(false);
+    expect(lightbox?.classList.contains('bg-transparent')).toBe(true);
+    const dialog = lightbox?.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.classList.contains('h-[82%]')).toBe(true);
+    expect(dialog?.classList.contains('w-[89%]')).toBe(true);
+    expect(container.querySelector('#ugs-project-file-panel .ai-file-preview-image')).not.toBeNull();
+
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    expect(document.querySelector('[data-image-lightbox="true"]')).toBeNull();
+    expect(container.querySelector('#ugs-project-file-panel .ai-file-preview-image')).not.toBeNull();
+  });
+
+  it('pins sidebar previews requested with lock so outside clicks do not dismiss them', async () => {
+    await renderPanel();
+    await act(async () => {
+      requestProjectRightPanelFilePreview({
+        ref: { path: 'E:/Game/pinned.ts', basename: 'pinned.ts' }, cwd: 'E:/Game', lock: true,
+      });
+    });
+    expect(container.querySelector('#ugs-project-file-panel')).not.toBeNull();
+    expect(window.localStorage.getItem('ultragamestudio.projectRightPanelLocked.v1')).toBe('true');
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+
+    await act(async () => { document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+    expect(panel().querySelector('header')?.textContent).toContain('pinned.ts');
+
+    await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+    expect(panel().querySelector('[role="tablist"]')).not.toBeNull();
+    expect(panel().querySelector('[aria-label="解锁文件面板"]')).not.toBeNull();
   });
   it('declines embedded preview at narrow widths so the caller can use its overlay', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 900 });

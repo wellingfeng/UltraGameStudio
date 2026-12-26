@@ -51,7 +51,16 @@ const usageEntries = [{
     description: '',
     buckets: [{ name: '每周限额', window: 'weekly', remainingFraction: 0.92, resetTime: '2026-12-27T09:30:11.273+00:00' }],
   }],
-  balance: null,
+  balance: {
+    currency: 'USD',
+    total: '19.45',
+    granted: '0.00',
+    toppedUp: '19.45',
+    available: true,
+    kind: 'prepaid',
+    spent: '0.56',
+    spentResetsAt: '2027-01-01T00:00:00+00:00',
+  },
   fetchedAt: 1,
 }] as const;
 
@@ -94,6 +103,10 @@ it('renders quota rings, countdowns and the DeepSeek balance for official channe
   expect(host.textContent).toContain('xAI 账号');
   expect(host.textContent).toContain('Grok 额度');
   expect(host.textContent).toContain('92% 剩余');
+  expect(host.textContent).toContain('$19.45');
+  expect(host.textContent).toContain('充值 $19.45');
+  expect(host.textContent).toContain('本月附加已用 $0.56');
+  expect(host.textContent).toContain('Claude Code、Codex 按此预付费额度计费');
   expect(isBrowserOverlayOpen()).toBe(true);
   await act(async () => host.querySelector('.ugs-provider-usage')!.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })));
   await act(async () => vi.advanceTimersByTime(180));

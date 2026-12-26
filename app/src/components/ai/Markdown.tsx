@@ -21,6 +21,7 @@ import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import { deriveRendererMarkdown, rendererMarkdownSource, rehypeRendererSections } from './lib/rendererMarkdown';
+import { rehypeTableBreaks } from './lib/tableBr';
 import { useRendererMarkdown } from './lib/useRendererMarkdown';
 import { detectDetails, detectDetailsTitle } from './lib/htmlDetails';
 import { scanFileRefs } from './lib/fileScan';
@@ -46,6 +47,7 @@ import { useFileActionsMenu } from './useFileActionsMenu';
 import { claimFileChipSlot, useFileChipBudget, type FileChipSlot } from './lib/fileChipBudget';
 import { isModelUrl } from './lib/modelLink';
 import { createImagePreviewRef } from './lib/imagePreview';
+import { previewModeMenuItems } from './lib/previewModeMenuItems';
 import {
   highlightSearchMarks,
   type SearchHighlightState,
@@ -127,6 +129,7 @@ function MarkdownImage({
         icon: <Eye size={13} className={imageMenuIconClass} />,
         onSelect: () => void onOpenFile(previewRef),
       },
+      ...previewModeMenuItems(previewRef, localFile ? cwd : undefined, locale),
     ];
     if (localFile) {
       items.push(
@@ -154,7 +157,7 @@ function MarkdownImage({
         type="button"
         className="ai-generated-image-trigger"
         data-file-preview-trigger="true"
-        title={`在右侧预览\n${t(locale, 'chat.revealHint')}`}
+        title={`居中预览\n${t(locale, 'chat.revealHint')}`}
         onClick={() => void onOpenFile(previewRef)}
         onContextMenu={openContextMenu}
       >
@@ -251,7 +254,7 @@ function MarkdownBlockImpl({
     [src],
   );
   const rehypePlugins = useMemo<PluggableList>(
-    () => derived ? [() => () => derived.tree] : [rehypeGroupSections, rehypeKatex],
+    () => derived ? [() => () => derived.tree, rehypeTableBreaks] : [rehypeGroupSections, rehypeTableBreaks, rehypeKatex],
     [derived],
   );
   const fileChipBudget = useFileChipBudget();

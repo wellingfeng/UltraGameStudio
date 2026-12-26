@@ -83,7 +83,7 @@ describe('Vision/VLM settings and routing', () => {
       adapter: 'codex',
       transport: 'openai-compatible',
       mode: 'direct',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-helium',
       apiKey: 'google-key',
       baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
       channelName: 'Vision/VLM',

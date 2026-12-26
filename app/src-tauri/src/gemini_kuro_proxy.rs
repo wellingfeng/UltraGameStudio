@@ -5,9 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine as _};
+use image::{codecs::jpeg::JpegEncoder, DynamicImage, Rgb, RgbImage};
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
+
+const INLINE_IMAGE_JPEG_QUALITY: u8 = 85;
 
 pub(crate) struct KuroGeminiProxy {
     pub base_url: String,
@@ -212,8 +215,11 @@ fn handle_request(
     };
     // The shared Kuro catalog can also contain other models configured for this CLI.
     let native = model.to_ascii_lowercase().starts_with("gemini-");
+    let images_converted = compress_inline_images(&mut body);
+    let thinking_normalized = native && normalize_native_thinking_config(&mut body);
     if native {
-        if nest_tool_images(&mut body) {
+        let nested = nest_tool_images(&mut body);
+        if images_converted || nested || thinking_normalized {
             bytes = body.to_string().into_bytes();
         }
     } else {
@@ -325,6 +331,100 @@ fn unicode_escape(bytes: &[u8]) -> Option<u16> {
     u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
 }
 
+fn compress_inline_images(body: &mut Value) -> bool {
+    let mut changed = false;
+    for turn in body
+        .get_mut("contents")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) {
+            if compress_parts_images(parts) {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn compress_parts_images(parts: &mut [Value]) -> bool {
+    let mut changed = false;
+    for part in parts {
+        if let Some(inline) = part.get_mut("inlineData") {
+            if convert_inline_image_to_jpeg(inline) {
+                changed = true;
+            }
+        } else if let Some(nested) = part
+            .pointer_mut("/functionResponse/parts")
+            .and_then(Value::as_array_mut)
+        {
+            if compress_parts_images(nested) {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn convert_inline_image_to_jpeg(inline: &mut Value) -> bool {
+    let mime = inline
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !mime.starts_with("image/")
+        || matches!(
+            mime.as_str(),
+            "image/jpeg" | "image/jpg" | "image/svg+xml" | "image/gif"
+        )
+    {
+        return false;
+    }
+    let Some(data) = inline.get("data").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(raw) = STANDARD.decode(data) else {
+        return false;
+    };
+    let Some(jpeg) = encode_image_to_jpeg(&raw) else {
+        return false;
+    };
+    if jpeg.len() >= raw.len() {
+        return false;
+    }
+    inline["mimeType"] = Value::String("image/jpeg".into());
+    inline["data"] = Value::String(STANDARD.encode(&jpeg));
+    true
+}
+
+fn encode_image_to_jpeg(raw: &[u8]) -> Option<Vec<u8>> {
+    let image = image::load_from_memory(raw).ok()?;
+    let rgb = image_to_rgb_on_white(&image);
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, INLINE_IMAGE_JPEG_QUALITY)
+        .encode_image(&rgb)
+        .ok()?;
+    Some(jpeg)
+}
+
+fn image_to_rgb_on_white(image: &DynamicImage) -> RgbImage {
+    if !image.color().has_alpha() {
+        return image.to_rgb8();
+    }
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut rgb = RgbImage::new(width, height);
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let [r, g, b, a] = px.0;
+        let alpha = u16::from(a);
+        let inv = 255u16 - alpha;
+        let blend = |c: u8| ((u16::from(c) * alpha + 255u16 * inv + 127) / 255) as u8;
+        rgb.put_pixel(x, y, Rgb([blend(r), blend(g), blend(b)]));
+    }
+    rgb
+}
+
 fn nest_tool_images(body: &mut Value) -> bool {
     let mut changed = false;
     for turn in body.get_mut("contents").and_then(Value::as_array_mut).into_iter().flatten() {
@@ -358,6 +458,74 @@ fn nest_tool_images(body: &mut Value) -> bool {
     changed
 }
 
+/// Kuro's newer Gemini models reject `thinkingBudget` and only accept
+/// `thinkingLevel` (low / medium / high). `agy` injects `thinkingBudget: -1`
+/// from its default custom-model config, so translate budgets before forwarding
+/// and leave the model default untouched when the budget means "dynamic".
+fn normalize_native_thinking_config(body: &mut Value) -> bool {
+    let Some(config) = body
+        .pointer_mut("/generationConfig/thinkingConfig")
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(level) = config.get("thinkingLevel").and_then(Value::as_str) {
+        let lower = level.to_ascii_lowercase();
+        if lower != level {
+            config.insert("thinkingLevel".into(), Value::String(lower));
+            changed = true;
+        }
+    }
+    if let Some(budget) = config.remove("thinkingBudget") {
+        changed = true;
+        if !config.contains_key("thinkingLevel") {
+            if let Some(level) = budget.as_i64().filter(|budget| *budget > 0).map(|budget| {
+                if budget <= 2048 {
+                    "low"
+                } else if budget <= 8192 {
+                    "medium"
+                } else {
+                    "high"
+                }
+            }) {
+                config.insert("thinkingLevel".into(), Value::String(level.into()));
+            }
+        }
+    }
+    if config.is_empty() {
+        if let Some(generation) = body
+            .pointer_mut("/generationConfig")
+            .and_then(Value::as_object_mut)
+        {
+            generation.remove("thinkingConfig");
+        }
+    }
+    changed
+}
+
+#[derive(Debug)]
+struct StreamError {
+    status: u16,
+    message: String,
+}
+
+impl StreamError {
+    fn stream(message: impl Into<String>) -> Self {
+        Self { status: 502, message: message.into() }
+    }
+
+    fn upstream(error: &Value) -> Self {
+        let status = error
+            .get("code")
+            .and_then(Value::as_u64)
+            .filter(|code| (400..=599).contains(code))
+            .map(|code| code as u16)
+            .unwrap_or(502);
+        Self { status, message: format!("Kuro 网关流式错误：{error}") }
+    }
+}
+
 fn respond_stream(
     request: Request,
     response: ureq::Response,
@@ -380,24 +548,25 @@ fn respond_stream(
         write_stream_chunk(writer, frame)
     };
     let mut translator = StreamTranslator::default();
-    let result = if native {
+    let result: Result<(), StreamError> = if native {
         relay_native_stream(reader, &mut translator.usage, &mut write_frame)
     } else {
         translate_stream(reader, &mut translator, |event| write_frame(&format!("data: {event}\n\n")))
+            .map_err(StreamError::stream)
     };
     if let Some(usage) = translator.usage {
         on_usage(usage);
     }
     if let Some(mut writer) = writer {
         if let Err(error) = result {
-            let error = gemini_error(502, &error.replace(api_key, "[隐藏]"));
+            let error = gemini_error(error.status, &error.message.replace(api_key, "[隐藏]"));
             // Gemini's SDK checks for an inline JSON error before parsing SSE.
             let _ = write_stream_chunk(&mut writer, &error.to_string());
         }
         let _ = writer.write_all(b"0\r\n\r\n");
         let _ = writer.flush();
     } else if let (Some(request), Err(error)) = (request, result) {
-        respond_error(request, 502, &error.replace(api_key, "[隐藏]"));
+        respond_error(request, error.status, &error.message.replace(api_key, "[隐藏]"));
     }
 }
 
@@ -410,46 +579,79 @@ fn relay_native_stream(
     mut reader: impl BufRead,
     usage: &mut Option<GatewayUsage>,
     mut emit: impl FnMut(&str) -> std::io::Result<()>,
-) -> Result<(), String> {
+) -> Result<(), StreamError> {
     let mut line = String::new();
     let mut data = Vec::new();
+    let mut raw = String::new();
     let mut finished = false;
-    while reader.read_line(&mut line).map_err(|error| error.to_string())? > 0 {
+    while reader
+        .read_line(&mut line)
+        .map_err(|error| StreamError::stream(error.to_string()))?
+        > 0
+    {
         let content = line.trim_end_matches(['\r', '\n']);
         if let Some(value) = content.strip_prefix("data:") {
             data.push(value.strip_prefix(' ').unwrap_or(value).to_owned());
-        } else if content.is_empty() && !data.is_empty() {
-            let payload = data.join("\n");
-            if payload == "[DONE]" {
+        } else {
+            if !content.is_empty()
+                && !content.starts_with("event:")
+                && !content.starts_with("id:")
+                && !content.starts_with("retry:")
+                && !content.starts_with(':')
+            {
+                if !raw.is_empty() {
+                    raw.push('\n');
+                }
+                raw.push_str(content);
+            }
+            if content.is_empty() && !data.is_empty() {
+                if emit_native_payload(data.join("\n").as_str(), usage, &mut finished, &mut emit)? {
+                    data.clear();
+                    break;
+                }
                 data.clear();
-                break;
             }
-            let event: Value = serde_json::from_str(&payload)
-                .map_err(|error| format!("Kuro 网关返回无效的 Gemini 流式数据：{error}"))?;
-            if let Some(error) = event.get("error") {
-                return Err(format!("Kuro 网关流式错误：{error}"));
-            }
-            if let Some(incoming) = GatewayUsage::from_native_chunk(&event) {
-                usage.get_or_insert_with(GatewayUsage::default).merge(incoming);
-            }
-            finished |= event["candidates"].as_array().is_some_and(|candidates| {
-                candidates.iter().any(|candidate| candidate["finishReason"].is_string())
-            }) || event.pointer("/promptFeedback/blockReason").is_some_and(Value::is_string);
-            let mut frame = String::new();
-            for value in data.drain(..) {
-                frame.push_str("data: ");
-                frame.push_str(&value);
-                frame.push('\n');
-            }
-            frame.push('\n');
-            emit(&frame).map_err(|error| error.to_string())?;
         }
         line.clear();
     }
-    if !finished || !data.is_empty() {
-        return Err("Kuro 网关 Gemini 流提前中断".into());
+    if !data.is_empty() && !finished {
+        emit_native_payload(data.join("\n").as_str(), usage, &mut finished, &mut emit)?;
+    }
+    if !finished {
+        if let Ok(value) = serde_json::from_str::<Value>(raw.trim()) {
+            if let Some(error) = value.get("error") {
+                return Err(StreamError::upstream(error));
+            }
+        }
+        return Err(StreamError::stream("Kuro 网关 Gemini 流提前中断"));
     }
     Ok(())
+}
+
+fn emit_native_payload(
+    payload: &str,
+    usage: &mut Option<GatewayUsage>,
+    finished: &mut bool,
+    emit: &mut impl FnMut(&str) -> std::io::Result<()>,
+) -> Result<bool, StreamError> {
+    if payload == "[DONE]" {
+        return Ok(true);
+    }
+    let event: Value = serde_json::from_str(payload).map_err(|error| {
+        StreamError::stream(format!("Kuro 网关返回无效的 Gemini 流式数据：{error}"))
+    })?;
+    if let Some(error) = event.get("error") {
+        return Err(StreamError::upstream(error));
+    }
+    if let Some(incoming) = GatewayUsage::from_native_chunk(&event) {
+        usage.get_or_insert_with(GatewayUsage::default).merge(incoming);
+    }
+    *finished |= event["candidates"].as_array().is_some_and(|candidates| {
+        candidates.iter().any(|candidate| candidate["finishReason"].is_string())
+    }) || event.pointer("/promptFeedback/blockReason").is_some_and(Value::is_string);
+    let frame = format!("data: {payload}\n\n");
+    emit(&frame).map_err(|error| StreamError::stream(error.to_string()))?;
+    Ok(false)
 }
 
 fn gemini_to_openai(body: &Value, model: &str, stream: bool) -> Result<Value, String> {
@@ -1033,6 +1235,104 @@ mod tests {
     }
 
     #[test]
+    fn surfaces_raw_json_stream_error_with_upstream_status() {
+        let (status, body) = request_with_upstream(
+            "/v1beta/models/gemini-helium:streamGenerateContent?alt=sse",
+            r#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
+            |_, _| {
+                Ok(concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    "\r\n{\r\n  \"error\": {\r\n    \"code\": 400,\r\n",
+                    "    \"message\": \"Thinking budget is not supported for this model (gateway-secret)\",\r\n",
+                    "    \"status\": \"INVALID_ARGUMENT\"\r\n  }\r\n}\r\n",
+                )
+                .parse()
+                .unwrap())
+            },
+        );
+        assert_eq!(status, 400, "{body}");
+        let result: Value = serde_json::from_str(&body).unwrap();
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Thinking budget is not supported"), "{message}");
+        assert!(!message.contains("gateway-secret"), "{message}");
+        assert!(!message.contains("流提前中断"), "{message}");
+    }
+
+    #[test]
+    fn normalizes_native_thinking_config_for_kuro_models() {
+        let mut dynamic = json!({"generationConfig":{"thinkingConfig":{
+            "includeThoughts":true,"thinkingBudget":-1
+        }}});
+        assert!(normalize_native_thinking_config(&mut dynamic));
+        assert_eq!(
+            dynamic["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts":true})
+        );
+
+        let mut low = json!({"generationConfig":{"thinkingConfig":{
+            "includeThoughts":true,"thinkingBudget":1024
+        }}});
+        assert!(normalize_native_thinking_config(&mut low));
+        assert_eq!(
+            low["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts":true,"thinkingLevel":"low"})
+        );
+
+        let mut high = json!({"generationConfig":{"thinkingConfig":{"thinkingBudget":32768}}});
+        assert!(normalize_native_thinking_config(&mut high));
+        assert_eq!(
+            high["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel":"high"})
+        );
+
+        let mut upper = json!({"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}});
+        assert!(normalize_native_thinking_config(&mut upper));
+        assert_eq!(
+            upper["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+
+        let mut empty = json!({"generationConfig":{"thinkingConfig":{"thinkingBudget":0}}});
+        assert!(normalize_native_thinking_config(&mut empty));
+        assert!(empty["generationConfig"].get("thinkingConfig").is_none());
+    }
+
+    #[test]
+    fn forwards_native_request_without_unsupported_thinking_budget() {
+        let input = json!({
+            "contents":[{"role":"user","parts":[{"text":"say hi"}]}],
+            "generationConfig":{
+                "maxOutputTokens":65536,
+                "thinkingConfig":{"includeThoughts":true,"thinkingBudget":-1}
+            }
+        });
+        let (status, output) = request_with_upstream(
+            "/v1beta/models/gemini-helium:streamGenerateContent?alt=sse",
+            &input.to_string(),
+            |_request, body| {
+                assert!(body["generationConfig"]["thinkingConfig"]
+                    .get("thinkingBudget")
+                    .is_none());
+                assert!(body["generationConfig"]["thinkingConfig"]
+                    .get("thinkingLevel")
+                    .is_none());
+                assert_eq!(
+                    body["generationConfig"]["thinkingConfig"]["includeThoughts"],
+                    true
+                );
+                Ok(concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                )
+                .parse()
+                .unwrap())
+            },
+        );
+        assert_eq!(status, 200, "{output}");
+        assert!(output.contains(r#""text":"hi""#), "{output}");
+    }
+
+    #[test]
     fn forwards_tool_output_with_unpaired_utf16_surrogates() {
         let (status, body) = request_with_upstream(
             "/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse",
@@ -1110,6 +1410,107 @@ mod tests {
             "input_tokens":10,"output_tokens":5,"total_tokens":15,
             "cached_input_tokens":4,"context_input_tokens":10
         }));
+    }
+
+    fn make_noisy_png(width: u32, height: u32) -> Vec<u8> {
+        let img = image::ImageBuffer::from_fn(width, height, |x, y| {
+            let v = (x.wrapping_mul(37) ^ y.wrapping_mul(91) ^ (x * y)) as u8;
+            image::Rgb([v, v.wrapping_add(x as u8), v.wrapping_add(y as u8)])
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn converts_png_inline_images_to_jpeg_in_user_and_tool_parts() {
+        let png = make_noisy_png(256, 256);
+        let png_b64 = STANDARD.encode(&png);
+        let image = json!({"inlineData":{"mimeType":"image/png","data":png_b64}});
+        let input = json!({"contents":[
+            {"role":"user","parts":[{"text":"look"},image.clone()]},
+            {"role":"user","parts":[{"functionResponse":{
+                "id":"read-1","name":"read_file","response":{"ok":true}
+            }},image.clone()]}
+        ]});
+        let (status, output) = request_with_upstream(
+            "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+            &input.to_string(),
+            |_request, mut body| {
+                let user_img = &body["contents"][0]["parts"][1]["inlineData"];
+                let tool_img = &body["contents"][1]["parts"][0]["functionResponse"]["parts"][0]["inlineData"];
+                assert_eq!(user_img["mimeType"], "image/jpeg");
+                assert_eq!(tool_img["mimeType"], "image/jpeg");
+                let jpeg_bytes = STANDARD.decode(user_img["data"].as_str().unwrap()).unwrap();
+                assert!(jpeg_bytes.starts_with(&[0xff, 0xd8, 0xff]));
+                assert!(jpeg_bytes.len() < png.len(), "JPEG 应小于原始 PNG");
+                assert_eq!(user_img["data"], tool_img["data"], "相同图片应生成确定性的 JPEG");
+                assert!(!compress_inline_images(&mut body), "已是 JPEG 不应重复转换");
+                Ok(concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                ).parse().unwrap())
+            },
+        );
+        assert_eq!(status, 200, "{output}");
+    }
+
+    #[test]
+    fn converts_png_to_jpeg_on_openai_compat_path() {
+        let png = make_noisy_png(256, 256);
+        let png_b64 = STANDARD.encode(&png);
+        let input = json!({"contents":[
+            {"role":"user","parts":[
+                {"text":"look"},
+                {"inlineData":{"mimeType":"image/png","data":png_b64}}
+            ]}
+        ]});
+        let (status, output) = request_with_upstream(
+            "/v1beta/models/qwen-flash:streamGenerateContent?alt=sse",
+            &input.to_string(),
+            |_request, body| {
+                let url = body["messages"][0]["content"][1]["image_url"]["url"]
+                    .as_str()
+                    .unwrap();
+                assert!(url.starts_with("data:image/jpeg;base64,"), "{url}");
+                Ok(concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ).parse().unwrap())
+            },
+        );
+        assert_eq!(status, 200, "{output}");
+    }
+
+    #[test]
+    fn keeps_jpeg_svg_and_invalid_inline_images_unchanged() {
+        let mut body = json!({"contents":[{"role":"user","parts":[
+            {"inlineData":{"mimeType":"image/jpeg","data":"YWJj"}},
+            {"inlineData":{"mimeType":"image/svg+xml","data":"PHN2Zz48L3N2Zz4="}},
+            {"inlineData":{"mimeType":"image/gif","data":"R0lGODlh"}},
+            {"inlineData":{"mimeType":"image/png","data":"dGVzdA=="}}
+        ]}]});
+        assert!(!compress_inline_images(&mut body));
+        assert_eq!(body["contents"][0]["parts"][0]["inlineData"]["mimeType"], "image/jpeg");
+        assert_eq!(body["contents"][0]["parts"][1]["inlineData"]["mimeType"], "image/svg+xml");
+        assert_eq!(body["contents"][0]["parts"][2]["inlineData"]["mimeType"], "image/gif");
+        assert_eq!(body["contents"][0]["parts"][3]["inlineData"]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn composites_transparent_png_onto_white_background() {
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 0]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let jpeg = encode_image_to_jpeg(png.get_ref()).unwrap();
+        let decoded = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        let px = decoded.get_pixel(0, 0).0;
+        assert!(px[0] >= 250 && px[1] >= 250 && px[2] >= 250, "透明像素应合成为白色，实际为 {px:?}");
     }
 
     #[test]

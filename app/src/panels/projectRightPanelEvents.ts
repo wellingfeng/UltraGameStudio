@@ -41,6 +41,8 @@ export const OPEN_PROJECT_RIGHT_PANEL_FILE_PREVIEW_EVENT =
 export interface OpenProjectRightPanelFilePreviewEventDetail {
   ref: FileRef;
   cwd?: string;
+  /** 锁定右侧边栏，避免点击预览外部时自动收起，便于对照查看。 */
+  lock?: boolean;
 }
 
 export function requestProjectRightPanelFilePreview(

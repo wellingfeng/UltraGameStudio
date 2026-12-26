@@ -25,6 +25,16 @@ export function canPreviewModelUrl(url: string): boolean {
   return PREVIEWABLE_MODEL_URL_EXT_RE.test(value) || !MODEL_URL_EXT_RE.test(value);
 }
 
+const PREVIEWABLE_MODEL_EXT = new Set(['glb', 'gltf', 'obj', 'stl', 'fbx', 'bvh', 'ply']);
+
+export function isPreviewableModelPath(path: string): boolean {
+  const clean = (path ?? '').trim().split(/[?#]/, 1)[0] ?? '';
+  const base = clean.split(/[\\/]/).pop() ?? '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot === base.length - 1) return false;
+  return PREVIEWABLE_MODEL_EXT.has(base.slice(dot + 1).toLowerCase());
+}
+
 export function modelExtension(url: string): string {
   const clean = url.trim().split(/[?#]/, 1)[0] ?? '';
   const dataMime = /^data:([^;,]+)/i.exec(clean)?.[1]?.toLowerCase();

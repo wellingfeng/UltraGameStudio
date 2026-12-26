@@ -17,14 +17,70 @@ import { workspacePathKey } from '@/lib/workspaceHistory';
 export const REVIEW_AUTO_REFRESH_INTERVAL_MS = 30 * 60 * 1000;
 export const REVIEW_CACHE_KEY = 'review-vcs-v1';
 const REVIEW_TIMESTAMPS_STORAGE_KEY = 'ultragamestudio.reviewLastRefreshByProject.v1';
-/** UGS 自身临时/缓存/备份目录，不进入 Review 变更列表（与后端 VCS_STATUS_EXCLUDED_DIRS 保持一致）。 */
-export const REVIEW_EXCLUDED_DIRS = ['.ultragamestudio', '.git', '.svn', '.hg'];
+/** VCS 元数据、引擎临时/缓存/生成目录（与后端 VCS_STATUS_EXCLUDED_DIRS 保持一致）。 */
+export const REVIEW_EXCLUDED_DIRS = [
+  '.ultragamestudio', '.git', '.svn', '.hg', '.vs', '.godot',
+  'binaries', 'deriveddatacache', 'intermediate', 'saved', 'stagedbuilds',
+  'library', 'temp', 'obj', 'logs', 'usersettings', 'memorycaptures',
+];
+
+const REVIEW_GENERATED_FILE_SUFFIXES = ['.generated.h', '.generated.hpp', '.gen.cpp'];
+
+export const REVIEW_FILE_TYPES = ['code', 'shader', 'config', 'image', 'binary', 'other'] as const;
+export type ReviewFileType = (typeof REVIEW_FILE_TYPES)[number];
+export const DEFAULT_REVIEW_FILE_TYPES: readonly ReviewFileType[] = ['code', 'shader'];
+
+const REVIEW_FILE_EXTENSIONS: Record<Exclude<ReviewFileType, 'other'>, readonly string[]> = {
+  shader: [
+    'hlsl', 'hlsli', 'usf', 'ush', 'glsl', 'vert', 'frag', 'geom', 'tesc', 'tese',
+    'comp', 'wgsl', 'metal', 'shader', 'compute', 'cg', 'cginc', 'slang', 'spv',
+    'shadergraph', 'shadersubgraph',
+  ],
+  config: [
+    'json', 'jsonc', 'xml', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'config',
+    'env', 'properties', 'props', 'targets', 'sln', 'vcxproj', 'uproject', 'uplugin',
+    'editorconfig', 'gitignore', 'gitattributes', 'dockerignore',
+  ],
+  image: [
+    'png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'svg', 'ico', 'tif', 'tiff', 'tga',
+    'psd', 'exr', 'hdr', 'dds',
+  ],
+  code: [
+    'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'mts', 'cts', 'rs', 'py', 'cpp', 'cc',
+    'cxx', 'c', 'h', 'hh', 'hpp', 'hxx', 'cs', 'java', 'kt', 'kts', 'swift', 'go',
+    'rb', 'php', 'lua', 'sql', 'css', 'scss', 'sass', 'less', 'html', 'htm', 'vue',
+    'svelte', 'sh', 'bash', 'zsh', 'ps1', 'psm1', 'bat', 'cmd',
+  ],
+  binary: [
+    'dll', 'exe', 'pdb', 'so', 'dylib', 'a', 'lib', 'o', 'obj', 'bin', 'dat', 'uasset',
+    'umap', 'ubulk', 'uexp', 'uptnl', 'pak', 'utoc', 'ucas', 'fbx', 'blend', 'wav',
+    'mp3', 'ogg', 'flac', 'mp4', 'mov', 'avi', 'webm', 'zip', '7z', 'rar', 'gz', 'pdf',
+    'woff', 'woff2', 'ttf', 'otf',
+  ],
+};
+
+export function classifyReviewFile(
+  file: Pick<WorkspaceChangeFile, 'path' | 'binary'>,
+): ReviewFileType {
+  const name = file.path.replace(/\\/g, '/').split('/').pop()?.toLowerCase() ?? '';
+  const extension = name.includes('.') ? name.split('.').pop() ?? '' : name;
+  for (const type of ['shader', 'config', 'image', 'code', 'binary'] as const) {
+    if (REVIEW_FILE_EXTENSIONS[type].includes(extension)) return type;
+  }
+  return file.binary ? 'binary' : 'other';
+}
 
 export function isReviewIgnoredPath(path: string): boolean {
   const normalized = path.replace(/\\/g, '/');
-  return normalized
-    .split('/')
-    .some((segment) => REVIEW_EXCLUDED_DIRS.includes(segment.toLowerCase()));
+  if (
+    normalized
+      .split('/')
+      .some((segment) => REVIEW_EXCLUDED_DIRS.includes(segment.toLowerCase()))
+  ) {
+    return true;
+  }
+  const name = normalized.split('/').pop()?.toLowerCase() ?? '';
+  return REVIEW_GENERATED_FILE_SUFFIXES.some((suffix) => name.endsWith(suffix));
 }
 
 export function filterReviewFiles(files: WorkspaceChangeFile[]): WorkspaceChangeFile[] {

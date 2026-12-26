@@ -1,13 +1,23 @@
 import type { ClipboardEventHandler } from 'react';
 import { ArrowUp, X } from 'lucide-react';
 
-export default function UserMessageEditor({ value, onChange, onCancel, onSave, onPaste, queued = false }: {
+export type SteerBehaviorHint = 'in-turn' | 'after-turn' | 'queue' | 'idle';
+
+const STEER_HINTS: Record<SteerBehaviorHint, string> = {
+  'in-turn': '修订后作为插话发送，不停止当前任务；只显示这条输入的最新一次。',
+  'after-turn': '修订后作为插话发送：当前轮结束后在原会话内接续执行，不重开进程；只显示这条输入的最新一次。',
+  queue: '当前渠道不支持插话，修订后将在当前任务结束后排队作为新一轮发送；只显示这条输入的最新一次。',
+  idle: '修订后将作为新一轮发送；只显示这条输入的最新一次。',
+};
+
+export default function UserMessageEditor({ value, onChange, onCancel, onSave, onPaste, queued = false, steerBehavior = 'in-turn' }: {
   value: string;
   onChange: (value: string) => void;
   onCancel: () => void;
   onSave: () => void;
   onPaste?: ClipboardEventHandler<HTMLTextAreaElement>;
   queued?: boolean;
+  steerBehavior?: SteerBehaviorHint;
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-2 text-left">
@@ -40,7 +50,7 @@ export default function UserMessageEditor({ value, onChange, onCancel, onSave, o
         </button>
       </div>
       </div>
-      {!queued && <p className="text-xs text-fg-faint">修订后作为插话发送，不停止当前任务；只显示这条输入的最新一次。</p>}
+      {!queued && <p className="text-xs text-fg-faint">{STEER_HINTS[steerBehavior]}</p>}
     </div>
   );
 }

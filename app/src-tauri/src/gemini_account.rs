@@ -215,6 +215,7 @@ pub(super) fn configure(cmd: &mut Command, env: &HashMap<String, String>) -> Res
         // remains available to the child process with a separate config directory.
         cmd.env("USERPROFILE", root.join(PROFILE_DIR));
     }
+    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
     cmd.env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")
         .env_remove("GOOGLE_GEMINI_BASE_URL")
@@ -224,6 +225,59 @@ pub(super) fn configure(cmd: &mut Command, env: &HashMap<String, String>) -> Res
         .env_remove("AGY_LLM_GATEWAY_API_KEY")
         .env_remove("AGY_LLM_GATEWAY_MODELS");
     crate::configure_cli_https_proxy(cmd, env, "https://cloudcode-pa.googleapis.com");
+    Ok(())
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let without_scheme = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or(url.trim());
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Configure `agy` for API-key / custom-gateway Gemini channels (including
+/// KuroGemini via the local `KuroGeminiProxy`), keeping `GEMINI_API_KEY` and
+/// `GOOGLE_GEMINI_BASE_URL` intact while isolating profile state from the
+/// Google OAuth account directory.
+pub(super) fn configure_api(
+    cmd: &mut Command,
+    env: &HashMap<String, String>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        const PROFILE_DIR: &str = "gemini-api-account";
+        let root = crate::storage_paths::ensure_global_root_with_dirs(&[PROFILE_DIR])?;
+        cmd.env("USERPROFILE", root.join(PROFILE_DIR));
+    }
+    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+    cmd.env_remove("GOOGLE_GENAI_USE_VERTEXAI")
+        .env_remove("AGY_LLM_GATEWAY_URL")
+        .env_remove("AGY_LLM_GATEWAY_PROXY_URL")
+        .env_remove("AGY_LLM_GATEWAY_API_KEY")
+        .env_remove("AGY_LLM_GATEWAY_MODELS");
+    // `agy` with `modelProvider: "gemini"` reads GEMINI_API_KEY. Mirror
+    // GOOGLE_API_KEY when only the latter was provided by a channel config.
+    if !crate::env_has_value(env, "GEMINI_API_KEY") {
+        if let Some(key) = crate::env_value(env, "GOOGLE_API_KEY") {
+            cmd.env("GEMINI_API_KEY", key);
+        }
+    }
+    // `agy` warns whenever both variables are present; the Gemini provider
+    // reads `GEMINI_API_KEY`, so drop the duplicate before spawning.
+    cmd.env_remove("GOOGLE_API_KEY");
+    let base_url = crate::env_value(env, "GOOGLE_GEMINI_BASE_URL")
+        .unwrap_or("https://generativelanguage.googleapis.com");
+    if !is_loopback_url(base_url) {
+        crate::configure_cli_https_proxy(cmd, env, base_url);
+    }
     Ok(())
 }
 
@@ -253,6 +307,50 @@ pub(super) fn launch_args(
         args.extend(["--add-dir".into(), dir.clone()]);
     }
     args
+}
+
+/// Launch arguments for API-key / custom-gateway Gemini channels running
+/// through `agy`. Sets `modelProvider: "gemini"` inline so `agy` skips Google
+/// OAuth and sends standard `/v1beta/models/<model>:streamGenerateContent`
+/// requests to `GOOGLE_GEMINI_BASE_URL` using `GEMINI_API_KEY`.
+/// Also registers the selected model under `customModelsConfig.customModels`
+/// so gateway model IDs not built into `agy` (e.g. `gemini-helium`) are
+/// accepted instead of failing with "not recognized as a known model".
+pub(super) fn api_launch_args(
+    model: Option<&str>,
+    permission: Option<&str>,
+    dirs: &[String],
+) -> Vec<String> {
+    let model = model
+        .map(str::trim)
+        .map(|m| m.strip_prefix("models/").unwrap_or(m))
+        .filter(|m| !m.is_empty() && *m != "default");
+    let mut args = launch_args(model, permission, dirs);
+    let mut settings = json!({"modelProvider": "gemini"});
+    if let Some(model_id) = model {
+        settings["customModelsConfig"] = json!({
+            "customModels": {
+                model_id: {
+                    "modelId": model_id,
+                    "modelName": format!("gemini-api://{model_id}"),
+                    "label": model_id,
+                    "apiProvider": "API_PROVIDER_GOOGLE_GEMINI"
+                }
+            }
+        });
+    }
+    args.extend(["--settings".into(), settings.to_string()]);
+    args
+}
+
+/// Pass the selected thinking level to `agy` via `--effort`. Both Google OAuth
+/// and `modelProvider: "gemini"` modes translate `--effort` into Gemini's
+/// `thinkingConfig.thinkingLevel`; the model id itself must stay unsuffixed
+/// because `--model <base>-<level>` conflicts with `--effort`.
+pub(super) fn push_effort_args(args: &mut Vec<String>, thinking_level: Option<&str>) {
+    if let Some(level) = thinking_level.map(str::trim).filter(|value| !value.is_empty()) {
+        args.extend(["--effort".into(), level.to_string()]);
+    }
 }
 
 fn readonly_chat_settings(allow_project_read: bool) -> String {
@@ -285,6 +383,7 @@ fn readonly_chat_settings(allow_project_read: bool) -> String {
             "|[Tt]est-[Pp]ath|[Rr]esolve-[Pp]ath",
             "|git\\s+(?:grep|status|log|show|diff|ls-files|blame|ls-tree",
             "|rev-parse|describe|reflog|shortlog|whatchanged)",
+            "|p4\\s+(?:info|opened|filelog|changes|describe|diff|diff2|annotate|where|fstat)",
         );
         let chain = format!(
             "^(?:{READ_COMMANDS})(\\s+{SAFE_ARGS})?(?:\\s*\\|\\s*(?:{READ_COMMANDS})(\\s+{SAFE_ARGS})?)*$"
@@ -545,6 +644,12 @@ impl Stream {
             Some("step_update") => {
                 let step = &event["step_update"];
                 match step["step_type"].as_str() {
+                    Some("user_input") => {
+                        // Stream-json runs one turn per user message in the
+                        // same process; each turn may fall back to its own
+                        // `result.response` when no text_delta was streamed.
+                        self.received_text = false;
+                    }
                     Some("agent_response") => {
                         if let Some(text) =
                             step["text_delta"].as_str().filter(|text| !text.is_empty())
@@ -683,6 +788,7 @@ fn image_user_agent() -> String {
         };
         let mut cmd = Command::new(path);
         crate::hide_console(&mut cmd);
+        cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
         cmd.arg("--version");
         crate::command_outcome_with_timeout(cmd, Duration::from_secs(5))
             .ok()
@@ -1237,6 +1343,25 @@ mod tests {
             .any(|(key, value)| { key == OsStr::new("AGY_LLM_GATEWAY_URL") && value.is_none() }));
     }
 
+    #[test]
+    fn agy_launch_disables_background_auto_update() {
+        use std::ffi::OsStr;
+
+        let mut account_cmd = Command::new("agy");
+        configure(&mut account_cmd, &HashMap::new()).unwrap();
+        assert!(account_cmd.get_envs().any(|(key, value)| {
+            key == OsStr::new("AGY_CLI_DISABLE_AUTO_UPDATE")
+                && value == Some(OsStr::new("1"))
+        }));
+
+        let mut api_cmd = Command::new("agy");
+        configure_api(&mut api_cmd, &HashMap::new()).unwrap();
+        assert!(api_cmd.get_envs().any(|(key, value)| {
+            key == OsStr::new("AGY_CLI_DISABLE_AUTO_UPDATE")
+                && value == Some(OsStr::new("1"))
+        }));
+    }
+
     #[cfg(windows)]
     #[test]
     fn cli_download_retries_an_interrupted_request() {
@@ -1406,12 +1531,12 @@ mod tests {
             .unwrap();
         for command in [
             "rg", "grep", "cat", "tree", "[Gg]et-[Cc]ontent", "[Ss]elect-[Ss]tring",
-            "[Ss]ort-[Oo]bject", "git", "rev-parse",
+            "[Ss]ort-[Oo]bject", "git", "rev-parse", "filelog", "diff2", "annotate",
         ] {
             assert!(chain.contains(command), "{command}");
         }
-        // 可写/可执行的命令不得进入白名单。
-        for banned in ["sed", "awk", "tee", "tar", "cmd", "powershell"] {
+        // 可写/可执行的命令不得进入白名单（p4 print -o 可写本地文件，也排除）。
+        for banned in ["sed", "awk", "tee", "tar", "cmd", "powershell", "print"] {
             assert!(!chain.contains(banned), "{banned}");
         }
         assert!(chain.starts_with("command(regex:^(?:"), "{chain}");
@@ -1446,5 +1571,98 @@ mod tests {
         }));
         let err = crate::claude_result_failure(&result.unwrap()).unwrap();
         assert!(err.contains("Bash"));
+    }
+
+    #[test]
+    fn api_launch_args_sets_gemini_provider_and_strips_models_prefix() {
+        let args = api_launch_args(
+            Some("models/gemini-4-neon"),
+            Some("full"),
+            &["E:\\UltraGameStudio".into()],
+        );
+        let model_idx = args.iter().position(|arg| arg == "--model").unwrap();
+        assert_eq!(args[model_idx + 1], "gemini-4-neon");
+        assert!(args.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+        assert!(args.iter().any(|arg| arg == "--add-dir"));
+        let settings_idx = args.iter().position(|arg| arg == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&args[settings_idx + 1]).unwrap();
+        assert_eq!(settings["modelProvider"], "gemini");
+        let entry = &settings["customModelsConfig"]["customModels"]["gemini-4-neon"];
+        assert_eq!(entry["modelId"], "gemini-4-neon");
+        assert_eq!(entry["modelName"], "gemini-api://gemini-4-neon");
+        assert_eq!(entry["label"], "gemini-4-neon");
+        assert_eq!(entry["apiProvider"], "API_PROVIDER_GOOGLE_GEMINI");
+
+        let custom = api_launch_args(Some("gemini-helium"), Some("full"), &[]);
+        let settings_idx = custom.iter().position(|arg| arg == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&custom[settings_idx + 1]).unwrap();
+        let entry = &settings["customModelsConfig"]["customModels"]["gemini-helium"];
+        assert_eq!(entry["modelId"], "gemini-helium");
+        assert_eq!(entry["modelName"], "gemini-api://gemini-helium");
+
+        let default_args = api_launch_args(Some("default"), Some("full"), &[]);
+        assert!(!default_args.iter().any(|arg| arg == "--model"));
+        let settings_idx = default_args.iter().position(|arg| arg == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&default_args[settings_idx + 1]).unwrap();
+        assert!(settings.get("customModelsConfig").is_none());
+    }
+
+    #[test]
+    fn push_effort_args_appends_effort_flag_without_touching_model() {
+        let mut args = api_launch_args(Some("gemini-4-neon"), Some("full"), &[]);
+        push_effort_args(&mut args, Some(" xhigh "));
+        let model_idx = args.iter().position(|arg| arg == "--model").unwrap();
+        assert_eq!(args[model_idx + 1], "gemini-4-neon");
+        assert_eq!(args[args.len() - 2..], ["--effort".to_string(), "xhigh".to_string()]);
+
+        let before = args.clone();
+        push_effort_args(&mut args, None);
+        push_effort_args(&mut args, Some("   "));
+        assert_eq!(args, before);
+    }
+
+    #[test]
+    fn stream_resets_text_fallback_for_next_turn_in_same_process() {
+        let mut stream = Stream::default();
+        let first = stream.events(json!({
+            "event": "step_update",
+            "step_update": { "step_type": "agent_response", "step_index": 1, "text_delta": "first answer" }
+        }));
+        assert_eq!(
+            first[0].as_ref().and_then(|v| v["content"].as_str()),
+            Some("first answer")
+        );
+        let _ = stream.events(json!({
+            "event": "result",
+            "result": { "status": "SUCCESS", "response": "first answer" }
+        }));
+
+        // Turn 2 starts in the same process with a user_input step, then emits
+        // only `result.response` (no streamed text_delta).
+        let _ = stream.events(json!({
+            "event": "step_update",
+            "step_update": { "step_type": "user_input", "step_index": 6 }
+        }));
+        let second = stream.events(json!({
+            "event": "result",
+            "result": { "status": "SUCCESS", "response": "second answer" }
+        }));
+        assert_eq!(
+            second[0].as_ref().and_then(|v| v["content"].as_str()),
+            Some("second answer")
+        );
+        assert_eq!(
+            second[1].as_ref().and_then(|v| v["type"].as_str()),
+            Some("result")
+        );
+    }
+
+    #[test]
+    fn is_loopback_url_detects_local_proxy_addresses() {
+        assert!(is_loopback_url("http://127.0.0.1:12345"));
+        assert!(is_loopback_url("http://localhost:8080/v1beta"));
+        assert!(is_loopback_url("http://[::1]:9000"));
+        assert!(!is_loopback_url("https://ai-gateway.kurogames.com"));
+        assert!(!is_loopback_url("https://generativelanguage.googleapis.com"));
     }
 }

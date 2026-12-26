@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { IRGraph } from '@/core/ir';
 import { setActiveGatewaySelection } from '@/lib/gatewayConfig';
 import { GEMINI_API_BASE_URL, PROVIDERS_STORAGE, syncGatewayFromProviders } from '@/lib/apiConfig';
+import { addCachedModels, GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY } from '@/lib/modelLists';
 import {
   FREE_CHANNEL_AUTO_ID,
   FREE_CHANNEL_AUTO_MODEL,
@@ -339,6 +340,87 @@ describe('model gateway compatibility', () => {
       env: { GEMINI_API_KEY: company.apiKey },
     });
     expect(routeFor(companyCli.id).env).not.toHaveProperty('UGS_GEMINI_GOOGLE_ACCOUNT');
+  });
+
+  it('passes Gemini agy thinking level with an unsuffixed base model for both account kinds', () => {
+    addCachedModels(GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY, [
+      'gemini-4-neon-low',
+      'gemini-4-neon-medium',
+      'gemini-4-neon-high',
+      'gemini-4-neon-xhigh',
+    ]);
+    const google = {
+      id: 'gemini-google',
+      kind: 'gemini',
+      name: 'Google 账号',
+      transport: 'direct',
+      baseUrl: '',
+      apiKey: '',
+      model: 'gemini-4-neon',
+    };
+    const kuro = {
+      id: 'kuro-gemini',
+      kind: 'gemini',
+      name: 'KuroGemini',
+      transport: 'cli',
+      baseUrl: 'https://ai-gateway.kurogames.com',
+      apiKey: 'kuro-key',
+      model: 'gemini-4-neon',
+      models: ['gemini-4-neon', 'gemini-3.8-flash'],
+    };
+    const googleChannelSuffix = { ...google, id: 'gemini-google-suffix', model: 'gemini-4-neon-medium' };
+    setTestStorage(PROVIDERS_STORAGE, JSON.stringify([google, kuro, googleChannelSuffix]));
+
+    const routeFor = (
+      providerId: string,
+      opts: { modelOverride?: string; thinkingLevel?: string } = {},
+    ) => {
+      const workflow = buildWorkflow([]);
+      workflow.meta.gateway = {
+        defaults: {
+          adapter: 'gemini',
+          modelClass: 'default',
+          providerId,
+          channelId: 'default',
+          ...(opts.modelOverride ? { modelOverride: opts.modelOverride } : {}),
+          ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+        },
+      };
+      return resolveGatewayRoute(workflow);
+    };
+
+    const nonGoogle = routeFor(kuro.id, { modelOverride: 'gemini-4-neon', thinkingLevel: 'xhigh' });
+    expect(nonGoogle.transport).toBe('cli');
+    expect(nonGoogle.model).toBe('gemini-4-neon');
+    expect(nonGoogle.env).toMatchObject({
+      UGS_THINKING_LEVEL: 'xhigh',
+      GEMINI_API_KEY: 'kuro-key',
+      GOOGLE_GEMINI_BASE_URL: 'https://ai-gateway.kurogames.com',
+    });
+    expect(nonGoogle.env?.UGS_GEMINI_GOOGLE_ACCOUNT).toBeUndefined();
+    expect(JSON.parse(nonGoogle.env?.UGS_THINKING_PLAN ?? '{}').channel).toBe('cli-agy-effort');
+
+    // 模型不支持的档位不会写进 env。
+    const flashXhigh = routeFor(kuro.id, { modelOverride: 'gemini-3.8-flash', thinkingLevel: 'xhigh' });
+    expect(flashXhigh.env?.UGS_THINKING_LEVEL).toBeUndefined();
+
+    // Google 账号：旧的后缀 modelOverride 归一为基础模型 + 档位，不拼后缀（避免与 --effort 冲突）。
+    const googleRoute = routeFor(google.id, { modelOverride: 'gemini-4-neon-high' });
+    expect(googleRoute.model).toBe('gemini-4-neon');
+    expect(googleRoute.env).toMatchObject({
+      UGS_GEMINI_GOOGLE_ACCOUNT: '1',
+      UGS_THINKING_LEVEL: 'high',
+    });
+
+    // 显式档位优先于后缀；渠道自身 model 带后缀时也剥成基础模型。
+    const googleExplicit = routeFor(googleChannelSuffix.id, { thinkingLevel: 'low' });
+    expect(googleExplicit.model).toBe('gemini-4-neon');
+    expect(googleExplicit.env).toMatchObject({ UGS_THINKING_LEVEL: 'low' });
+
+    // 不指定档位时不改动原有模型选择、不下发 --effort。
+    const untouched = routeFor(googleChannelSuffix.id);
+    expect(untouched.model).toBe('gemini-4-neon-medium');
+    expect(untouched.env?.UGS_THINKING_LEVEL).toBeUndefined();
   });
 
   it('uses the selected Codex session model instead of the provider default', () => {
@@ -1090,14 +1172,72 @@ describe('thinking level env plumb-through', () => {
     });
     expect(env?.UGS_THINKING_LEVEL).toBeUndefined();
 
-    // 没有已验证思考通道的 CLI 适配器不臆造档位。
+    // Kimi 只认 off/low/high/max（k3.1-pro 无 off），不支持的档位不下发。
+    expect(
+      gatewayRouteEnv({
+        transport: 'cli',
+        adapter: 'kimi',
+        thinkingLevel: 'medium',
+      })?.UGS_THINKING_LEVEL,
+    ).toBeUndefined();
+    expect(
+      gatewayRouteEnv({
+        transport: 'cli',
+        adapter: 'kimi',
+        model: 'k3.1-pro',
+        thinkingLevel: 'off',
+      })?.UGS_THINKING_LEVEL,
+    ).toBeUndefined();
     expect(
       gatewayRouteEnv({
         transport: 'cli',
         adapter: 'kimi',
         thinkingLevel: 'high',
       })?.UGS_THINKING_LEVEL,
-    ).toBeUndefined();
+    ).toBe('high');
+  });
+
+  it('exports custom-gateway grok models base url and mcode private config env', () => {
+    expect(
+      gatewayRouteEnv({
+        transport: 'cli',
+        adapter: 'grok',
+        apiKey: 'xai-key',
+        baseUrl: 'https://ai-gateway.kurogames.com',
+        model: 'grok-4.6',
+        thinkingLevel: 'xhigh',
+      }),
+    ).toMatchObject({
+      XAI_API_KEY: 'xai-key',
+      GROK_MODELS_BASE_URL: 'https://ai-gateway.kurogames.com/v1',
+      UGS_GROK_CUSTOM_BASE_URL: 'https://ai-gateway.kurogames.com/v1',
+      UGS_THINKING_LEVEL: 'xhigh',
+    });
+    // OAuth GrokBuild（无 baseUrl）不带自定义网关变量。
+    const oauthGrok = gatewayRouteEnv({
+      transport: 'cli',
+      adapter: 'grok',
+      baseUrl: '',
+      model: 'grok-4.7',
+      thinkingLevel: 'high',
+    });
+    expect(oauthGrok?.UGS_GROK_CUSTOM_BASE_URL).toBeUndefined();
+    expect(oauthGrok?.UGS_THINKING_LEVEL).toBe('high');
+
+    expect(
+      gatewayRouteEnv({
+        transport: 'cli',
+        adapter: 'minimax',
+        apiKey: 'mm-key',
+        baseUrl: 'https://ai-gateway.kurogames.com',
+        model: 'MiniMax-M4',
+        thinkingLevel: 'low',
+      }),
+    ).toMatchObject({
+      UGS_MCODE_API_KEY: 'mm-key',
+      UGS_MCODE_BASE_URL: 'https://ai-gateway.kurogames.com',
+      UGS_THINKING_LEVEL: 'low',
+    });
   });
 
   it('keeps levels on a third-party gateway (pi-ai route)', () => {

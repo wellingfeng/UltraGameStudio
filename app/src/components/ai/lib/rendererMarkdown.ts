@@ -12,6 +12,7 @@ import { protectWindowsPaths } from './protectWindowsPaths';
 import { promoteStructureBreaks } from './promoteStructureBreaks';
 import { convertInlineHtml } from './htmlInline';
 import { convertDetailsHtml } from './htmlDetails';
+import { rehypeTableBreaks } from './tableBr';
 
 /** Shared with the synchronous renderer; ordering is part of its contract. */
 export function rendererMarkdownSource(text: string, streaming: boolean): string {
@@ -46,6 +47,6 @@ export function deriveRendererMarkdown(text: string, streaming: boolean): Render
   const source = rendererMarkdownSource(text, streaming);
   const processor = unified().use(remarkParse).use(remarkGfm).use(remarkBreaks)
     .use(remarkMath).use(remarkRehype, { allowDangerousHtml: true })
-    .use(rehypeRendererSections).use(rehypeKatex);
+    .use(rehypeRendererSections).use(rehypeTableBreaks).use(rehypeKatex);
   return { source, tree: processor.runSync(processor.parse(source)) as Root };
 }

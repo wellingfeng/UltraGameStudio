@@ -10,6 +10,12 @@ import FileChip from './FileChip';
 import SmartLink from './SmartLink';
 import EditedFilesCard from './EditedFilesCard';
 import type { FileRef } from './lib/filePath';
+import FilePreviewLightboxHost from './FilePreviewLightboxHost';
+import { openFilePreviewMode, useFilePreviewLightbox } from '@/store/filePreviewLightbox';
+import {
+  OPEN_PROJECT_RIGHT_PANEL_FILE_PREVIEW_EVENT,
+  type OpenProjectRightPanelFilePreviewEventDetail,
+} from '@/panels/projectRightPanelEvents';
 
 vi.mock('@/lib/tauri', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/tauri')>()),
@@ -26,6 +32,16 @@ vi.mock('@tauri-apps/api/core', () => ({
     `http://asset.localhost/${encodeURIComponent(path)}`,
 }));
 
+vi.mock('./ModelViewer', () => ({
+  default: ({ src }: { src: string }) => createElement('div', { 'data-testid': 'model-viewer', 'data-src': src }),
+}));
+vi.mock('./PdfPreview', () => ({
+  default: ({ url }: { url: string }) => createElement('div', { 'data-testid': 'pdf-preview', 'data-url': url }),
+}));
+vi.mock('./OfficePreviewPane', () => ({
+  default: ({ fileName }: { fileName: string }) => createElement('div', { 'data-testid': 'office-preview', 'data-name': fileName }),
+}));
+
 describe('FilePreviewDrawer', () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -33,6 +49,8 @@ describe('FilePreviewDrawer', () => {
   let originalRevokeObjectUrl: typeof URL.revokeObjectURL | undefined;
 
   beforeEach(() => {
+    useFilePreviewLightbox.getState().close();
+    useFilePreviewTabs.setState({ tabs: [], activeId: null, browserTabs: [], tabOrder: [], chatOpen: false });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -50,6 +68,8 @@ describe('FilePreviewDrawer', () => {
     await act(async () => {
       root.unmount();
     });
+    useFilePreviewLightbox.getState().close();
+    useFilePreviewTabs.setState({ tabs: [], activeId: null, browserTabs: [], tabOrder: [], chatOpen: false });
     container.remove();
     vi.useRealTimers();
     Object.defineProperty(URL, 'createObjectURL', {
@@ -166,7 +186,7 @@ describe('FilePreviewDrawer', () => {
         onClose: vi.fn(),
       }));
     });
-    expect(container.querySelector('[aria-label="用系统默认程序打开"]')).toBeNull();
+    expect(document.querySelector('[aria-label="用系统默认程序打开"]')).toBeNull();
     vi.mocked(previewLocalFile).mockRejectedValue(new Error('无法读取'));
     await act(async () => {
       root.render(createElement(FilePreviewDrawer, {
@@ -177,13 +197,13 @@ describe('FilePreviewDrawer', () => {
     expect(container.querySelector('[aria-label="用系统默认程序打开"]')).toBeNull();
   });
 
-  it('does not mount a full-screen backdrop that blocks the rest of the app', async () => {
+  it('does not mount a full-screen backdrop for a non-image file preview', async () => {
     vi.mocked(previewLocalFile).mockReturnValue(new Promise(() => {}));
 
     await act(async () => {
       root.render(
         createElement(FilePreviewDrawer, {
-          refData: { path: 'screen.png', basename: 'screen.png' },
+          refData: { path: 'capture.rdc', basename: 'capture.rdc' },
           onClose: vi.fn(),
         }),
       );
@@ -438,7 +458,7 @@ describe('FilePreviewDrawer', () => {
     await act(async () => {
       root.render(
         createElement(FilePreviewDrawer, {
-          refData: { path: 'screen.png', basename: 'screen.png' },
+          refData: { path: 'notes.txt', basename: 'notes.txt' },
           onClose,
         }),
       );
@@ -508,7 +528,7 @@ describe('FilePreviewDrawer', () => {
         ['button[aria-label="打开生成物：result.svg"] span span', second.basename],
         ['.ai-file-chip__label', first.basename],
         ['.ai-file-chip-thumb', second.basename],
-        ['button[title="在右侧预览"]', 'Remote image'],
+        ['button[title="居中预览"]', 'Remote image'],
         ['[data-ugs-edited-files] button[title="source.ts"] span', 'source.ts'],
       ]) {
         const target = container.querySelector<HTMLElement>(selector);
@@ -518,7 +538,13 @@ describe('FilePreviewDrawer', () => {
         });
         expect(onClose, `Pointerdown on ${selector} must preserve the preview`).not.toHaveBeenCalled();
         await act(async () => target!.click());
-        expect(container.querySelector('header')?.textContent).toContain(expectedLabel);
+        const activeDialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label="图片查看"]');
+        if (activeDialog) {
+          expect(activeDialog.querySelector('header')).toBeNull();
+          expect(activeDialog.dataset.previewLabel).toContain(expectedLabel);
+        } else {
+          expect(container.querySelector('header')?.textContent).toContain(expectedLabel);
+        }
       }
 
       await act(async () => document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })));
@@ -526,6 +552,105 @@ describe('FilePreviewDrawer', () => {
       expect(container.querySelector('header')).toBeNull();
     },
   );
+
+  it('opens overlay images in a centered modal with zoom, pan, and dismissal', async () => {
+    const onClose = vi.fn();
+    await act(async () => root.render(createElement(FilePreviewDrawer, {
+      refData: { path: 'https://example.com/screen.png', basename: 'screen.png', previewKind: 'image' },
+      onClose,
+    })));
+
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label="图片查看"]');
+    const backdrop = dialog?.parentElement;
+    expect(dialog?.getAttribute('aria-modal')).toBe('true');
+    expect(dialog?.classList.contains('h-[82%]')).toBe(true);
+    expect(dialog?.classList.contains('w-[89%]')).toBe(true);
+    expect(backdrop?.classList.contains('fixed')).toBe(true);
+    expect(backdrop?.classList.contains('items-center')).toBe(true);
+    expect(backdrop?.classList.contains('justify-center')).toBe(true);
+    expect(backdrop?.classList.contains('backdrop-blur-xl')).toBe(false);
+    expect(backdrop?.classList.contains('bg-transparent')).toBe(true);
+    expect(backdrop?.classList.contains('bg-black/35')).toBe(false);
+    expect(backdrop?.classList.contains('bg-black/80')).toBe(false);
+    expect(dialog?.classList.contains('bg-panel')).toBe(false);
+    expect(container.querySelector('aside')).toBeNull();
+
+    const viewport = dialog!.querySelector<HTMLDivElement>('.ai-image-preview-viewport')!;
+    const image = dialog!.querySelector<HTMLImageElement>('.ai-file-preview-image')!;
+    viewport.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 }) as DOMRect;
+    viewport.setPointerCapture = vi.fn();
+    viewport.hasPointerCapture = vi.fn(() => true);
+    viewport.releasePointerCapture = vi.fn();
+    await act(async () => viewport.dispatchEvent(new WheelEvent('wheel', {
+      bubbles: true, cancelable: true, deltaY: -Math.log(2) / 0.002, clientX: 400, clientY: 300,
+    })));
+    expect(image.style.transform).toBe('translate(0px, 0px) scale(2)');
+    for (const [type, x, y] of [['pointerdown', 100, 100], ['pointermove', 130, 140], ['pointerup', 130, 140]] as const) {
+      const event = new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: y });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      await act(async () => viewport.dispatchEvent(event));
+    }
+    expect(image.style.transform).toBe('translate(30px, 40px) scale(2)');
+    expect(onClose).not.toHaveBeenCalled();
+    for (const type of ['pointerdown', 'pointerup']) {
+      const event = new MouseEvent(type, { bubbles: true, button: 0, clientX: 20, clientY: 20 });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      await act(async () => viewport.dispatchEvent(event));
+    }
+    expect(onClose).toHaveBeenCalledOnce();
+    await act(async () => backdrop!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onClose).toHaveBeenCalledTimes(2);
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    expect(onClose).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the image lightbox inside a bounded window modal with the UGS window visible behind it', async () => {
+    const streamSurface = document.createElement('div');
+    streamSurface.id = 'ugs-stream-surface';
+    document.body.appendChild(streamSurface);
+    streamSurface.getBoundingClientRect = () => ({
+      left: 346, top: 64, right: 1548, bottom: 680, width: 1202, height: 616,
+      x: 346, y: 64, toJSON() {},
+    } as DOMRect);
+
+    try {
+      await act(async () => root.render(createElement(FilePreviewDrawer, {
+        refData: { path: 'E:/shots/photo.png', basename: 'photo.png' },
+        previewFile: vi.fn().mockResolvedValue({
+          path: 'E:/shots/photo.png', fileName: 'photo.png', kind: 'image',
+          mime: 'image/png', sizeBytes: 10, truncated: false, text: null, base64: null,
+          streamPath: 'E:/shots/photo.png',
+        }),
+        onClose: vi.fn(),
+      })));
+
+      const lightbox = document.querySelector<HTMLElement>('[data-image-lightbox="true"]')!;
+      expect(lightbox).not.toBeNull();
+      expect(lightbox.parentElement).toBe(document.body);
+      expect(streamSurface.contains(lightbox)).toBe(false);
+      expect(lightbox.dataset.anchor).toBe('viewport');
+      expect(lightbox.classList.contains('fixed')).toBe(true);
+      expect(lightbox.classList.contains('inset-0')).toBe(true);
+      expect(lightbox.classList.contains('absolute')).toBe(false);
+      expect(lightbox.classList.contains('backdrop-blur-xl')).toBe(false);
+      expect(lightbox.classList.contains('bg-transparent')).toBe(true);
+      expect(lightbox.classList.contains('bg-black/35')).toBe(false);
+      const dialog = lightbox.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]')!;
+      expect(dialog.classList.contains('h-[82%]')).toBe(true);
+      expect(dialog.classList.contains('w-[89%]')).toBe(true);
+      expect(dialog.classList.contains('h-full')).toBe(false);
+      expect(dialog.classList.contains('w-full')).toBe(false);
+      expect(lightbox.querySelector('.ai-image-preview-viewport')?.classList.contains('bg-transparent')).toBe(true);
+      const image = lightbox.querySelector<HTMLImageElement>('.ai-file-preview-image')!;
+      expect(image.style.maxWidth).toBe('100%');
+      expect(image.style.maxHeight).toBe('100%');
+      expect(image.classList.contains('rounded-md')).toBe(false);
+      expect(lightbox.querySelector('header')).toBeNull();
+      expect(lightbox.querySelector('[data-preview-mode-toolbar]')?.textContent).toBe('');
+    } finally {
+      streamSurface.remove();
+    }
+  });
 
   it('renders image previews through a blob URL instead of a large data URL', async () => {
     vi.useFakeTimers();
@@ -565,7 +690,7 @@ describe('FilePreviewDrawer', () => {
       vi.runOnlyPendingTimers();
     });
 
-    const img = container.querySelector<HTMLImageElement>('img');
+    const img = document.querySelector<HTMLImageElement>('[role="dialog"][aria-label="图片查看"] img');
     expect(createObjectUrl).toHaveBeenCalledOnce();
     expect(img?.getAttribute('src')).toBe('blob:preview-image');
     expect(img?.getAttribute('src')).not.toMatch(/^data:/);
@@ -623,10 +748,11 @@ describe('FilePreviewDrawer', () => {
       );
     });
 
-    const image = container.querySelector<HTMLImageElement>('.ai-file-preview-image');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label="图片查看"]');
+    const image = dialog?.querySelector<HTMLImageElement>('.ai-file-preview-image');
     expect(image?.getAttribute('src')).toBe(url);
-    expect(container.textContent).toContain(url);
-    expect(container.textContent).not.toContain('UltraGameStudio\\https');
+    expect(dialog?.dataset.previewPath).toBe(url);
+    expect(dialog?.dataset.previewPath).not.toContain('UltraGameStudio\\https');
     expect(previewLocalFile).not.toHaveBeenCalled();
   });
 
@@ -852,6 +978,138 @@ describe('FilePreviewDrawer', () => {
     expect(aside).not.toBeNull();
     expect(aside?.textContent).toContain('slides.pptx');
     expect(aside?.textContent).toContain('12 页');
+  });
+
+  it.each([
+    ['PDF', 'E:/Game/spec.pdf', 'spec.pdf', 'document', 'application/pdf', '[data-testid="pdf-preview"]'],
+    ['Word', 'E:/Game/spec.docx', 'spec.docx', 'office', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '[data-testid="office-preview"]'],
+    ['视频', 'E:/Game/clip.mp4', 'clip.mp4', 'video', 'video/mp4', 'video'],
+    ['代码', 'E:/Game/main.ts', 'main.ts', 'text', 'text/plain', '.ai-file-preview-code'],
+    ['3D 模型', 'E:/Game/robot.glb', 'robot.glb', 'binary', 'model/gltf-binary', '[data-testid="model-viewer"]'],
+  ])('renders %s in the magnified lightbox with mode switch buttons', async (_label, path, fileName, kind, mime, markerSelector) => {
+    vi.mocked(previewLocalFile).mockResolvedValue({
+      path, fileName, kind: kind as 'document', mime,
+      sizeBytes: 128, truncated: false, text: kind === 'text' ? 'const x = 1;' : null,
+      base64: null, streamPath: path,
+    } as Awaited<ReturnType<typeof previewLocalFile>>);
+
+    await act(async () => {
+      root.render(createElement(FilePreviewDrawer, {
+        refData: { path, basename: fileName },
+        cwd: 'E:/Game',
+        variant: 'lightbox',
+        onClose: vi.fn(),
+      }));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const lightbox = document.querySelector<HTMLElement>('[data-file-lightbox="true"]');
+    expect(lightbox).not.toBeNull();
+    expect(lightbox?.parentElement).toBe(document.body);
+    expect(lightbox?.dataset.anchor).toBe('viewport');
+    expect(lightbox?.classList.contains('fixed')).toBe(true);
+    expect(lightbox?.classList.contains('inset-0')).toBe(true);
+    expect(lightbox?.classList.contains('backdrop-blur-xl')).toBe(false);
+    expect(lightbox?.classList.contains('bg-transparent')).toBe(true);
+    const dialog = lightbox?.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+    expect(dialog?.classList.contains('h-[82%]')).toBe(true);
+    expect(dialog?.classList.contains('w-[89%]')).toBe(true);
+    expect(lightbox?.querySelector('[data-image-lightbox]')).toBeNull();
+    const card = lightbox?.querySelector<HTMLElement>('[data-lightbox-card="true"]');
+    expect(card).not.toBeNull();
+    expect(card?.classList.contains('w-full')).toBe(true);
+    expect(card?.classList.contains('rounded-lg')).toBe(true);
+    expect(card?.classList.contains('border-border')).toBe(true);
+    expect(card?.className).not.toContain('border-white');
+    expect(lightbox?.querySelector('header')).toBeNull();
+    if (path.endsWith('.ts')) {
+      const floatingZoom = card?.querySelector('[data-preview-floating-zoom="true"]');
+      expect(floatingZoom?.querySelector('output[aria-label="预览缩放比例"]')?.textContent).toBe('100%');
+      expect(card?.querySelector('.ai-file-preview-diff__scroll')?.classList.contains('ugs-autohide-scroll')).toBe(true);
+    }
+    expect(document.querySelector('[role="dialog"][aria-modal="true"][aria-label="放大预览"]')).not.toBeNull();
+    const toolbar = document.querySelector<HTMLElement>('[data-preview-mode-toolbar="true"]');
+    expect(toolbar).not.toBeNull();
+    expect(toolbar?.querySelector('button[aria-label="放大预览模式"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(toolbar?.querySelector('button[aria-label="右侧预览"]')).not.toBeNull();
+    expect(toolbar?.querySelector('button[aria-label="在主区域预览"]')).not.toBeNull();
+    expect(document.querySelector(markerSelector)).not.toBeNull();
+    if (path.endsWith('.glb')) expect(previewLocalFile).not.toHaveBeenCalled();
+  });
+
+  it('switches lightbox to pinned right preview and to main tab preview via toolbar buttons', async () => {
+    vi.mocked(previewLocalFile).mockImplementation(async (path) => ({
+      path, fileName: path.split('/').pop() ?? path, kind: 'text', mime: 'text/plain',
+      sizeBytes: 10, truncated: false, text: 'hello', base64: null,
+    }));
+    const sidebarEvents: OpenProjectRightPanelFilePreviewEventDetail[] = [];
+    const onSidebarEvent = (event: Event) => {
+      sidebarEvents.push((event as CustomEvent<OpenProjectRightPanelFilePreviewEventDetail>).detail);
+      event.preventDefault();
+    };
+    window.addEventListener(OPEN_PROJECT_RIGHT_PANEL_FILE_PREVIEW_EVENT, onSidebarEvent);
+
+    try {
+      await act(async () => {
+        root.render(createElement(MainSurfaceProvider, null, createElement(FilePreviewLightboxHost)));
+      });
+      await act(async () => {
+        openFilePreviewMode('lightbox', { ref: { path: 'E:/Game/a.ts', basename: 'a.ts' }, cwd: 'E:/Game' });
+      });
+      expect(document.querySelector('[data-file-lightbox="true"]')).not.toBeNull();
+
+      const sidebarButton = document.querySelector<HTMLButtonElement>('[data-preview-mode-toolbar] button[aria-label="右侧预览"]')!;
+      await act(async () => { sidebarButton.click(); });
+      expect(sidebarEvents).toHaveLength(1);
+      expect(sidebarEvents[0]?.lock).toBe(true);
+      expect(sidebarEvents[0]?.ref.path).toBe('E:/Game/a.ts');
+      expect(document.querySelector('[data-file-lightbox="true"]')).toBeNull();
+
+      await act(async () => {
+        openFilePreviewMode('lightbox', { ref: { path: 'E:/Game/a.ts', basename: 'a.ts' }, cwd: 'E:/Game' });
+      });
+      expect(document.querySelector('[data-file-lightbox="true"]')).not.toBeNull();
+      const mainButton = document.querySelector<HTMLButtonElement>('[data-preview-mode-toolbar] button[aria-label="在主区域预览"]')!;
+      await act(async () => { mainButton.click(); });
+
+      expect(useFilePreviewTabs.getState().tabs).toHaveLength(1);
+      expect(useFilePreviewTabs.getState().tabs[0]?.ref.path).toBe('E:/Game/a.ts');
+      expect(useFilePreviewTabs.getState().activeId).not.toBeNull();
+      expect(useFilePreviewLightbox.getState().target).toBeNull();
+      expect(document.querySelector('[data-file-lightbox="true"]')).toBeNull();
+    } finally {
+      window.removeEventListener(OPEN_PROJECT_RIGHT_PANEL_FILE_PREVIEW_EVENT, onSidebarEvent);
+    }
+  });
+
+  it('exposes mode switch buttons in main-tab and sidebar headers and keeps global lightbox independent', async () => {
+    vi.mocked(previewLocalFile).mockResolvedValue({
+      path: 'E:/Game/a.ts', fileName: 'a.ts', kind: 'text', mime: 'text/plain',
+      sizeBytes: 10, truncated: false, text: 'hello', base64: null,
+    });
+    await act(async () => {
+      root.render(createElement(FilePreviewDrawer, {
+        refData: { path: 'E:/Game/a.ts', basename: 'a.ts' }, variant: 'main', onClose: vi.fn(),
+      }));
+    });
+    expect(container.querySelector('header button[aria-label="放大预览模式"]')).not.toBeNull();
+    expect(container.querySelector('header button[aria-label="右侧预览"]')).not.toBeNull();
+    expect(container.querySelector('header button[aria-label="在主区域预览"]')).toBeNull();
+
+    const sidebarClose = vi.fn();
+    await act(async () => {
+      root.render(createElement(FilePreviewDrawer, {
+        refData: { path: 'E:/Game/a.ts', basename: 'a.ts' }, variant: 'embedded', onClose: sidebarClose,
+      }));
+    });
+    expect(container.querySelector('header button[aria-label="右侧预览"]')?.getAttribute('aria-pressed')).toBe('true');
+    const openLightboxButton = container.querySelector<HTMLButtonElement>('header button[aria-label="放大预览模式"]')!;
+    await act(async () => { openLightboxButton.click(); });
+    expect(sidebarClose).not.toHaveBeenCalled();
+    expect(useFilePreviewLightbox.getState().target?.ref.path).toBe('E:/Game/a.ts');
+
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    expect(sidebarClose).not.toHaveBeenCalled();
   });
 });
 

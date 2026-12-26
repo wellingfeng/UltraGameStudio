@@ -9,6 +9,7 @@ import {
   temporaryChatThinkingSource,
   type ChatModel,
 } from '@/lib/temporaryChatSettings';
+import { getActiveGatewaySelection } from '@/lib/gatewayConfig';
 import type { ProjectCodingChannelSettings } from '@/lib/projectSettings';
 import { THINKING_LEVEL_DEFAULT_ID, thinkingLevelLabelKey } from '@/lib/thinkingLevels';
 import { SelectControl } from './controls';
@@ -52,7 +53,17 @@ export default function ProjectCodingChannelSettings({
   }, [locale]);
 
   const available = models ?? [];
-  const automatic = available[temporaryChatModelIndex(available, null)];
+  const globalSelection = getActiveGatewaySelection();
+  const globalModel = globalSelection.modelOverride ?? globalSelection.modelClass;
+  const automatic =
+    (globalSelection.providerId && globalModel
+      ? available[
+          temporaryChatModelIndex(available, {
+            providerId: globalSelection.providerId,
+            model: globalModel,
+          })
+        ]
+      : undefined) ?? available[temporaryChatModelIndex(available, null)];
   const selected = value ? available[temporaryChatModelIndex(available, value)] : undefined;
   const channels = new Map<string, { label: string; group?: string; hint?: string }>();
   for (const model of available) {

@@ -15,6 +15,19 @@ function fixture() {
   return { chat: new TemporaryChat(changed, port), port, requests, callbacks, changed };
 }
 describe('isolated temporary chat', () => {
+  it('sends dropped paths with workspace-authorized extra paths', async () => {
+    const f = fixture();
+    f.port.extraWorkspacePaths = () => ['E:/Extra'];
+    try {
+      await f.chat.refresh();
+      handleChatAction(f.chat, { scope: 'ugs-temporary-chat', type: 'paths-dropped', paths: ['E:\\Drop\\a.txt'] });
+      f.chat.send('看这个文件');
+      expect(f.requests[0]).toMatchObject({ extraPaths: ['E:/Extra', 'E:\\Drop\\a.txt'] });
+      f.callbacks[0]({ type: 'done' });
+    } finally {
+      f.chat.dispose();
+    }
+  });
   it('switches channels and sends the chosen model with its thinking level', async () => {
     const f = fixture();
     f.port.models = async () => [

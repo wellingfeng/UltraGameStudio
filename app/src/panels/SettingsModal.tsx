@@ -91,6 +91,7 @@ import {
   addProvider,
   deleteProvider,
   exportDefaultChannelsConfig,
+  formatContextWindowLabel,
   getProviderRuntimeInfo,
   GEMINI_API_BASE_URL,
   usesGeminiGoogleAccount,
@@ -98,8 +99,11 @@ import {
   importDefaultChannelsConfig,
   isProviderBaseUrlValid,
   listProviders,
+  PROVIDER_CONTEXT_WINDOW_OPTIONS,
   providerDisplayModel,
   providerMetadataSignature,
+  providerTransport,
+  resolveProviderContextWindow,
   updateProvider,
   type Provider,
   type ProviderRuntimeStatus,
@@ -137,6 +141,8 @@ import {
 } from '@/lib/cliUpdateStatus';
 import LocalModelSetupDialog from '@/components/LocalModelSetupDialog';
 import ErrorBoundary from '@/components/ErrorBoundary';
+import Select from '@/components/Select';
+import type { SelectOption } from '@/store/types';
 import ProjectSettingsModal, {
   type ProjectEmbedTab,
 } from '@/panels/ProjectSettingsModal';
@@ -428,6 +434,7 @@ import SkillLearningPanel from '@/panels/settings/SkillLearningPanel';
 import KnowledgeBaseSettings from '@/panels/settings/KnowledgeBaseSettings';
 import VisionModelSettings from '@/panels/settings/VisionModelSettings';
 import TemporaryChatSettings from '@/panels/settings/TemporaryChatSettings';
+import VoiceSettingsPanel from '@/components/voice/VoiceSettingsPanel';
 import {
   UI_DESIGN_CHANNELS,
   loadUiDesignChannelSettings,
@@ -469,6 +476,7 @@ import {
   | 'memory'
   | 'knowledgeBase'
   | 'models'
+  | 'voice'
   | 'temporaryChat'
   | 'visionModel'
   | 'imageGeneration'
@@ -505,6 +513,7 @@ const tabs: { id: SettingsTab; labelKey: TranslationKey; Icon: LucideIcon }[] = 
   { id: 'memory', labelKey: 'settings.tabs.memory', Icon: Brain },
   { id: 'knowledgeBase', labelKey: 'settings.tabs.knowledgeBase', Icon: BookOpen },
   { id: 'models', labelKey: 'settings.tabs.models', Icon: Cpu },
+  { id: 'voice', labelKey: 'settings.tabs.voice', Icon: Volume2 },
   { id: 'temporaryChat', labelKey: 'settings.tabs.temporaryChat', Icon: MessageCircle },
   { id: 'imageGeneration', labelKey: 'settings.tabs.imageGeneration', Icon: Sparkles },
   { id: 'musicGeneration', labelKey: 'settings.tabs.musicGeneration', Icon: Music },
@@ -890,6 +899,10 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
                   locale={locale}
                   cliRuntime={cliRuntime}
                 />
+              ) : tab === 'voice' ? (
+                <ErrorBoundary label={t(locale, 'settings.tabs.voice')}>
+                  <VoiceSettingsPanel locale={locale} />
+                </ErrorBoundary>
               ) : tab === 'temporaryChat' ? (
                 <TemporaryChatSettings locale={locale} />
               ) : tab === 'visionModel' ? (
@@ -2977,34 +2990,51 @@ function GlobalRunControls({
     );
   };
 
-  const onModelChange = (id: string) => {
+  const onModelChange = (id: string, thinkingLevel?: string) => {
     const selectedModel = modelFromOptionId(id);
+    const thinkingSelection =
+      thinkingLevel === undefined
+        ? {}
+        : {
+            thinkingLevel:
+              thinkingLevel === THINKING_LEVEL_DEFAULT_ID
+                ? undefined
+                : thinkingLevel,
+          };
+    if (thinkingLevel !== undefined && id === modelValue) {
+      applyDefaultRunSelection({ ...runSelection, ...thinkingSelection });
+      return;
+    }
     if (selectedFreeChannel) {
       setFreeChannelModel(selectedFreeChannel.id, selectedModel);
       void ensureFreeProxy();
-      applyDefaultRunSelection(
-        freeChannelSelection(
+      applyDefaultRunSelection({
+        ...freeChannelSelection(
           selectedFreeChannel.id,
           selectedModel || getFreeChannelModel(selectedFreeChannel.id),
         ),
-      );
+        fastModeModels: runSelection.fastModeModels,
+        ...thinkingSelection,
+      });
       return;
     }
     if (selectedDefaultProvider) {
       const nextModel = selectedModel || undefined;
       const provider = selectedDefaultProvider.provider;
       updateProvider(provider.id, { model: nextModel });
-      applyDefaultRunSelection(
-        providerSelection({ ...provider, model: nextModel }, selectedModel),
-      );
+      applyDefaultRunSelection({
+        ...providerSelection({ ...provider, model: nextModel }, selectedModel),
+        fastModeModels: runSelection.fastModeModels,
+        ...thinkingSelection,
+      });
       return;
     }
-    applyDefaultRunSelection(
-      {
-        ...systemDefaultGatewaySelection(selectedAdapter),
-        modelClass: selectedModel || 'default',
-      },
-    );
+    applyDefaultRunSelection({
+      ...systemDefaultGatewaySelection(selectedAdapter),
+      modelClass: selectedModel || 'default',
+      fastModeModels: runSelection.fastModeModels,
+      ...thinkingSelection,
+    });
   };
 
   const toggleManifestMode = (enabled: boolean) => {
@@ -3015,118 +3045,228 @@ function GlobalRunControls({
   // 默认思考深度：复用 AIDock 输入框右下角同一套判定（协议通道 + 模型族 + 用户覆盖），
   // 写回 GatewaySelection.thinkingLevel。档位失效时显示「默认（不指定）」，与 AIDock 一致。
   const thinkingLevelOverrides = useStore((s) => s.thinkingLevelOverrides);
-  const thinkingUi = useMemo(() => {
-    const provider = selectedDefaultProvider?.provider;
-    const model = runSelection.modelOverride ?? runSelection.modelClass;
-    const transport =
-      provider?.transport === 'direct'
-        ? provider?.kind === 'anthropic'
-          ? 'anthropic'
-          : 'openai-compatible'
-        : 'cli';
-    const source = {
-      adapter: selectedAdapter,
-      baseUrl: provider?.baseUrl ?? '',
-      model,
-      transport,
-      googleAccount:
-        provider != null &&
-        usesGeminiGoogleAccount(provider) &&
-        transport === 'cli',
-      declaredLevels: declaredLevelsFor(
-        model,
-        parseThinkingLevelOverrides(thinkingLevelOverrides),
-      ),
-    };
-    const fallback = thinkingDefault(source);
-    const levels = thinkingLevelOptions(source);
-    const labelById = new Map(
-      levels.map((option) => [option.id, t(locale, option.labelKey)]),
-    );
-    const defaultLevelId =
-      fallback.level && labelById.has(fallback.level) ? fallback.level : null;
-    const options = levels.map((option) => {
-      const hint = t(locale, option.hintKey);
-      return {
-        id: option.id,
-        label: t(locale, option.labelKey),
-        hint:
-          option.id === defaultLevelId
-            ? `${t(locale, 'dock.thinkingLevelDefaultMark')} · ${hint}`
-            : hint,
+  const getThinkingUi = useCallback(
+    (modelId: string) => {
+      const provider = selectedDefaultProvider?.provider;
+      const resolvedModel =
+        modelId === modelValue
+          ? runSelection.modelOverride ?? runSelection.modelClass
+          : modelFromOptionId(modelId) ||
+            (provider ? providerDisplayModel('default', provider) : 'default');
+      const transport = provider ? providerTransport(provider) : 'cli';
+      const source = {
+        adapter: provider ? providerKindToAdapter(provider.kind) : selectedAdapter,
+        baseUrl: provider?.baseUrl ?? '',
+        model: resolvedModel,
+        transport,
+        googleAccount:
+          provider != null &&
+          usesGeminiGoogleAccount(provider) &&
+          transport === 'cli',
+        declaredLevels: declaredLevelsFor(
+          resolvedModel,
+          parseThinkingLevelOverrides(thinkingLevelOverrides),
+        ),
       };
-    });
-    const defaultHint = defaultLevelId
-      ? `${t(locale, 'dock.thinkingDefaultModel')} · ${t(
-          locale,
-          'dock.thinkingDefaultActual',
-        )}${labelById.get(defaultLevelId) ?? defaultLevelId}`
-      : t(locale, fallback.hintKey);
-    return { options, defaultHint };
-  }, [
-    locale,
-    selectedAdapter,
-    selectedDefaultProvider,
-    runSelection.modelOverride,
-    runSelection.modelClass,
-    thinkingLevelOverrides,
-  ]);
+      const fallback = thinkingDefault(source);
+      const levels = thinkingLevelOptions(source);
+      const labelById = new Map(
+        levels.map((option) => [option.id, t(locale, option.labelKey)]),
+      );
+      const defaultLevelId =
+        fallback.level && labelById.has(fallback.level) ? fallback.level : null;
+      const options: SelectOption[] = levels.map((option) => {
+        const hint = t(locale, option.hintKey);
+        return {
+          id: option.id,
+          label: t(locale, option.labelKey),
+          hint:
+            option.id === defaultLevelId
+              ? `${t(locale, 'dock.thinkingLevelDefaultMark')} · ${hint}`
+              : hint,
+        };
+      });
+      const defaultHint = defaultLevelId
+        ? `${t(locale, 'dock.thinkingDefaultModel')} · ${t(
+            locale,
+            'dock.thinkingDefaultActual',
+          )}${labelById.get(defaultLevelId) ?? defaultLevelId}`
+        : t(locale, fallback.hintKey);
+      return { options, defaultHint };
+    },
+    [
+      locale,
+      modelValue,
+      selectedAdapter,
+      selectedDefaultProvider,
+      runSelection.modelOverride,
+      runSelection.modelClass,
+      thinkingLevelOverrides,
+    ],
+  );
+  const thinkingUi = getThinkingUi(modelValue);
   const thinkingValue =
     runSelection.thinkingLevel &&
     thinkingUi.options.some((option) => option.id === runSelection.thinkingLevel)
       ? runSelection.thinkingLevel
       : THINKING_LEVEL_DEFAULT_ID;
-  const onThinkingChange = (id: string) => {
-    applyDefaultRunSelection({
-      ...runSelection,
-      thinkingLevel: id === THINKING_LEVEL_DEFAULT_ID ? undefined : id,
-    });
-  };
+  const getModelThinkingOptions = useCallback(
+    (modelId: string): SelectOption[] => {
+      const ui = getThinkingUi(modelId);
+      if (ui.options.length === 0) return [];
+      return [
+        {
+          id: THINKING_LEVEL_DEFAULT_ID,
+          label: t(locale, 'dock.thinkingDefault'),
+          hint: ui.defaultHint,
+        },
+        ...ui.options,
+      ];
+    },
+    [getThinkingUi, locale],
+  );
+
+  // 上下文上限次级菜单：与 AIDock 模型下拉保持完全一致，
+  // default 行写渠道级 contextWindowTokens，具体模型写 modelContextWindows[modelId]。
+  const isDefaultContextRow = (modelId: string) =>
+    modelId === MODEL_DEFAULT_OPTION_ID || modelId === 'default';
+  const getModelContextOptions = useCallback(
+    (modelId: string): SelectOption[] => {
+      const provider = selectedDefaultProvider?.provider;
+      if (!provider) return [];
+      const current = isDefaultContextRow(modelId)
+        ? provider.contextWindowTokens
+        : provider.modelContextWindows?.[modelId.trim()];
+      const base: SelectOption[] = [
+        {
+          id: 'auto',
+          label: t(locale, 'settings.models.contextWindowAuto'),
+        },
+        ...PROVIDER_CONTEXT_WINDOW_OPTIONS.map((opt) => ({
+          id: String(opt.value),
+          label: opt.label,
+        })),
+      ];
+      if (
+        current &&
+        current > 0 &&
+        !PROVIDER_CONTEXT_WINDOW_OPTIONS.some((opt) => opt.value === current)
+      ) {
+        base.push({
+          id: String(current),
+          label: formatContextWindowLabel(current) ?? current.toLocaleString(),
+        });
+      }
+      return base;
+    },
+    [locale, selectedDefaultProvider],
+  );
+  const getModelContextValue = useCallback(
+    (modelId: string): string | undefined => {
+      const provider = selectedDefaultProvider?.provider;
+      if (!provider) return undefined;
+      const current = isDefaultContextRow(modelId)
+        ? provider.contextWindowTokens
+        : provider.modelContextWindows?.[modelId.trim()];
+      return current && current > 0 ? String(Math.round(current)) : 'auto';
+    },
+    [selectedDefaultProvider],
+  );
+  const getModelContextLabel = useCallback(
+    (modelId: string): string | undefined => {
+      const provider = selectedDefaultProvider?.provider;
+      if (!provider) return undefined;
+      const effective = isDefaultContextRow(modelId)
+        ? provider.contextWindowTokens
+        : resolveProviderContextWindow(provider, modelId);
+      return (
+        formatContextWindowLabel(effective) ??
+        (locale.startsWith('zh') ? '自动' : 'Auto')
+      );
+    },
+    [locale, selectedDefaultProvider],
+  );
+  const onModelContextChange = useCallback(
+    (modelId: string, value: string) => {
+      const provider = selectedDefaultProvider?.provider;
+      if (!provider) return;
+      const parsed = value === 'auto' ? undefined : Number(value);
+      const nextTokens =
+        parsed !== undefined && Number.isFinite(parsed) && parsed > 0
+          ? Math.round(parsed)
+          : undefined;
+      if (isDefaultContextRow(modelId)) {
+        updateProvider(provider.id, { contextWindowTokens: nextTokens });
+        return;
+      }
+      const key = modelId.trim();
+      if (!key) return;
+      const nextMap: Record<string, number> = {
+        ...(provider.modelContextWindows ?? {}),
+      };
+      if (nextTokens === undefined) {
+        delete nextMap[key];
+      } else {
+        nextMap[key] = nextTokens;
+      }
+      updateProvider(provider.id, {
+        modelContextWindows: Object.keys(nextMap).length > 0 ? nextMap : undefined,
+      });
+    },
+    [selectedDefaultProvider],
+  );
 
   // Fast 模式默认开关：与 AIDock 输入框模型下拉的 fast 判定同源，写回全局
-  // 默认选择的 fastModeModels。新会话经 workflowDefaultGatewaySelection 继承；
-  // 已在进行的会话保留各自的选择，不受影响。模型不支持时不显示开关。
-  const fastUi = useMemo(() => {
-    const provider = selectedDefaultProvider?.provider;
-    const model =
-      runSelection.modelOverride ??
-      (provider
-        ? providerDisplayModel(runSelection.modelClass, provider)
-        : runSelection.modelClass);
-    const transport =
-      provider?.transport === 'direct'
-        ? provider.kind === 'anthropic'
-          ? 'anthropic'
-          : 'openai-compatible'
-        : 'cli';
-    const source = {
-      adapter: selectedAdapter,
-      transport,
-      model,
-      fastModeModels: runSelection.fastModeModels,
-    };
-    return {
-      model,
-      supported: fastModeWire(source) !== null,
-      on: fastModeIsOn(runSelection.fastModeModels, model),
-    };
-  }, [
-    selectedAdapter,
-    selectedDefaultProvider,
-    runSelection.modelOverride,
-    runSelection.modelClass,
-    runSelection.fastModeModels,
-  ]);
-  const onFastChange = (on: boolean) => {
-    applyDefaultRunSelection({
-      ...runSelection,
-      fastModeModels: toggleFastModeModel(
-        runSelection.fastModeModels,
-        fastUi.model,
-        on,
-      ),
-    });
-  };
+  // 默认选择的 fastModeModels。不支持 Fast 的模型不显示开关。
+  const fastModeSourceFor = useCallback(
+    (modelId: string) => {
+      const provider = selectedDefaultProvider?.provider;
+      const raw = modelFromOptionId(modelId);
+      const model =
+        modelId === modelValue
+          ? runSelection.modelOverride ??
+            (provider
+              ? providerDisplayModel(runSelection.modelClass, provider)
+              : runSelection.modelClass)
+          : !raw && provider
+            ? providerDisplayModel('default', provider)
+            : raw || 'default';
+      const transport =
+        provider?.transport === 'direct'
+          ? provider.kind === 'anthropic'
+            ? 'anthropic'
+            : 'openai-compatible'
+          : 'cli';
+      return {
+        adapter: selectedAdapter,
+        transport,
+        model,
+        fastModeModels: runSelection.fastModeModels,
+      };
+    },
+    [
+      modelValue,
+      runSelection.modelOverride,
+      runSelection.modelClass,
+      runSelection.fastModeModels,
+      selectedAdapter,
+      selectedDefaultProvider,
+    ],
+  );
+  const onFastToggle = useCallback(
+    (modelId: string, on: boolean) => {
+      const resolvedModel = fastModeSourceFor(modelId).model || modelId;
+      applyDefaultRunSelection({
+        ...runSelection,
+        fastModeModels: toggleFastModeModel(
+          runSelection.fastModeModels,
+          resolvedModel,
+          on,
+        ),
+      });
+    },
+    [fastModeSourceFor, runSelection],
+  );
 
   return (
     <div className="rounded-lg border border-border bg-bg-alt p-4">
@@ -3141,74 +3281,87 @@ function GlobalRunControls({
           </p>
         </div>
       </div>
-      <div className="grid w-full min-w-0 gap-3 md:grid-cols-4">
+      <div className="grid w-full min-w-0 gap-3 md:grid-cols-2">
         <label className="block min-w-0 space-y-1.5">
           <span className="text-[11px] font-semibold text-fg-dim">
             {t(locale, 'dock.channelTitle')}
           </span>
-          <SelectControl
+          <Select
+            title={t(locale, 'dock.channelTitle')}
             value={channelValue}
             options={channelOptions}
             onChange={onChannelChange}
-            icon={<Sparkles size={15} strokeWidth={2.1} />}
+            icon={<Sparkles size={14} strokeWidth={2.1} />}
+            showSelectedHint={false}
+            collapsibleGroups
+            collapsedGroupsKey="ugs_collapsed_channel_groups_v1"
+            triggerClassName="w-full justify-between px-3 py-2 text-left"
           />
         </label>
         <label className="block min-w-0 space-y-1.5">
           <span className="text-[11px] font-semibold text-fg-dim">
             {t(locale, 'dock.modelVersionTitle')}
           </span>
-          <SelectControl
+          <Select
+            title={t(locale, 'dock.modelVersionTitle')}
             value={modelValue}
             options={modelOptions}
             onChange={onModelChange}
             icon={
               <RefreshCw
-                size={15}
+                size={14}
                 strokeWidth={2.1}
                 className={loadingModels ? 'animate-spin' : undefined}
               />
             }
+            showSelectedHint={false}
+            triggerClassName="w-full justify-between px-3 py-2 text-left"
+            getSubOptions={getModelThinkingOptions}
+            subValue={thinkingValue}
+            subTitle={t(locale, 'dock.thinkingTitle')}
+            onSubChange={onModelChange}
+            getContextSubOptions={
+              selectedDefaultProvider ? getModelContextOptions : undefined
+            }
+            getContextSubValue={
+              selectedDefaultProvider ? getModelContextValue : undefined
+            }
+            getContextSubLabel={
+              selectedDefaultProvider ? getModelContextLabel : undefined
+            }
+            contextSubTitle={
+              selectedDefaultProvider
+                ? t(locale, 'settings.models.contextWindow')
+                : undefined
+            }
+            onContextSubChange={
+              selectedDefaultProvider ? onModelContextChange : undefined
+            }
+            supportsFast={(id) => fastModeWire(fastModeSourceFor(id)) !== null}
+            fastOn={(id) =>
+              fastModeIsOn(
+                runSelection.fastModeModels,
+                fastModeSourceFor(id).model,
+              )
+            }
+            onFastToggle={onFastToggle}
+            triggerFast={
+              fastModeWire(fastModeSourceFor(modelValue)) !== null &&
+              fastModeIsOn(
+                runSelection.fastModeModels,
+                fastModeSourceFor(modelValue).model,
+              )
+            }
+            triggerSuffix={
+              thinkingUi.options.length > 0
+                ? thinkingValue === THINKING_LEVEL_DEFAULT_ID
+                  ? t(locale, 'dock.thinkingDefault')
+                  : thinkingUi.options.find(
+                      (option) => option.id === thinkingValue,
+                    )?.label
+                : undefined
+            }
           />
-        </label>
-        <label className="block min-w-0 space-y-1.5">
-          <span className="text-[11px] font-semibold text-fg-dim">
-            {t(locale, 'dock.thinkingTitle')}
-          </span>
-          {thinkingUi.options.length > 0 ? (
-            <SelectControl
-              value={thinkingValue}
-              options={[
-                {
-                  id: THINKING_LEVEL_DEFAULT_ID,
-                  label: t(locale, 'dock.thinkingDefault'),
-                  hint: thinkingUi.defaultHint,
-                },
-                ...thinkingUi.options,
-              ]}
-              onChange={onThinkingChange}
-            />
-          ) : (
-            <div className="rounded-md border border-border bg-bg px-3 py-2 text-xs text-fg-faint">
-              {t(locale, 'dock.thinkingDefaultCli')}
-            </div>
-          )}
-        </label>
-        <label className="block min-w-0 space-y-1.5">
-          <span className="text-[11px] font-semibold text-fg-dim">
-            {t(locale, 'dock.fastTitle')}
-          </span>
-          {fastUi.supported ? (
-            <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-bg px-3 py-[7px]">
-              <span className="min-w-0 truncate text-[11px] text-fg-faint">
-                {t(locale, 'dock.fastDefaultHint')}
-              </span>
-              <SwitchControl checked={fastUi.on} onChange={onFastChange} />
-            </div>
-          ) : (
-            <div className="rounded-md border border-border bg-bg px-3 py-2 text-xs text-fg-faint">
-              {t(locale, 'dock.fastUnsupported')}
-            </div>
-          )}
         </label>
       </div>
       <div className="mt-4 flex flex-col gap-3 border-t border-border-soft pt-4 sm:flex-row sm:items-center sm:justify-between">
@@ -5083,6 +5236,54 @@ function ProviderEditor({
               {t(locale, 'settings.models.modelMetadataHelp')}
             </p>
             <div className="block space-y-1 sm:col-span-2">
+              <label
+                htmlFor="provider-context-window"
+                className="text-[11px] font-medium text-fg-dim"
+              >
+                {t(locale, 'settings.models.contextWindow')}
+              </label>
+              <select
+                id="provider-context-window"
+                value={
+                  editor.draft.contextWindowTokens
+                    ? String(editor.draft.contextWindowTokens)
+                    : ''
+                }
+                onChange={(event) => {
+                  const raw = event.target.value;
+                  const parsed = raw ? Number(raw) : NaN;
+                  patchDraft({
+                    contextWindowTokens:
+                      Number.isFinite(parsed) && parsed > 0
+                        ? Math.round(parsed)
+                        : undefined,
+                  });
+                }}
+                className="w-full rounded border border-border bg-bg px-2 py-1.5 text-xs text-fg outline-none transition-colors focus:border-accent"
+              >
+                <option value="">
+                  {t(locale, 'settings.models.contextWindowAuto')}
+                </option>
+                {PROVIDER_CONTEXT_WINDOW_OPTIONS.map((option) => (
+                  <option key={option.value} value={String(option.value)}>
+                    {option.label}
+                  </option>
+                ))}
+                {editor.draft.contextWindowTokens &&
+                  !PROVIDER_CONTEXT_WINDOW_OPTIONS.some(
+                    (option) =>
+                      option.value === editor.draft.contextWindowTokens,
+                  ) && (
+                    <option value={String(editor.draft.contextWindowTokens)}>
+                      {editor.draft.contextWindowTokens.toLocaleString()}
+                    </option>
+                  )}
+              </select>
+              <p className="text-[11px] leading-relaxed text-fg-faint">
+                {t(locale, 'settings.models.contextWindowHelp')}
+              </p>
+            </div>
+            <div className="block space-y-1 sm:col-span-2">
               <div className="flex items-center justify-between gap-3">
                 <label
                   htmlFor="provider-api-key"
@@ -5177,6 +5378,7 @@ function providerDraft(provider: ProviderDraft): ProviderDraft {
     transport: provider.transport,
     model: provider.model ?? '',
     models: uniqueStringOptions(provider.models ?? []),
+    contextWindowTokens: provider.contextWindowTokens,
   };
 }
 
@@ -5196,6 +5398,9 @@ function trimProviderDraft(draft: ProviderDraft): ProviderDraft {
     transport,
     ...(model ? { model } : {}),
     ...(models.length > 0 ? { models } : {}),
+    ...(draft.contextWindowTokens && draft.contextWindowTokens > 0
+      ? { contextWindowTokens: Math.round(draft.contextWindowTokens) }
+      : {}),
   };
 }
 

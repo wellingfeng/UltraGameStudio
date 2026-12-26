@@ -3831,10 +3831,15 @@ async function createNewChatSession(
       topicOrigin: options.topicOrigin,
     });
     // 项目级编程渠道：新建会话优先 pin 项目设置的渠道/模型，高于全局默认。
-    const projectSelection = projectCodingGatewaySelectionFromMetadata(
-      state.workspaces.find((item) => item.id === state.activeWorkspaceId)
-        ?.metadata,
+    const activeWorkspace = state.workspaces.find(
+      (item) => item.id === state.activeWorkspaceId,
     );
+    const projectSelection = projectCodingGatewaySelectionFromMetadata(
+      activeWorkspace?.metadata,
+    );
+    const projectWorkflow = projectSelection
+      ? withSessionGatewayDefaults(workflow, projectSelection)
+      : workflow;
     useStore.setState((s) => {
       const sessionKey = {
         workspaceId: s.activeWorkspaceId ?? null,
@@ -3843,7 +3848,7 @@ async function createNewChatSession(
       const composerPatch = composerPatchForSession(
         s,
         sessionKey,
-        workflow,
+        projectWorkflow,
         defaultSessionComposer(),
         projectSelection,
       );
@@ -3899,6 +3904,9 @@ async function createNewChatSession(
   const projectSelection = projectCodingGatewaySelectionFromMetadata(
     workspace?.metadata,
   );
+  const projectWorkflow = projectSelection
+    ? withSessionGatewayDefaults(nextWorkflow, projectSelection)
+    : nextWorkflow;
   // Publish the persistence barrier before the optimistic session is visible.
   // Skill bindings must never race the first history record into existence.
   const persistenceKey = runKey(workspaceId, sessionId);
@@ -3921,7 +3929,7 @@ async function createNewChatSession(
     const composerPatch = composerPatchForSession(
       s,
       sessionKey,
-      nextWorkflow,
+      projectWorkflow,
       fallbackComposer,
       projectSelection,
     );
@@ -5792,6 +5800,7 @@ function seedPromptGroups(): PromptGroup[] {
   return merged;
 }
 const seedPromptGroupsValue = seedPromptGroups();
+let voiceTranscriptPersistChain: Promise<void> = Promise.resolve();
 
 export const useStore = create<StoreState>((set, get) => ({
   ...createWorkflowEditorSlice(
@@ -6306,6 +6315,69 @@ export const useStore = create<StoreState>((set, get) => ({
     });
     void persistMessage(msg);
     return msg.id;
+  },
+
+  appendVoiceTranscriptTurn: async ({ workspaceId, sessionId, userText, assistantText, routeLabel }) => {
+    const state = useStore.getState();
+    const wsId = workspaceId || state.activeWorkspaceId;
+    const sid = sessionId || state.activeSessionId;
+    if (!wsId || !sid) return;
+    const baseTime = Date.now();
+    const created: Message[] = [];
+    const cleanUser = userText.trim();
+    const cleanAssistant = assistantText.trim();
+    if (cleanUser) {
+      created.push({
+        id: shortId('m'),
+        role: 'user',
+        text: cleanUser,
+        createdAt: baseTime,
+        completedAt: baseTime,
+        ...(routeLabel ? { routeLabel } : {}),
+      });
+    }
+    if (cleanAssistant) {
+      created.push({
+        id: shortId('m'),
+        role: 'assistant',
+        text: cleanAssistant,
+        createdAt: baseTime + (cleanUser ? 1 : 0),
+        completedAt: baseTime + (cleanUser ? 1 : 0),
+        ...(routeLabel ? { routeLabel } : {}),
+      });
+    }
+    if (created.length === 0) return;
+    const previousWrite = voiceTranscriptPersistChain;
+    let releaseWrite!: () => void;
+    voiceTranscriptPersistChain = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    await previousWrite.catch(() => undefined);
+    try {
+      await pendingSessionCreations.get(runKey(wsId, sid))?.catch(() => undefined);
+      const existing = await historyStore.getSession(wsId, sid).catch(() => null);
+      if (!existing) {
+        await historyStore
+          .createSession({ workspaceId: wsId, id: sid, isWorkflow: false, messages: [] })
+          .catch(() => undefined);
+      }
+      for (const msg of created) {
+        await historyStore.appendMessage(wsId, sid, msg);
+      }
+    } finally {
+      releaseWrite();
+    }
+    const ids = new Set(created.map((m) => m.id));
+    useStore.setState((current) =>
+      current.activeWorkspaceId === wsId && current.activeSessionId === sid
+        ? {
+            messages: [
+              ...current.messages.filter((m) => !ids.has(m.id)),
+              ...created,
+            ],
+          }
+        : current,
+    );
   },
 
   deleteMessage: (messageId) => {
@@ -7079,10 +7151,10 @@ ${previousReply.slice(0, 4000)}
         opts.permission,
       ).catch(() => false);
       // Always record the steer surface for the running turn. Only `native`
-      // adapters (codex/claude/zcode — the ones with a real in-turn channel,
-      // per the Rust `ai_cli_steer_channel`) surface the ⚡ 插话 action; for the
-      // rest it stays hidden and the queued message simply keeps its place in
-      // the FIFO — see trySteerQueuedCliTurn.
+      // channels (codex/claude/zcode in-turn steer, gemini/agy queued turn in
+      // the same process — per the Rust `ai_cli_steer_channel`) surface the ⚡
+      // 插话 action; for the rest it stays hidden and the queued message simply
+      // keeps its place in the FIFO — see trySteerQueuedCliTurn.
       ch.liveSteer = {
         adapter: cli.adapter,
         runId,
@@ -9294,11 +9366,11 @@ function steerableQueuedChatMessageIds(): string[] {
         return false;
       }
       const running = runningSteerEntryForQueued(entry);
-      // Only expose the lightning action when the running CLI exposes a real
-      // in-turn steer channel (codex/claude/zcode). Non-native adapters fall
-      // back to a confirm-only path inside trySteerQueuedCliTurn, which makes
-      // the button feel like a no-op — hide it instead. See issue "GPT 插话
-      // 点击无效".
+      // Only expose the lightning action when the running CLI exposes a native
+      // steer channel (codex/claude/zcode in-turn, gemini/agy same-process next
+      // turn). Non-native adapters fall back to a confirm-only path inside
+      // trySteerQueuedCliTurn, which makes the button feel like a no-op — hide
+      // it instead. See issue "GPT 插话点击无效".
       return running?.channel.liveSteer?.native === true;
     })
     .map((entry) => entry.messageId);
@@ -9379,8 +9451,8 @@ async function trySteerQueuedCliTurn(entry: ChatTurnQueueEntry): Promise<boolean
     ?.text.trim();
   if (!text) return false;
 
-  // Non-native adapters (gemini, kimi, grok, dsh, …) have no in-turn steer
-  // channel. Confirm the message instead: drop its "pending" badge so it reads
+  // Non-native adapters (kimi, grok, dsh, …) have no native steer channel.
+  // Confirm the message instead: drop its "pending" badge so it reads
   // as sent in the stream (the text already lives in the shared `messages`
   // list — the badge is only an overlay), then let the FIFO fire it right
   // after the current turn drains. The full-history replay carries the
@@ -9524,7 +9596,7 @@ function enqueueChatTurn(
   return next;
 }
 
-/** Edited prompts reuse native in-turn steering; other transports keep FIFO. */
+/** Edited prompts reuse native steer channels; other transports keep FIFO. */
 function autoSteerChatRevisions(sessionKey: string): void {
   for (const entry of chatTurnQueueEntries.values()) {
     if (entry.sessionKey !== sessionKey || entry.started || entry.cancelled || entry.steering) continue;
@@ -9533,6 +9605,24 @@ function autoSteerChatRevisions(sessionKey: string): void {
       void trySteerQueuedCliTurn(entry);
     }
   }
+}
+
+export type ChatSteerBehavior = 'in-turn' | 'after-turn' | 'queue' | 'idle';
+
+/**
+ * How editing the latest input behaves for `sessionKey` right now. Gemini's
+ * native channel is `agy` stream-json: the steer text is written to the live
+ * process stdin and runs as the next turn of the SAME conversation after the
+ * current turn drains (`after-turn`), rather than merging mid-turn.
+ */
+export function runningChatSteerBehavior(sessionKey: string): ChatSteerBehavior {
+  const running = [...chatTurnQueueEntries.values()].find(
+    (entry) => entry.sessionKey === sessionKey && entry.started && !entry.cancelled,
+  );
+  if (!running) return 'idle';
+  const steer = running.channel.liveSteer;
+  if (!steer?.accepting || !steer.native) return 'queue';
+  return steer.adapter === 'gemini' ? 'after-turn' : 'in-turn';
 }
 
 function clearPendingChatTurns(sessionKey: string): void {

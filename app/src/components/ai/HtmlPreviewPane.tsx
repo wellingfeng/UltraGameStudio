@@ -4,12 +4,14 @@ import { Code2, FileWarning, Globe2, Loader2, RotateCw } from 'lucide-react';
 import { openExternal, type LocalFilePreview } from '@/lib/tauri';
 import { embedLocalHtmlResources, resolveHtmlAssetUrl, rewriteLocalAssetsInHtml } from './lib/localHtmlAssets';
 import { themePreviewHtml, usePreviewTheme } from './lib/previewTheme';
-import PreviewZoomControls from './PreviewZoomControls';
+import PreviewZoomControls, { PREVIEW_FLOATING_BAR_CLASS } from './PreviewZoomControls';
 import { useCtrlWheelZoom, usePreviewZoom, withPreviewInteractions } from './lib/previewZoom';
+import { attachAutoHideScroll } from '@/hooks/useAutoHideScroll';
+import { cn } from '@/lib/cn';
 
 type HtmlState = { html: string; source: string } | { error: string } | null;
 
-export default function HtmlPreviewPane({ file, openLinksExternally }: { file: LocalFilePreview; openLinksExternally?: boolean }) {
+export default function HtmlPreviewPane({ file, openLinksExternally, floatingControls = false }: { file: LocalFilePreview; openLinksExternally?: boolean; floatingControls?: boolean }) {
   const theme = usePreviewTheme();
   const [state, setState] = useState<HtmlState>(null);
   const [mode, setMode] = useState<'preview' | 'source'>('preview');
@@ -18,6 +20,10 @@ export default function HtmlPreviewPane({ file, openLinksExternally }: { file: L
   const sourceRef = useRef<HTMLPreElement>(null);
   const externalLinkToken = useMemo(() => openLinksExternally ? crypto.getRandomValues(new Uint32Array(4)).join('-') : undefined, [openLinksExternally]);
   useCtrlWheelZoom(sourceRef, zoom, setZoom, `${mode}:${state && 'html' in state ? 'ready' : 'loading'}`);
+  useEffect(() => {
+    const element = sourceRef.current;
+    if (element && mode === 'source') return attachAutoHideScroll(element, 700, 20, 'both');
+  }, [mode, state]);
   useEffect(() => setMode('preview'), [file.path]);
   useEffect(() => {
     if (!externalLinkToken) return;
@@ -82,7 +88,27 @@ export default function HtmlPreviewPane({ file, openLinksExternally }: { file: L
   const srcDoc = useMemo(() => state && 'html' in state
     ? withPreviewInteractions(themePreviewHtml(state.html, theme), { externalLinkToken })
     : '', [state, theme, externalLinkToken]);
-  return <div className="flex min-h-0 flex-1 flex-col">
+  return <div className="relative flex min-h-0 flex-1 flex-col">
+    {floatingControls ? (
+      <div role="toolbar" aria-label="HTML 预览工具" data-preview-floating-zoom="true" className={cn(PREVIEW_FLOATING_BAR_CLASS, 'gap-1 px-2')}>
+        <button type="button" aria-label="显示 HTML 预览" aria-pressed={mode === 'preview'}
+          onClick={() => setMode('preview')}
+          className={cn('flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] transition-colors', mode === 'preview' ? 'bg-white/20 text-white' : 'text-white/75 hover:bg-white/10')}>
+          <Globe2 size={12} />预览
+        </button>
+        <button type="button" aria-label="查看 HTML 源码" aria-pressed={mode === 'source'}
+          onClick={() => setMode('source')}
+          className={cn('flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] transition-colors', mode === 'source' ? 'bg-white/20 text-white' : 'text-white/75 hover:bg-white/10')}>
+          <Code2 size={12} />源码
+        </button>
+        <PreviewZoomControls zoom={zoom} onZoom={setZoom} floating />
+        <button type="button" aria-label="刷新 HTML 预览" title="重新读取文件" disabled={!state}
+          onClick={() => setRevision(value => value + 1)}
+          className="flex h-6 w-6 items-center justify-center rounded-full text-white/80 hover:bg-white/15 disabled:opacity-40">
+          <RotateCw size={12} />
+        </button>
+      </div>
+    ) : (
     <div role="toolbar" aria-label="HTML 预览工具" className="flex shrink-0 items-center gap-1 border-b border-border-soft bg-panel px-3 py-1.5">
       <button type="button" aria-label="显示 HTML 预览" aria-pressed={mode === 'preview'}
         onClick={() => setMode('preview')}
@@ -101,6 +127,7 @@ export default function HtmlPreviewPane({ file, openLinksExternally }: { file: L
         <RotateCw size={13} />
       </button>
     </div>
+    )}
     {!state ? <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-fg-dim"><Loader2 size={16} className="animate-spin" />读取中</div>
       : 'error' in state ? <div className="flex min-h-0 flex-1 items-center justify-center gap-2 p-6 text-sm text-status-error"><FileWarning size={16} />无法预览：{state.error}</div>
       : <>

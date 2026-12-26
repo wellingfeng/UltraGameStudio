@@ -5,6 +5,9 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+#[path = "temporary_chat_vcs.rs"]
+mod vcs;
+
 const LIST: &str = "list_project_files";
 const SEARCH: &str = "search_project";
 const READ: &str = "read_project_file";
@@ -14,6 +17,7 @@ const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub(super) struct Project {
     root: PathBuf,
     engine: Option<PathBuf>,
+    extras: Vec<PathBuf>,
 }
 
 impl Project {
@@ -25,7 +29,41 @@ impl Project {
                 .and_then(|project| crate::project_run::source_engine(&root, &project))
                 .and_then(|path| path.canonicalize().ok())
         };
-        Self { root, engine }
+        Self { root, engine, extras: Vec::new() }
+    }
+
+    /// 授权随手聊额外访问的文件或目录（例如拖进输入框的外部文件）。
+    /// 只接受真实存在的绝对路径；项目根和关联引擎已覆盖的路径不重复登记。
+    pub(super) fn with_extra_paths(mut self, paths: &[String]) -> Self {
+        let mut extras = Vec::new();
+        for raw in paths {
+            let trimmed = raw.trim().trim_matches('"');
+            if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\0') {
+                continue;
+            }
+            let path = Path::new(trimmed);
+            if !path.is_absolute() {
+                continue;
+            }
+            let Ok(canonical) = path.canonicalize() else { continue };
+            if canonical == self.root || canonical.starts_with(&self.root) {
+                continue;
+            }
+            if self.engine.as_deref().is_some_and(|engine| canonical == engine || canonical.starts_with(engine)) {
+                continue;
+            }
+            if !canonical.is_dir() && !canonical.is_file() {
+                continue;
+            }
+            if !extras.iter().any(|existing| existing == &canonical) {
+                extras.push(canonical);
+            }
+            if extras.len() >= 64 {
+                break;
+            }
+        }
+        self.extras = extras;
+        self
     }
 
     pub(super) fn root(&self) -> &Path {
@@ -40,25 +78,53 @@ impl Project {
         self.engine.as_deref()
     }
 
+    pub(super) fn extra_dirs(&self) -> Vec<PathBuf> {
+        self.extras
+            .iter()
+            .map(|path| {
+                if path.is_dir() {
+                    path.clone()
+                } else {
+                    path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone())
+                }
+            })
+            .collect()
+    }
+
+    fn strip_root(path: &Path, root: &Path) -> Option<PathBuf> {
+        let display = crate::project_path_display(root);
+        let mut components = path.components();
+        let matched = Path::new(&display).components().all(|base| {
+            components.next().is_some_and(|component| {
+                if cfg!(windows) {
+                    component.as_os_str().eq_ignore_ascii_case(base.as_os_str())
+                } else {
+                    component == base
+                }
+            })
+        });
+        matched.then(|| components.as_path().to_path_buf())
+    }
+
     fn resolve(&self, input: &str) -> Result<(&Path, PathBuf), String> {
         let input = crate::project_path_display(Path::new(input)).replace('\\', "/");
         let path = Path::new(&input);
         if path.is_absolute() {
             for root in self.engine.iter().chain(std::iter::once(&self.root)) {
-                let display = crate::project_path_display(root);
-                let mut components = path.components();
-                if Path::new(&display).components().all(|base| {
-                    components.next().is_some_and(|component| {
-                        if cfg!(windows) {
-                            component.as_os_str().eq_ignore_ascii_case(base.as_os_str())
-                        } else {
-                            component == base
-                        }
-                    })
-                }) {
-                    return resolve(root, &components.as_path().to_string_lossy())
+                if let Some(relative) = Self::strip_root(path, root) {
+                    return resolve(root, &relative.to_string_lossy())
                         .map(|path| (root.as_path(), path));
                 }
+            }
+            for extra in &self.extras {
+                let Some(relative) = Self::strip_root(path, extra) else { continue };
+                if extra.is_file() {
+                    if relative.as_os_str().is_empty() {
+                        return Ok((extra.as_path(), extra.clone()));
+                    }
+                    continue;
+                }
+                return resolve(extra, &relative.to_string_lossy()).map(|path| (extra.as_path(), path));
             }
             return Err("该路径超出项目读取范围".into());
         }
@@ -74,6 +140,9 @@ impl Project {
     }
 
     fn marker(&self, root: &Path, path: &Path) -> String {
+        if root != self.root && self.engine.as_deref() != Some(root) {
+            return crate::project_path_display(path);
+        }
         let relative = crate::project_relative_marker(root, path);
         if self.engine.as_deref() != Some(root) {
             relative
@@ -106,6 +175,12 @@ pub(super) fn definitions(protocol: super::ChatProtocol) -> Value {
             "按行读取项目文件，带行号。支持项目内的相对或绝对路径。",
             json!({"path":{"type":"string"}, "start_line":{"type":"integer","minimum":1}, "end_line":{"type":"integer","minimum":1}}),
             json!(["path"]),
+        ),
+        (
+            vcs::HISTORY,
+            "只读查询 Git / Perforce 版本历史：status 工作区状态、log 提交或文件修订历史、show 提交/CL详情、diff 版本对比、blame 逐行修改来源、file 历史版本文件内容。全部只读，不修改文件或仓库。",
+            vcs::properties(),
+            json!(["operation"]),
         ),
     ];
     let declarations: Vec<_> = tools.into_iter().map(|(name, description, properties, required)| {
@@ -164,7 +239,8 @@ pub(super) fn run(project: &Project, name: &str, args: Value) -> Result<Value, S
         LIST => list(project, parse(args)?),
         SEARCH => search(project, parse(args)?),
         READ => read(project, parse(args)?),
-        _ => Err("随手聊仅允许列目录、搜索项目和读取文件".into()),
+        vcs::HISTORY => vcs::run(project, args),
+        _ => Err("随手聊仅允许只读工具（列目录、搜索项目、读取文件、查询版本历史）".into()),
     }
 }
 

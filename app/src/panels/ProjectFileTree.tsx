@@ -33,7 +33,7 @@ import {
   X,
 } from 'lucide-react';
 import FilePreviewDrawer from '@/components/ai/FilePreviewDrawer';
-import type { FileRef } from '@/components/ai/lib/filePath';
+import { type FileRef } from '@/components/ai/lib/filePath';
 import { hasToolSentinel } from '@/components/ai/lib/toolEvent';
 import GameTeamPanel, {
   OPEN_GAME_TEAM_DETAILS_EVENT,
@@ -843,6 +843,11 @@ export default function ProjectFileTree() {
   const [cache, setCache] = useState<WorkspaceTreeCache>({});
   const cacheRef = useRef(cache);
   const [previewRef, setPreviewRef] = useState<FileRef | null>(null);
+  const [pinnedPreviewPath, setPinnedPreviewPath] = useState<string | null>(null);
+  useEffect(() => {
+    if (!previewRef) setPinnedPreviewPath(null);
+  }, [previewRef]);
+  const previewPinned = Boolean(previewRef && pinnedPreviewPath === previewRef.path);
   const [panelLocked, setPanelLocked] = useState(() => {
     try {
       return window.localStorage.getItem('ultragamestudio.projectRightPanelLocked.v1') === 'true';
@@ -1359,6 +1364,8 @@ export default function ProjectFileTree() {
       if (!detail?.ref) return;
 
       event.preventDefault();
+      if (detail.lock) setPanelLocked(true);
+      setPinnedPreviewPath(detail.lock ? detail.ref.path : null);
       setPanelOpen(true);
       setTeamDetailsPreview(null);
       setPreviewCwd(detail.cwd || undefined);
@@ -2246,6 +2253,7 @@ export default function ProjectFileTree() {
           }
           canOpenExternally={!previewCwd || !isRemoteWorkspacePath(previewCwd)}
           variant="embedded"
+          dismissOnOutsideInteraction={!previewPinned}
           onClose={closeEmbeddedPreview}
         />
       </aside>,
@@ -2303,6 +2311,7 @@ export default function ProjectFileTree() {
             }
             canOpenExternally={!previewCwd || !isRemoteWorkspacePath(previewCwd)}
             variant="embedded"
+            dismissOnOutsideInteraction={!previewPinned}
             onClose={closeEmbeddedPreview}
           />
         ) : (

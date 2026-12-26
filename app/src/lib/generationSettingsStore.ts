@@ -63,6 +63,10 @@ const MANAGED_SETTINGS: ReadonlyArray<
   ["settings/cacheCleanup.v1.json", "ultragamestudio.cacheCleanup.v1"],
   ["settings/autosave.v1.json", "ultragamestudio.autosave.v1"],
   ["settings/knowledgeBase.v1.json", "ultragamestudio.knowledgeBase.v1"],
+  [
+    "settings/voiceCapabilities.v1.json",
+    "ultragamestudio.voiceCapabilities.v1",
+  ],
 ];
 
 // relPath -> serialized JSON. Authoritative in-memory view once `diskReady`.

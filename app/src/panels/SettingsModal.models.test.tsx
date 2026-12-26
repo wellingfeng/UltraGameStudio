@@ -334,13 +334,13 @@ describe('SettingsModal programming model selection', () => {
           : { systemDefault: true }),
       });
 
-      const thinkingTrigger = (container: HTMLElement) => {
+      const modelTrigger = (container: HTMLElement) => {
         const label = Array.from(container.querySelectorAll('label')).find(
           (item) => Array.from(item.querySelectorAll('span')).some(
-            (span) => span.textContent?.trim() === '思考深度',
+            (span) => span.textContent?.trim() === '模型版本',
           ),
         );
-        const button = label?.querySelector<HTMLButtonElement>('button');
+        const button = label?.querySelector<HTMLButtonElement>('div.relative > button');
         expect(button).toBeInstanceOf(HTMLButtonElement);
         return button!;
       };
@@ -353,11 +353,20 @@ describe('SettingsModal programming model selection', () => {
         const view = await renderSettingsModal();
         try {
           await clickButtonByText(view.container, '编程渠道');
-          await act(async () => thinkingTrigger(view.container).click());
+          await act(async () => modelTrigger(view.container).click());
+          const selectedRow = Array.from(
+            view.container.querySelectorAll<HTMLButtonElement>('button[role="option"]'),
+          ).find((button) => button.getAttribute('aria-selected') === 'true');
+          expect(selectedRow).toBeInstanceOf(HTMLButtonElement);
+          const thinkingSubTrigger = selectedRow?.parentElement?.querySelector<HTMLButtonElement>(
+            'button[title="思考深度"]',
+          );
+          expect(thinkingSubTrigger).toBeInstanceOf(HTMLButtonElement);
+          await act(async () => thinkingSubTrigger!.click());
           const option = Array.from(
-            document.querySelectorAll<HTMLButtonElement>('button[role="option"]'),
+            document.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]'),
           ).find((button) => {
-            const label = button.querySelectorAll('span')[1]?.textContent ?? '';
+            const label = button.querySelector('span > span')?.textContent ?? '';
             return level.id ? label === level.label : label.startsWith('默认');
           });
           expect(option).toBeInstanceOf(HTMLButtonElement);
@@ -370,7 +379,7 @@ describe('SettingsModal programming model selection', () => {
         const reopened = await renderSettingsModal();
         try {
           await clickButtonByText(reopened.container, '编程渠道');
-          expect(thinkingTrigger(reopened.container).textContent).toContain(level.label);
+          expect(modelTrigger(reopened.container).textContent).toContain(level.label);
           expect(getActiveGatewaySelection().thinkingLevel).toBe(level.id);
         } finally {
           await reopened.cleanup();

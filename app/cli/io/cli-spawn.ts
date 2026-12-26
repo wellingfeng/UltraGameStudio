@@ -453,6 +453,26 @@ function claudeCliSupportsBare(binary: string): boolean {
   return supported;
 }
 
+const claudeEffortSupportCache = new Map<string, boolean>();
+
+function claudeCliSupportsEffort(binary: string): boolean {
+  const cached = claudeEffortSupportCache.get(binary);
+  if (cached != null) return cached;
+  const launch = resolveLaunch(binary, ['--help']);
+  const result = spawnSync(launch.command, launch.args, {
+    encoding: 'utf8',
+    env: { ...process.env, DISABLE_AUTOUPDATER: '1' },
+    input: '',
+    timeout: 5000,
+    windowsHide: true,
+    windowsVerbatimArguments: launch.verbatim,
+  });
+  const helpText = `${String(result.stdout ?? '')}\n${String(result.stderr ?? '')}`;
+  const supported = helpText.includes('--effort');
+  claudeEffortSupportCache.set(binary, supported);
+  return supported;
+}
+
 /** Build the claude / codex argv (mirrors the Rust `args` assembly). */
 function buildArgs(
   opts: SpawnCliAgentOpts,
@@ -485,6 +505,10 @@ function buildArgs(
     appendCodexProjectMcpConfigArgs(args, cwd);
     if (opts.model && shouldPassModel(opts.adapter, opts.model)) {
       args.push('--model', opts.model);
+    }
+    const codexEffort = opts.env?.UGS_THINKING_LEVEL?.trim();
+    if (codexEffort && codexEffort !== 'default') {
+      args.push('-c', `model_reasoning_effort="${codexEffort}"`);
     }
     if (cwd) {
       workdir = cwd;
@@ -519,6 +543,10 @@ function buildArgs(
     }
     if (opts.model && shouldPassModel(opts.adapter, opts.model)) {
       args.push('--model', opts.model);
+    }
+    const grokEffort = opts.env?.UGS_THINKING_LEVEL?.trim();
+    if (grokEffort && ['low', 'medium', 'high', 'xhigh'].includes(grokEffort)) {
+      args.push('--reasoning-effort', grokEffort);
     }
     if (permission === 'readonly') {
       args.push('--permission-mode', 'plan');
@@ -575,6 +603,15 @@ function buildArgs(
     }
     if (opts.model && shouldPassModel(opts.adapter, opts.model)) {
       args.push('--model', opts.model);
+    }
+    const claudeEffort = opts.env?.UGS_THINKING_LEVEL?.trim();
+    if (
+      protocol === 'claude' &&
+      claudeEffort &&
+      ['low', 'medium', 'high', 'xhigh', 'max'].includes(claudeEffort) &&
+      claudeCliSupportsEffort(binary)
+    ) {
+      args.push('--effort', claudeEffort);
     }
     if (permission === 'readonly') {
       args.push('--permission-mode', 'plan');

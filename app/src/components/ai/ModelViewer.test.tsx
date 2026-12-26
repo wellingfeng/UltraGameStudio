@@ -345,6 +345,38 @@ describe('ModelViewer', () => {
     }
   });
 
+  it('hides the fixed model header and floats controls when floatingControls is enabled', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(
+          createElement(ModelViewer, {
+            src: 'E:\\UltraGameStudio\\.ultragamestudio\\model-assets\\model.glb',
+            label: '模型',
+            fill: true,
+            floatingControls: true,
+          }),
+        );
+      });
+      await flushAsyncWork();
+
+      expect(container.querySelector('.ai-model-viewer__header')).toBeNull();
+      const floating = container.querySelector('[data-model-floating-controls]')!;
+      expect(floating).not.toBeNull();
+      expect(floating.querySelector('button[aria-label="重置视角"]')).not.toBeNull();
+      expect(floating.querySelector('a[aria-label="打开或下载"]')).not.toBeNull();
+      expect(container.querySelector('.ai-model-viewer__body')).not.toBeNull();
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+    }
+  });
+
   it('plays embedded animations from clickable preview controls', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);

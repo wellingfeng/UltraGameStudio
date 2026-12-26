@@ -60,6 +60,23 @@ function classify(line: string): Kind {
 // blocks, so they may be promoted freely.
 const CONTINUABLE: ReadonlySet<Kind> = new Set(['list', 'table', 'quote']);
 
+const MASKED_FENCE_LINE = new RegExp(`^${MARK}\\d+${MARK}$`);
+
+// GFM body rows don't need a leading `|` (or even any `|`); a table only ends at
+// a blank line or another block opener. Keeping `inTable` across such rows stops
+// the next `| … |` row from being promoted apart from its own table.
+function breaksTable(kind: Kind): boolean {
+  return kind === 'heading' || kind === 'list' || kind === 'quote' || kind === 'divider';
+}
+
+function isTableDelimiterRow(line: string): boolean {
+  const t = line.trim();
+  if (!t.includes('|')) return false;
+  const body = t.replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+  const cells = body.split('|');
+  return cells.length > 0 && cells.every((c) => /^ *:?-+:? *$/.test(c));
+}
+
 export function promoteStructureBreaks(md: string): string {
   if (!md.includes('\n')) return md;
 
@@ -73,20 +90,33 @@ export function promoteStructureBreaks(md: string): string {
 
   const lines = masked.split('\n');
   const out: string[] = [];
+  let inTable = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const curKind = classify(line);
+    const isTableHeader =
+      !breaksTable(curKind) &&
+      line.includes('|') &&
+      i + 1 < lines.length &&
+      isTableDelimiterRow(lines[i + 1]);
+    const tableContinuation =
+      (inTable || isTableHeader) &&
+      line.trim() !== '' &&
+      !breaksTable(curKind) &&
+      !MASKED_FENCE_LINE.test(line);
     if (i > 0) {
       const prev = lines[i - 1];
       const prevKind = classify(prev);
-      const curKind = classify(line);
       const isBlankGap = prev === ''; // already a blank line above
       const continuesBlock =
-        prevKind === curKind && CONTINUABLE.has(curKind);
+        (prevKind === curKind && CONTINUABLE.has(curKind)) || tableContinuation;
       if (!isBlankGap && curKind !== 'prose' && !continuesBlock) {
         out.push(''); // insert the blank line
       }
     }
     out.push(line);
+    if (tableContinuation || curKind === 'table') inTable = true;
+    else inTable = false;
   }
   let joined = out.join('\n');
 

@@ -106,6 +106,16 @@ describe('HTML theme preview', () => {
     await act(async () => window.dispatchEvent(new MessageEvent('message', { source: frame.contentWindow, data: { type: 'ugs-preview-zoom', value: 1.5 } })));
     expect(container.querySelector('output')?.textContent).toBe('150%');
   });
+
+  it('floats the toolbar over the content without a fixed bar in floating mode', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('<p>正文</p>')));
+    await act(async () => root.render(createElement(HtmlPreviewPane, { file, floatingControls: true })));
+    const toolbar = container.querySelector('[role="toolbar"]')!;
+    expect(toolbar.getAttribute('data-preview-floating-zoom')).toBe('true');
+    expect(toolbar.classList.contains('absolute')).toBe(true);
+    expect(container.querySelector('.border-b')).toBeNull();
+    expect(container.querySelector('iframe')!.srcdoc).toContain('data-ugs-preview-scrollbar');
+  });
   it('shows file loading failures instead of an empty preview', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 404 })));
     await act(async () => root.render(createElement(HtmlPreviewPane, { file })));

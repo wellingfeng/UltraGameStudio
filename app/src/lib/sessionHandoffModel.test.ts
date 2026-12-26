@@ -88,14 +88,14 @@ describe('交接模型选择', () => {
     expect(result).toMatchObject({ modelOverride: 'zai/glm-5.3', thinkingLevel: 'max' });
   });
 
-  it('Gemini 新代模型选择支持的最高思考档，旧模型不注入不支持的参数', async () => {
+  it('Gemini 模型经 agy 选择支持的最高思考档', async () => {
     mocks.providers.mockReturnValue([{ id: 'p', kind: 'gemini', apiKey: '', baseUrl: 'https://example.test', model: 'gemini-3.5-flash' }]);
     mocks.refreshProvider.mockResolvedValue({ source: 'remote', availableModels: ['gemini-3.5-flash', 'gemini-3.7-pro'] });
     const selection = { ...original, adapter: 'gemini', modelOverride: 'gemini-3.5-flash' };
     const geminiRoute = { ...route, adapter: 'gemini', model: 'gemini-3.5-flash' } as ResolvedGatewayRoute;
     expect(await resolveHandoffSelection(selection, geminiRoute, '', 'E:/project')).toMatchObject({ modelOverride: 'gemini-3.7-pro', thinkingLevel: 'high' });
-    mocks.refreshProvider.mockResolvedValue({ source: 'remote', availableModels: ['gemini-2.5-pro'] });
-    expect((await resolveHandoffSelection({ ...selection, modelOverride: 'gemini-2.5-pro' }, geminiRoute, '', 'E:/project')).thinkingLevel).toBeUndefined();
+    mocks.refreshProvider.mockResolvedValue({ source: 'remote', availableModels: ['gemini-4-neon'] });
+    expect((await resolveHandoffSelection({ ...selection, modelOverride: 'gemini-4-neon' }, geminiRoute, '', 'E:/project')).thinkingLevel).toBe('xhigh');
   });
 
   it('agy 风格档位后缀参与排序：同族同版本选中 high 而非首个 low', () => {

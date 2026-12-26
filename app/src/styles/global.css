@@ -720,6 +720,58 @@ html.ugs-style-ember {
   --diff-del-bg: color-mix(in oklab, #e0566b 14%, transparent);
 }
 
+html[data-ugs-style='wave-cyan'],
+html.ugs-style-wave-cyan {
+  color-scheme: dark;
+  --ugs-color-bg: #070b11;
+  --ugs-color-bg-alt: #0a1018;
+  --ugs-color-panel: #0e1622;
+  --ugs-color-panel-2: #152233;
+  --ugs-color-border: #26384f;
+  --ugs-color-border-soft: #1d2b3e;
+  --ugs-color-text: #d8e4f2;
+  --ugs-color-text-muted: #8b9db3;
+  --ugs-color-text-faint: #64788f;
+  --ugs-color-accent: #39d7ff;
+  --ugs-accent-contrast: #04161f;
+  --ugs-color-accent-2: #b388ff;
+  --ugs-color-accent-3: #fbbf24;
+  --ugs-color-accent-4: #ff6b9d;
+  --ugs-status-ai-edit: #39d7ff;
+  --ugs-status-ai-edit-contrast: #04161f;
+  --ugs-status-running: #fbbf24;
+  --ugs-status-running-contrast: #231800;
+  --ugs-status-success: #4ade80;
+  --ugs-status-success-contrast: #052010;
+  --ugs-status-error: #ff5c6c;
+  --ugs-status-error-contrast: #2b070c;
+  --ugs-status-draft: #b388ff;
+  --ugs-status-draft-contrast: #170a2e;
+  --ugs-status-interrupted: #8b9db3;
+  --ugs-status-interrupted-contrast: #0a1018;
+  --node-glass: var(--panel);
+  --node-glass-solid: var(--panel);
+  --node-border: var(--border-soft);
+  --node-highlight: rgba(255, 255, 255, 0.03);
+  --node-tint: rgba(57, 215, 255, 0.025);
+  --node-blur: 0;
+  --header-fg: #e8f6ff;
+  --hl-comment: #5f7b93;
+  --hl-keyword: #7cd5ff;
+  --hl-string: #a8e6a1;
+  --hl-number: #f6a96b;
+  --hl-func: #d8b8ff;
+  --hl-type: #ffc857;
+  --hl-attr: #8be9b0;
+  --hl-deletion: #ff5c6c;
+  --hl-addition: #4ade80;
+  --code-bg: #060a10;
+  --code-header-bg: #0c1724;
+  --code-border: #182739;
+  --diff-add-bg: color-mix(in oklab, #4ade80 14%, transparent);
+  --diff-del-bg: color-mix(in oklab, #ff5c6c 14%, transparent);
+}
+
 html[data-ugs-style='campbell'],
 html.ugs-style-campbell {
   color-scheme: dark;
@@ -1006,22 +1058,34 @@ pre,
 .ugs-autohide-scroll {
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
-  transition: scrollbar-color 0.3s ease;
+  transition: scrollbar-color 0.25s ease;
+}
+.ugs-autohide-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.ugs-autohide-scroll::-webkit-scrollbar-track,
+.ugs-autohide-scroll::-webkit-scrollbar-corner {
+  background: transparent;
 }
 .ugs-autohide-scroll::-webkit-scrollbar-thumb {
-  background: transparent;
-  transition: background 0.3s ease;
+  background-color: transparent;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  border-radius: 999px;
+  transition: background-color 0.25s ease;
 }
 .ugs-autohide-scroll.is-edge,
 .ugs-autohide-scroll.is-scrolling {
-  scrollbar-color: var(--border) transparent;
+  scrollbar-color: rgba(148, 163, 184, 0.45) transparent;
 }
 .ugs-autohide-scroll.is-edge::-webkit-scrollbar-thumb,
 .ugs-autohide-scroll.is-scrolling::-webkit-scrollbar-thumb {
-  background: var(--border);
+  background-color: rgba(148, 163, 184, 0.45);
 }
-.ugs-autohide-scroll.is-edge::-webkit-scrollbar-thumb:hover {
-  background: var(--fg-faint);
+.ugs-autohide-scroll.is-edge::-webkit-scrollbar-thumb:hover,
+.ugs-autohide-scroll.is-scrolling::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(148, 163, 184, 0.7);
 }
 
 .ugs-ai-input,
@@ -2185,9 +2249,9 @@ html.ugs-stream-scheme-solarized-dark {
   display: block;
   min-height: 18rem;
   background:
-    linear-gradient(color-mix(in oklab, var(--stream-surface-border) 32%, transparent) 1px, transparent 1px),
-    linear-gradient(90deg, color-mix(in oklab, var(--stream-surface-border) 32%, transparent) 1px, transparent 1px),
-    linear-gradient(180deg, color-mix(in oklab, var(--bg) 88%, #0f172a 12%), var(--stream-surface-bg));
+    linear-gradient(color-mix(in oklab, var(--stream-surface-border, var(--border-soft, #2a2a2a)) 32%, transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in oklab, var(--stream-surface-border, var(--border-soft, #2a2a2a)) 32%, transparent) 1px, transparent 1px),
+    linear-gradient(180deg, color-mix(in oklab, var(--bg, #0f172a) 88%, #0f172a 12%), var(--stream-surface-bg, #0b0f19));
   background-size: 24px 24px, 24px 24px, 100% 100%;
 }
 .ai-model-viewer__viewport {
@@ -2206,6 +2270,31 @@ html.ugs-stream-scheme-solarized-dark {
   width: 100%;
   height: 100%;
   outline: none;
+}
+.ai-model-viewer--fill {
+  display: flex;
+  flex-direction: column;
+  border: 0;
+  border-radius: 0;
+}
+.ai-model-viewer--fill .ai-model-viewer__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+.ai-model-viewer--fill .ai-model-viewer__viewport {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+}
+.ai-model-viewer--fill .ai-model-viewer__canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }
 .ai-model-viewer__status {
   position: absolute;

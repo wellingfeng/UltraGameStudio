@@ -63,6 +63,15 @@ pub(crate) struct UsageBalance {
     granted: String,
     topped_up: String,
     available: bool,
+    /// `prepaid`：Grok 预付费余额（Claude Code / Codex 等第三方模型，以及超出
+    /// 每周包含额度的用量）。缺省走 DeepSeek 的充值/赠送拆分。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    /// 本月附加用量，美元字符串（已从分换算）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spent_resets_at: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -402,9 +411,55 @@ fn grok_period_label(period_type: &str) -> (String, String) {
     }
 }
 
+/// Protobuf money `{ "val": cents }`（也接受裸数字）。1945 = $19.45。
+fn grok_cents(value: &Value) -> Option<f64> {
+    let raw = value.get("val").unwrap_or(value);
+    number_from(raw)
+}
+
+fn format_cents(cents: f64) -> String {
+    format!("{:.2}", cents / 100.0)
+}
+
+/// 预付费余额 + 本月附加用量。`prepaidBalance.val` 是余额（分）；
+/// `additionalUsageLimit.spent.val` 是本月已用附加额度（分），没有月度上限时
+/// `state` 为 `STATE_NONE`，仍然要显示已用金额。旧响应里的 `onDemandUsed`
+/// 作为 spent 的后备。
+fn grok_balance(payload: &Value) -> Option<UsageBalance> {
+    let config = payload.get("config").unwrap_or(payload);
+    let prepaid = config.get("prepaidBalance").and_then(grok_cents);
+    let additional = config.get("additionalUsageLimit");
+    let spent = additional
+        .and_then(|limit| limit.get("spent"))
+        .and_then(grok_cents)
+        .or_else(|| config.get("onDemandUsed").and_then(grok_cents));
+    if prepaid.is_none() && spent.is_none() {
+        return None;
+    }
+    let prepaid_cents = prepaid.unwrap_or(0.0);
+    let total = format_cents(prepaid_cents);
+    let resets = additional
+        .and_then(|limit| limit.get("resetsAt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    Some(UsageBalance {
+        currency: "USD".to_owned(),
+        total: total.clone(),
+        granted: "0.00".to_owned(),
+        topped_up: total,
+        available: prepaid_cents > 0.0,
+        kind: Some("prepaid".to_owned()),
+        spent: spent.map(format_cents),
+        spent_resets_at: resets,
+    })
+}
+
 /// Parse the `/v1/billing?format=credits` payload's `config`:
 /// `currentPeriod { type, start, end }`, `creditUsagePercent` (0..100 used),
 /// and `productUsage[]` as fallback when the top-level percent is missing.
+/// 预付费余额不在这里，见 `grok_balance`。
 fn grok_groups(payload: &Value) -> Vec<UsageGroup> {
     let config = payload.get("config").unwrap_or(payload);
     let used_percent = number_from(&config["creditUsagePercent"]).or_else(|| {
@@ -462,13 +517,16 @@ async fn fetch_grok_usage(client: &reqwest::Client) -> Option<ProviderUsageEntry
             .map_err(|err| http_error("查询 Grok 用量失败", err))?;
         let payload: Value = read_json(response, "Grok 用量").await?;
         let groups = grok_groups(&payload);
-        if groups.is_empty() {
+        let balance = grok_balance(&payload);
+        if groups.is_empty() && balance.is_none() {
             return Err("Grok 用量返回为空。".to_owned());
         }
-        Ok(groups)
+        Ok((groups, balance))
     };
     match probe.await {
-        Ok(groups) => Some(ok_entry(id.into(), title.into(), subtitle.into(), groups, None)),
+        Ok((groups, balance)) => {
+            Some(ok_entry(id.into(), title.into(), subtitle.into(), groups, balance))
+        }
         Err(err) => Some(error_entry(id, title, subtitle, err)),
     }
 }
@@ -602,6 +660,9 @@ async fn fetch_deepseek_balance(
             granted: info["granted_balance"].as_str().unwrap_or("0").to_owned(),
             topped_up: info["topped_up_balance"].as_str().unwrap_or("0").to_owned(),
             available: payload["is_available"].as_bool().unwrap_or(false),
+            kind: None,
+            spent: None,
+            spent_resets_at: None,
         })
     };
     match probe.await {
@@ -1063,7 +1124,12 @@ mod tests {
                 "creditUsagePercent": 8.0,
                 "productUsage": [{"product": "GrokBuild", "usagePercent": 8.0}],
                 "isUnifiedBillingUser": true,
-                "prepaidBalance": {"val": 1945}
+                "prepaidBalance": {"val": 1945},
+                "additionalUsageLimit": {
+                    "state": "STATE_NONE",
+                    "spent": {"val": 56},
+                    "resetsAt": "2027-01-01T00:00:00+00:00"
+                }
             }
         });
         let groups = grok_groups(&payload);
@@ -1077,6 +1143,32 @@ mod tests {
             bucket.reset_time.as_deref(),
             Some("2026-12-27T09:30:11.273+00:00")
         );
+        let balance = grok_balance(&payload).expect("prepaid balance");
+        assert_eq!(balance.kind.as_deref(), Some("prepaid"));
+        assert_eq!(balance.currency, "USD");
+        assert_eq!(balance.total, "19.45");
+        assert_eq!(balance.topped_up, "19.45");
+        assert!(balance.available);
+        assert_eq!(balance.spent.as_deref(), Some("0.56"));
+        assert_eq!(
+            balance.spent_resets_at.as_deref(),
+            Some("2027-01-01T00:00:00+00:00")
+        );
+    }
+
+    #[test]
+    fn grok_balance_accepts_ondemand_spent_and_hides_when_absent() {
+        let legacy = json!({
+            "config": {
+                "prepaidBalance": {"val": 0},
+                "onDemandUsed": {"val": 1250}
+            }
+        });
+        let balance = grok_balance(&legacy).expect("legacy prepaid");
+        assert_eq!(balance.total, "0.00");
+        assert!(!balance.available);
+        assert_eq!(balance.spent.as_deref(), Some("12.50"));
+        assert!(grok_balance(&json!({"config": {"creditUsagePercent": 1}})).is_none());
     }
 
     #[test]

@@ -112,13 +112,12 @@ export async function resolveHandoffSelection(
   if (!model) throw new Error('无法从当前渠道确定可用的交接模型，请检查该渠道的模型目录。');
   const entry = catalog.find((item) => item.id.toLowerCase() === model.toLowerCase());
   const declared = declaredLevelsFor(model, parseThinkingLevelOverrides(thinkingOverrides));
-  const geminiLevelsSupported = selection.adapter === 'gemini' && /^gemini-(?:[3-9]|\d{2,})(?:[.-]|$)/i.test(model);
   const googleAccount =
     selection.adapter === 'gemini' && provider != null && usesGeminiGoogleAccount(provider);
   const levels = declared ?? (entry?.reasoningEfforts.length ? entry.reasoningEfforts : thinkingLevelOptions({
     adapter: selection.adapter, model, baseUrl: route.baseUrl,
     googleAccount,
-    transport: selection.adapter === 'grok' || selection.adapter === 'zcode' || geminiLevelsSupported ? 'openai-compatible' : route.transport,
+    transport: route.transport,
   }).map((option) => option.id));
   const thinkingLevel = levels.filter((level) => {
     if (/^(off|none|default|disabled)$/i.test(level)) return false;

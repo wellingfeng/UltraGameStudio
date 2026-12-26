@@ -12,6 +12,7 @@ import {
   type ContextUsageTone,
 } from '@/lib/contextUsage';
 import { RUNTIME_ADAPTERS, type RuntimeAdapterId } from '@/lib/adapters';
+import { listProviders, resolveProviderContextWindow } from '@/lib/apiConfig';
 import {
   preferRicherSnapshot,
   readUsageMeterSnapshot,
@@ -319,6 +320,11 @@ export default function StatusBar() {
     usage.lastCall.contextInputTokens ?? latestMessageContext.contextInputTokens;
   const measuredContextWindowTokens =
     usage.lastCall.contextWindowTokens ?? latestMessageContext.contextWindowTokens;
+  const configuredContextWindowTokens = useMemo(() => {
+    if (!route.providerId) return undefined;
+    const provider = listProviders().find((item) => item.id === route.providerId);
+    return resolveProviderContextWindow(provider, route.model ?? composerModel);
+  }, [route.providerId, route.model, composerModel, gatewayVersion]);
   const hasMeasuredSingleStepContext = measuredContextInputTokens > 0;
   // Mirror the AI-input estimate so the status bar shows the same context
   // budget percentage the composer used to render as a circular dial.
@@ -331,7 +337,8 @@ export default function StatusBar() {
         model: route.model ?? composerModel,
         simpleChatMode,
         simpleChatMessageLimit: effectiveContextMessageLimit,
-        limitTokensOverride: measuredContextWindowTokens,
+        limitTokensOverride:
+          configuredContextWindowTokens ?? measuredContextWindowTokens,
       }),
     [
       messages,
@@ -341,6 +348,7 @@ export default function StatusBar() {
       composerModel,
       simpleChatMode,
       effectiveContextMessageLimit,
+      configuredContextWindowTokens,
       measuredContextWindowTokens,
     ],
   );

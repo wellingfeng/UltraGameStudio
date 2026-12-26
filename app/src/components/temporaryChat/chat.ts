@@ -1,5 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { loadThinkingLevelsEnabled } from '@/lib/composerStorage';
+import { authorizeDroppedPaths } from '@/lib/droppedPathAccess';
 import { t } from '@/lib/i18n';
 import { THINKING_LEVEL_DEFAULT_ID, thinkingLevelLabelKey } from '@/lib/thinkingLevels';
 import {
@@ -21,7 +22,7 @@ import { useStore } from '@/store/useStore';
 export type { ChatModel } from '@/lib/temporaryChatSettings';
 export type ChatTurn = { user: string; assistant: string; status: 'running' | 'done' | 'stopped' | 'error'; error?: string; progress?: string };
 export type ChatEvent = { type: 'delta'; text: string } | { type: 'status'; label: string } | { type: 'done' } | { type: 'error'; message: string };
-export type ChatRequest = { requestId: string; providerId: string; model: string; messages: { role: string; content: string }[]; context?: { text: string; image?: { mime: string; base64: string } }; thinking?: TemporaryChatThinking; projectRoot?: string; replyPreferences?: string };
+export type ChatRequest = { requestId: string; providerId: string; model: string; messages: { role: string; content: string }[]; context?: { text: string; image?: { mime: string; base64: string } }; thinking?: TemporaryChatThinking; projectRoot?: string; extraPaths?: string[]; replyPreferences?: string };
 export type ChatState = {
   models: ChatModel[]; selected: number; turns: ChatTurn[]; busy: boolean; status: string; error: string;
   thinkingOptions: { id: string; label: string }[][]; thinkingLevel?: string; showThinking: boolean;
@@ -33,12 +34,17 @@ export interface ChatPort {
   start(request: ChatRequest, onEvent: (event: ChatEvent) => void): Promise<void>;
   cancel(requestId: string): Promise<void>;
   projectRoot?(): string | undefined;
+  extraWorkspacePaths?(): string[];
 }
 const nativePort: ChatPort = {
   models: loadTemporaryChatModels,
   projectRoot: () => {
     const { composer, activeWorkspaceId, workspaces } = useStore.getState();
     return composer.workspace.trim() || workspaces.find(item => item.id === activeWorkspaceId)?.path?.trim();
+  },
+  extraWorkspacePaths: () => {
+    const { composer } = useStore.getState();
+    return composer.workspaceFolders.map((path) => path.trim()).filter(Boolean);
   },
   start: (request, onEvent) => {
     const channel = new Channel<ChatEvent>();
@@ -76,6 +82,7 @@ export class TemporaryChat {
     void this.refresh();
   };
   private context?: ChatContext;
+  private grantedPaths = new Set<string>();
   private referenceVersion = 0;
   private syncTimer?: ReturnType<typeof setTimeout>;
   private watchdogTimer?: ReturnType<typeof setInterval>;
@@ -220,6 +227,15 @@ export class TemporaryChat {
     } catch { /* Keep the previous snapshot. */ }
   }
   removeContext() { if (this.state.busy) return; this.source = undefined; ++this.referenceVersion; this.context = undefined; this.state.reference = undefined; this.publish(); }
+  grantPaths(paths: unknown) {
+    if (!Array.isArray(paths)) return;
+    const valid = paths
+      .map((path) => (typeof path === 'string' ? path.trim() : ''))
+      .filter((path) => path && path.length <= 4096);
+    if (!valid.length) return;
+    for (const path of valid) this.grantedPaths.add(path);
+    void authorizeDroppedPaths(valid);
+  }
   publish() { if (!this.disposed) this.changed(structuredClone(this.state)); }
   async refresh() {
     if (this.state.busy || this.loading || this.disposed) return;
@@ -278,6 +294,10 @@ export class TemporaryChat {
     const session = group.sessions.find(s => s.id === this.state.sessionId);
     if (this.disposed || group.loading || !session || group.running.has(session.id) || (this.state.reference && this.state.reference.status !== 'ready') || !model || typeof text !== 'string' || !text.trim() || text.length > 20000) return;
     const projectRoot = this.source?.cwd?.trim() || this.port.projectRoot?.();
+    const extraPaths = [...new Set([
+      ...(this.port.extraWorkspacePaths?.() ?? []),
+      ...this.grantedPaths,
+    ].map((path) => path.trim()).filter(Boolean))];
     const replyPreferences = this.settings.replyPreferences.trim();
     const snapshot = this.context;
     const live = this.source?.live ? this.source : undefined;
@@ -302,6 +322,7 @@ export class TemporaryChat {
       return this.port.start({
         requestId: active.id, providerId: model.providerId, model: model.model, messages,
         ...(context ? { context } : {}), ...(thinking ? { thinking } : {}), ...(projectRoot ? { projectRoot } : {}),
+        ...(extraPaths.length ? { extraPaths } : {}),
         ...(replyPreferences ? { replyPreferences } : {}),
       }, onEvent);
     };
@@ -375,5 +396,6 @@ export function handleChatAction(chat: TemporaryChat, data: unknown) {
     case 'scroll': if (typeof action.id === 'string' && typeof action.position === 'number') chat.setScrollPosition(action.id, action.position); break;
     case 'delete-session': if (typeof action.id === 'string') chat.deleteSession(action.id); break;
     case 'remove-context': chat.removeContext(); break;
+    case 'paths-dropped': chat.grantPaths(action.paths); break;
   }
 }

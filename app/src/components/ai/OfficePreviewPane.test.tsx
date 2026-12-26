@@ -182,4 +182,32 @@ describe('OfficePreviewPane', () => {
     expect(previewOfficeDocument).toHaveBeenCalledTimes(1);
     expect(container.querySelector('.bg-white')).toBeNull();
   });
+
+  it('floats zoom and page controls over the document and injects auto-hide scrollbar CSS in floating mode', async () => {
+    vi.mocked(previewOfficeDocument).mockResolvedValue({
+      kind: 'xlsx', pageCount: 2, truncated: false,
+      pages: [{ index: 1, html: '<p>工作表一</p>' }, { index: 2, html: '<p>工作表二</p>' }],
+    });
+    await act(async () => {
+      root.render(createElement(OfficePreviewPane, {
+        path: 'E:\\book.xlsx', streamPath: 'E:\\book.xlsx',
+        mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        fileName: 'book.xlsx', floatingControls: true,
+      }));
+    });
+    await act(async () => {});
+
+    const floating = container.querySelector('[data-preview-floating-zoom="true"]')!;
+    expect(floating).not.toBeNull();
+    expect(floating.querySelector('output[aria-label="预览缩放比例"]')).not.toBeNull();
+    expect(container.querySelector('.border-b')).toBeNull();
+    expect(container.querySelector('iframe')?.getAttribute('srcdoc')).toContain('data-ugs-preview-scrollbar="true"');
+    expect(container.querySelector('iframe')?.getAttribute('srcdoc')).toContain('ugs-preview-scrolling');
+
+    const locale = useStore.getState().locale;
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(`button[title="${t(locale, 'doc.nextPage')}"]`)!.click();
+    });
+    expect(container.querySelector('iframe')?.getAttribute('srcdoc')).toContain('工作表二');
+  });
 });

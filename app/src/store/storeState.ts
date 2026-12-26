@@ -549,6 +549,18 @@ export interface StoreState {
       localOnly?: boolean;
     },
   ) => string;
+  /**
+   * Append finished live-voice transcript turns to a specific session and
+   * persist them without invoking the model (sendPrompt is never called).
+   * Non-localOnly so a follow-up typed prompt sees the voice discussion.
+   */
+  appendVoiceTranscriptTurn: (input: {
+    workspaceId?: string | null;
+    sessionId?: string | null;
+    userText: string;
+    assistantText: string;
+    routeLabel?: string;
+  }) => Promise<void>;
   /** Delete one message from the active conversation and persist the transcript. */
   deleteMessage: (messageId: string) => void;
   /** Edit a simple-chat user message that is still waiting in the local queue. */

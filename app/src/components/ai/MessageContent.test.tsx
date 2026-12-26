@@ -385,7 +385,7 @@ describe('MessageContent integration', () => {
         );
       });
 
-      const trigger = container.querySelector<HTMLButtonElement>('button[title="在右侧预览"]');
+      const trigger = container.querySelector<HTMLButtonElement>('button[title="居中预览"]');
       expect(trigger).not.toBeNull();
       await act(async () => trigger!.click());
 
@@ -644,28 +644,33 @@ describe('MessageContent integration', () => {
             }),
           );
         });
-        return container.querySelectorAll<HTMLButtonElement>(
+        return document.body.querySelectorAll<HTMLButtonElement>(
           '.ai-file-chip-menu [role="menuitem"]',
         );
       };
 
       let menuItems = await openMenu();
-      // Menu order: copy path, preview in app, open containing folder, reveal in folder
-      const containingItem = menuItems[2];
+      const containingItem = document.body.querySelector<HTMLButtonElement>(
+        '[data-file-action="open-containing-folder"]',
+      );
       expect(containingItem?.textContent).toContain('打开所在目录');
+      expect(menuItems.length).toBeGreaterThan(3);
       await act(async () => {
         containingItem!.dispatchEvent(
           new MouseEvent('pointerdown', { bubbles: true, cancelable: true }),
         );
       });
-      expect(container.querySelector('.ai-file-chip-menu')).not.toBeNull();
+      expect(document.body.querySelector('.ai-file-chip-menu')).not.toBeNull();
       await act(async () => {
         containingItem!.click();
       });
-      expect(container.querySelector('.ai-file-chip-menu')).toBeNull();
+      expect(document.body.querySelector('.ai-file-chip-menu')).toBeNull();
 
       menuItems = await openMenu();
-      const revealItem = menuItems[3];
+      expect(menuItems.length).toBeGreaterThan(3);
+      const revealItem = document.body.querySelector<HTMLButtonElement>(
+        '[data-file-action="reveal-in-folder"]',
+      );
       expect(revealItem?.textContent).toContain('在文件夹中显示');
       await act(async () => {
         revealItem!.click();
@@ -675,7 +680,7 @@ describe('MessageContent integration', () => {
         { path: 'src/store/useStore.ts', containing: true },
         { path: 'src/store/useStore.ts', reveal: true },
       ]);
-      expect(container.querySelector('.ai-file-chip-menu')).toBeNull();
+      expect(document.body.querySelector('.ai-file-chip-menu')).toBeNull();
     } finally {
       await act(async () => {
         root.unmount();

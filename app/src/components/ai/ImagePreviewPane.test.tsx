@@ -107,4 +107,44 @@ describe('ImagePreviewPane', () => {
     expect(image().style.transform).toBe('translate(0px, 0px) scale(1)');
     expect(viewport.style.cursor).toBe('grab');
   });
+
+  it('renders a transparent lightbox with floating zoom controls and outside-click dismissal', async () => {
+    const onDismiss = vi.fn();
+    await act(async () => {
+      root.render(createElement(ImagePreviewPane, {
+        src: 'a.png', alt: '测试图片', onDismiss, presentation: 'lightbox',
+      }));
+    });
+    viewport = container.querySelector('.ai-image-preview-viewport')!;
+    viewport.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 }) as DOMRect;
+    viewport.setPointerCapture = vi.fn();
+    viewport.hasPointerCapture = vi.fn(() => true);
+    viewport.releasePointerCapture = vi.fn();
+
+    expect(container.firstElementChild?.classList.contains('bg-bg')).toBe(false);
+    expect(container.textContent).not.toContain('点击空白关闭');
+    expect(viewport.classList.contains('pt-14')).toBe(true);
+    expect(viewport.classList.contains('pb-14')).toBe(true);
+    expect(container.querySelector('img')?.style.maxWidth).toBe('100%');
+    expect(container.querySelector('img')?.style.maxHeight).toBe('100%');
+    expect(container.textContent).not.toContain('滚轮缩放 · 拖动');
+
+    const buttonByLabel = (label: string) =>
+      container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+    await act(async () => { buttonByLabel('放大').click(); });
+    expect(container.querySelector('output')?.textContent).toBe('125%');
+    expect(onDismiss).not.toHaveBeenCalled();
+    await act(async () => { buttonByLabel('缩小').click(); });
+    expect(container.querySelector('output')?.textContent).toBe('100%');
+    await wheel(-1000);
+    expect(container.querySelector('output')?.textContent).not.toBe('100%');
+    await act(async () => {
+      [...container.querySelectorAll('button')].find((b) => b.textContent === '复位')!.click();
+    });
+    expect(container.querySelector('output')?.textContent).toBe('100%');
+
+    await pointer('pointerdown', 0, 50, 50);
+    await pointer('pointerup', 0, 50, 50);
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
 });

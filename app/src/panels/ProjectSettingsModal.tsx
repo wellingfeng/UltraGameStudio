@@ -66,6 +66,7 @@ import {
   projectSettingsPatch,
   preferUnrealMcpServer,
   settingsWithDetectedGameFeatures,
+  type ProjectCodingChannelSettings as ProjectCodingChannelValue,
   type ProjectLspServerConfig,
   type ProjectMcpServerConfig,
   type ProjectSettings,
@@ -1642,6 +1643,12 @@ function ProjectSettingsModalContent({
   );
   const catalogSettingsRef = useRef(settings);
   catalogSettingsRef.current = settings;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  // 保存自身会回写 workspace.metadata；用 ref 提供兜底而不把它塞进
+  // refresh 依赖，避免每次保存都触发整轮环境扫描和加载态闪烁。
+  const workspaceMetadataRef = useRef(workspace.metadata);
+  workspaceMetadataRef.current = workspace.metadata;
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
@@ -2001,7 +2008,7 @@ function ProjectSettingsModalContent({
       if (refreshRunIdRef.current !== refreshRunId) return;
       setRecord(latestRecord);
       const baseSettings = projectSettingsFromMetadata(
-        latestRecord?.metadata ?? workspace.metadata,
+        latestRecord?.metadata ?? workspaceMetadataRef.current,
       );
       const nextWorkspacePath = latestRecord?.path || workspace.path || '';
       let nextScan: ProjectEnvironmentScan | null = null;
@@ -2059,7 +2066,6 @@ function ProjectSettingsModalContent({
   }, [
     locale,
     workspace.id,
-    workspace.metadata,
     workspace.path,
   ]);
 
@@ -2308,15 +2314,20 @@ function ProjectSettingsModalContent({
         const summary = workspaceSummaryFromRecord(nextRecord);
         setRecord(nextRecord);
         const savedSettings = projectSettingsFromMetadata(nextRecord.metadata);
-        setSettings(savedSettings);
+        // 保存期间用户可能已经继续修改了其他字段：只在本地状态仍是本次
+        // 保存的快照时回写，避免旧响应覆盖更新的编辑。
+        const unchanged = settingsRef.current === next;
+        if (unchanged) {
+          setSettings(savedSettings);
+          setDirty(false);
+        }
         useStore.setState((state) => ({
           workspaces: state.workspaces.map((item) =>
             item.id === summary.id ? summary : item,
           ),
         }));
         onWorkspaceUpdated?.(summary);
-        setDirty(false);
-        setStatus(tr('已保存', locale));
+        if (unchanged) setStatus(tr('已保存', locale));
       } catch (err) {
         setStatus(
           locale === 'zh-CN'
@@ -2328,6 +2339,17 @@ function ProjectSettingsModalContent({
       }
     },
     [onWorkspaceUpdated, workspace.id, locale],
+  );
+
+  // 项目级编程渠道是单选项：选中即落盘，避免用户直接关闭设置后改动丢失。
+  const updateCodingChannel = useCallback(
+    (codingChannel: ProjectCodingChannelValue | null) => {
+      const next = { ...settingsRef.current, codingChannel };
+      setSettings(next);
+      setDirty(true);
+      void persistSettings(next);
+    },
+    [persistSettings],
   );
 
   const applyRecommended = useCallback(async () => {
@@ -3736,10 +3758,7 @@ function ProjectSettingsModalContent({
             <ProjectCodingChannelSettings
               locale={locale}
               value={settings.codingChannel}
-              onChange={(codingChannel) => {
-                setSettings((current) => ({ ...current, codingChannel }));
-                setDirty(true);
-              }}
+              onChange={updateCodingChannel}
             />
           </section>
 

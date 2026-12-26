@@ -94,4 +94,17 @@ describe('PDF preview', () => {
     expect(pages[0].querySelector('canvas')).toBeNull();
     expect(pages[2].querySelector('canvas')).not.toBeNull();
   });
+
+  it('floats zoom controls over the page without a fixed header and auto-hides the scrollbar', async () => {
+    await act(async () => { root.render(createElement(PdfPreview, { url: 'floating.pdf', floatingControls: true })); });
+    const floatingBar = container.querySelector('[data-preview-floating-zoom="true"]')!;
+    expect(floatingBar).not.toBeNull();
+    expect(floatingBar.querySelector('output[aria-label="预览缩放比例"]')?.textContent).toBe('100%');
+    expect(container.querySelector('.border-b')).toBeNull();
+    const scroller = container.querySelector<HTMLDivElement>('.overflow-auto')!;
+    expect(scroller.classList.contains('ugs-autohide-scroll')).toBe(true);
+    expect(scroller.classList.contains('is-scrolling')).toBe(false);
+    await act(async () => { scroller.dispatchEvent(new Event('scroll')); });
+    expect(scroller.classList.contains('is-scrolling')).toBe(true);
+  });
 });

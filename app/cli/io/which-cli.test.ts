@@ -60,6 +60,28 @@ describe('grok adapter mapping', () => {
   });
 });
 
+describe('grok executable selection', () => {
+  it('uses the unified agent-host binary and falls back to legacy grok', () => {
+    const binDir = join(dir, 'bin');
+    const extension = process.platform === 'win32' ? '.exe' : '';
+    const unified = join(binDir, `agent-host${extension}`);
+    const legacy = join(binDir, `grok${extension}`);
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(unified, 'unified', 'utf8');
+    writeFileSync(legacy, 'legacy', 'utf8');
+    const previous = process.env.GROK_HOME;
+    process.env.GROK_HOME = dir;
+    try {
+      expect(resolveCommand('grok')).toBe(unified);
+      rmSync(unified);
+      expect(resolveCommand('grok')).toBe(legacy);
+    } finally {
+      if (previous == null) delete process.env.GROK_HOME;
+      else process.env.GROK_HOME = previous;
+    }
+  });
+});
+
 describe('codex executable selection', () => {
   it('honors the official Codex runtime before PATH', () => {
     const binary = join(dir, 'official-codex.exe');

@@ -6,6 +6,7 @@ import './styles/global.css';
 import { applyAppearance } from '@/lib/appearance';
 import { loadAppearance } from '@/lib/appearanceStorage';
 import DetachedFilePreviewWindow from '@/components/ai/DetachedFilePreviewWindow';
+import FilePreviewLightboxHost from '@/components/ai/FilePreviewLightboxHost';
 
 const root = document.getElementById('root');
 if (!root) {
@@ -23,5 +24,6 @@ const id = params.get('id') ?? '';
 createRoot(root).render(
   <StrictMode>
     <DetachedFilePreviewWindow id={id} />
+    <FilePreviewLightboxHost />
   </StrictMode>,
 );

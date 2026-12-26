@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
-import { Box, ExternalLink, Play, RotateCcw } from 'lucide-react';
+import { Box, ExternalLink, Maximize2, Play, RotateCcw } from 'lucide-react';
 import {
   fetchModelAssetDataUrl,
   openExternal,
   openLocalPath,
   readModelAssetDataUrl,
 } from '@/lib/tauri';
-import { canPreviewModelUrl, modelExtension } from './lib/modelLink';
+import { openFilePreviewMode } from '@/store/filePreviewLightbox';
+import { canPreviewModelUrl, isPreviewableModelPath, modelExtension } from './lib/modelLink';
 
 type ThreeModule = typeof import('three');
 type Object3D = import('three').Object3D;
@@ -31,17 +32,21 @@ export default function ModelViewer({
   label,
   cwd,
   defaultAnimations,
+  fill = false,
+  floatingControls = false,
 }: {
   src: string;
   label?: string;
   cwd?: string;
   defaultAnimations?: string[];
+  fill?: boolean;
+  floatingControls?: boolean;
 }) {
   const viewportRef = useRef<HTMLSpanElement | null>(null);
   const resetViewRef = useRef<() => void>(() => {});
   const animationMixerRef = useRef<AnimationMixer | null>(null);
   const animationActionsRef = useRef<Map<string, AnimationAction>>(new Map());
-  const previewable = canPreviewModelUrl(src);
+  const previewable = canPreviewModelUrl(src) || Boolean(cwd && isPreviewableModelPath(src));
   const defaultAnimationKey = (defaultAnimations ?? [])
     .map((name) => name.trim())
     .filter(Boolean)
@@ -304,13 +309,27 @@ export default function ModelViewer({
           : '';
 
   return (
-    <span className="ai-model-viewer my-2 w-full max-w-2xl overflow-hidden rounded-md border border-border bg-bg-alt">
-      <span className="ai-model-viewer__header flex min-w-0 items-center justify-between gap-2 border-b border-border-soft px-2 py-1.5">
+    <span className={fill
+      ? 'ai-model-viewer ai-model-viewer--fill relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-bg'
+      : 'ai-model-viewer my-2 w-full max-w-2xl overflow-hidden rounded-md border border-border bg-bg-alt'}>
+      {!floatingControls ? (
+      <span className="ai-model-viewer__header flex min-w-0 shrink-0 items-center justify-between gap-2 border-b border-border-soft px-2 py-1.5">
         <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-fg-dim">
           <Box size={13} className="shrink-0 text-accent" />
           <span className="truncate">{title}</span>
         </span>
         <span className="flex shrink-0 items-center gap-1">
+          {!fill && !src.startsWith('data:') ? (
+            <button
+              type="button"
+              onClick={() => openFilePreviewMode('lightbox', { ref: { path: src, basename: title }, cwd })}
+              title="放大预览模式（可切换右侧预览或大预览）"
+              aria-label="放大预览模型"
+              className="flex h-7 w-7 items-center justify-center rounded-md border border-border bg-panel-2 text-fg-dim transition-colors hover:border-accent hover:text-fg"
+            >
+              <Maximize2 size={13} />
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => resetViewRef.current()}
@@ -367,6 +386,7 @@ export default function ModelViewer({
           </a>
         </span>
       </span>
+      ) : null}
       <span className="ai-model-viewer__body">
         <span
           ref={viewportRef}
@@ -385,6 +405,54 @@ export default function ModelViewer({
           </span>
         ) : null}
       </span>
+      {floatingControls ? (
+        <span
+          data-model-floating-controls="true"
+          className="absolute bottom-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1 rounded-full bg-black/55 px-2 py-1 text-white/90 shadow-lg backdrop-blur-md"
+        >
+          <button
+            type="button"
+            onClick={() => resetViewRef.current()}
+            disabled={status !== 'ready'}
+            title="重置视角"
+            aria-label="重置视角"
+            className="flex h-6 w-6 items-center justify-center rounded-full text-white/85 transition-colors hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <RotateCcw size={12} />
+          </button>
+          {animations.map((animation) => {
+            const selected = selectedAnimationId === animation.id;
+            return (
+              <button
+                key={animation.id}
+                type="button"
+                onClick={() => playAnimation(animation.id)}
+                disabled={status !== 'ready' || !canPlayAnimations}
+                title={animation.label}
+                aria-label={`播放动画 ${animation.label}`}
+                aria-pressed={selected}
+                className={
+                  'flex h-6 max-w-28 items-center gap-1 truncate rounded-full px-2 text-[11px] transition-colors disabled:opacity-40 ' +
+                  (selected ? 'bg-white/20 text-white' : 'text-white/85 hover:bg-white/15')
+                }
+              >
+                <Play size={10} className="shrink-0" />
+                <span className="truncate">{animation.label}</span>
+              </button>
+            );
+          })}
+          <a
+            href={src}
+            download={!/^https?:/i.test(src) ? 'model.glb' : undefined}
+            onClick={openAsset}
+            title="打开或下载"
+            aria-label="打开或下载"
+            className="flex h-6 w-6 items-center justify-center rounded-full text-white/85 transition-colors hover:bg-white/15"
+          >
+            <ExternalLink size={12} />
+          </a>
+        </span>
+      ) : null}
     </span>
   );
 }

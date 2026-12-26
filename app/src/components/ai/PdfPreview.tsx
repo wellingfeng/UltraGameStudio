@@ -5,8 +5,9 @@ import { useStore } from '@/store/useStore';
 import { t, tArgs, type Locale } from '@/lib/i18n';
 import { PDF_DOCUMENT_OPTIONS } from '@/lib/pdfAssets'; // Moon Add
 import ImagePreviewPane from './ImagePreviewPane';
-import PreviewZoomControls from './PreviewZoomControls';
+import PreviewZoomControls, { PREVIEW_FLOATING_BAR_CLASS } from './PreviewZoomControls';
 import { MAX_PREVIEW_ZOOM, MIN_PREVIEW_ZOOM, useCtrlWheelZoom, usePreviewZoom } from './lib/previewZoom';
+import { attachAutoHideScroll } from '@/hooks/useAutoHideScroll';
 import { pdfImageRegions } from './lib/pdfImageRegions';
 
 type PageSize = { width: number; height: number };
@@ -195,12 +196,13 @@ function pageAtOffset(list: HTMLDivElement, offset: number) {
 }
 
 function PdfScrollView({
-  doc, firstPageSize, url, locale,
+  doc, firstPageSize, url, locale, floatingControls = false,
 }: {
   doc: PDFDocumentProxy;
   firstPageSize: PageSize;
   url: string;
   locale: Locale;
+  floatingControls?: boolean;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -209,6 +211,11 @@ function PdfScrollView({
   const [containerWidth, setContainerWidth] = useState(900);
   const [range, setRange] = useState({ start: 0, end: 0, current: 0 });
   const [imagePreview, setImagePreview] = useState<string | null>(null);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (container) return attachAutoHideScroll(container, 700, 20, 'both');
+  }, []);
 
   const syncScroll = useCallback(() => {
     const container = containerRef.current;
@@ -277,19 +284,20 @@ function PdfScrollView({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [imagePreview]);
 
+  const pageLabel = tArgs(locale, 'doc.pageOf', { current: range.current + 1, total: doc.numPages });
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center justify-center gap-3 border-b border-border-soft px-3 py-1.5 text-xs text-fg-dim">
-        <PreviewZoomControls zoom={zoom} onZoom={zoomAroundPage} />
-        <span className="font-mono tabular-nums">
-          {tArgs(locale, 'doc.pageOf', { current: range.current + 1, total: doc.numPages })}
-        </span>
-      </div>
+      {!floatingControls && (
+        <div className="flex shrink-0 items-center justify-center gap-3 border-b border-border-soft px-3 py-1.5 text-xs text-fg-dim">
+          <PreviewZoomControls zoom={zoom} onZoom={zoomAroundPage} />
+          <span className="font-mono tabular-nums">{pageLabel}</span>
+        </div>
+      )}
       <div
         ref={containerRef}
         onScroll={syncScroll}
         tabIndex={0}
-        className="min-h-0 flex-1 overflow-auto overscroll-contain bg-neutral-800 p-4"
+        className={`min-h-0 flex-1 overflow-auto overscroll-contain bg-neutral-800 p-4${floatingControls ? ' pb-14' : ''}`}
       >
         <div ref={listRef} className="relative flex w-max min-w-full flex-col items-center gap-4">
           {Array.from({ length: doc.numPages }, (_, index) => (
@@ -307,16 +315,25 @@ function PdfScrollView({
           ))}
         </div>
       </div>
-      {imagePreview && <div role="dialog" aria-label="PDF 图片查看" className="absolute inset-0 z-10 flex flex-col bg-bg">
-        <div className="flex justify-end border-b border-border-soft px-3 py-1.5" onClick={(event) => { if (event.target === event.currentTarget) setImagePreview(null); }}><button type="button" onClick={() => setImagePreview(null)} className="rounded px-2 py-1 text-xs text-fg-dim hover:bg-panel-2">关闭</button></div>
-        <ImagePreviewPane src={imagePreview} alt="PDF 图片" onDismiss={() => setImagePreview(null)} />
+      {floatingControls && (
+        <div
+          data-preview-floating-zoom="true"
+          className={`${PREVIEW_FLOATING_BAR_CLASS} gap-2 px-2.5`}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <PreviewZoomControls zoom={zoom} onZoom={zoomAroundPage} floating />
+          <span className="border-l border-white/10 pl-2 font-mono text-[11px] tabular-nums text-white/75">{pageLabel}</span>
+        </div>
+      )}
+      {imagePreview && <div role="dialog" aria-label="PDF 图片查看" className="absolute inset-0 z-30 bg-black/40 backdrop-blur-md">
+        <ImagePreviewPane src={imagePreview} alt="PDF 图片" presentation="lightbox" onDismiss={() => setImagePreview(null)} />
       </div>}
     </div>
   );
 }
 
 /** Load from the asset URL so pdf.js can use Range requests for large files. */
-function PdfDocumentPreview({ url }: { url: string }) {
+function PdfDocumentPreview({ url, floatingControls = false }: { url: string; floatingControls?: boolean }) {
   const locale = useStore((s) => s.locale);
   const [state, setState] = useState<PdfState>({ status: 'loading' });
 
@@ -361,9 +378,9 @@ function PdfDocumentPreview({ url }: { url: string }) {
       </div>
     );
   }
-  return <PdfScrollView doc={state.doc} firstPageSize={state.firstPageSize} url={url} locale={locale} />;
+  return <PdfScrollView doc={state.doc} firstPageSize={state.firstPageSize} url={url} locale={locale} floatingControls={floatingControls} />;
 }
 
-export default function PdfPreview({ url }: { url: string }) {
-  return <PdfDocumentPreview key={url} url={url} />;
+export default function PdfPreview({ url, floatingControls = false }: { url: string; floatingControls?: boolean }) {
+  return <PdfDocumentPreview key={url} url={url} floatingControls={floatingControls} />;
 }

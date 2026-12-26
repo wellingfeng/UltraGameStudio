@@ -16,6 +16,7 @@ mod autosave;
 mod cache_cleanup;
 mod cc_switch_import;
 mod cli_runtime;
+mod cli_thinking_config;
 mod gemini_account;
 mod grok_account;
 mod provider_usage;
@@ -34,6 +35,7 @@ mod native_assets;
 mod native_notifications;
 mod performance;
 mod presentation_preview;
+mod preview_file_index;
 mod preview_window;
 mod project_run;
 mod memory_transactions;
@@ -794,11 +796,44 @@ struct ActiveZcodeSteer {
     pending: Arc<Mutex<HashMap<String, mpsc::Sender<Result<(), String>>>>>,
 }
 
+/// Live handle for steering a Gemini (`agy`) stream-json process. `agy` runs
+/// one turn per stdin `user` message in a single native conversation and emits
+/// one `result` per turn, so a steered message runs as the NEXT turn inside the
+/// SAME process right after the current turn's `result`.
+#[derive(Clone)]
+struct ActiveAgySteer {
+    stdin: Arc<PipeWriter>,
+    gate: Arc<Mutex<AgyTurnGate>>,
+}
+
+#[derive(Default)]
+struct AgyTurnGate {
+    steer_sent: usize,
+    results_seen: usize,
+    closing: bool,
+}
+
+impl AgyTurnGate {
+    /// Record one terminal `result` and decide whether another already-written
+    /// steer turn is still owed. Only closes stdin (and rejects later steers)
+    /// once every accepted steer turn has produced its own `result` (or on a
+    /// failed turn).
+    fn record_result(&mut self, failed: bool) -> bool {
+        self.results_seen += 1;
+        if !failed && !self.closing && self.results_seen <= self.steer_sent {
+            return true;
+        }
+        self.closing = true;
+        false
+    }
+}
+
 #[derive(Clone)]
 enum ActiveAiCliSteer {
     Codex(ActiveCodexSteer),
     Claude(ActiveClaudeSteer),
     Zcode(ActiveZcodeSteer),
+    Agy(ActiveAgySteer),
 }
 
 fn active_ai_cli_steers() -> &'static Mutex<HashMap<String, ActiveAiCliSteer>> {
@@ -832,6 +867,12 @@ fn unregister_ai_cli_steer(run_id: &str) {
                     let _ = sender.send(Err("ZCode turn 已结束。".to_string()));
                 }
             }
+        }
+        Some(ActiveAiCliSteer::Agy(state)) => {
+            if let Ok(mut gate) = state.gate.lock() {
+                gate.closing = true;
+            }
+            state.stdin.close();
         }
         None => {}
     }
@@ -4464,7 +4505,6 @@ const PREVIEW_TEXT_LIMIT: u64 = 1_500_000;
 /// 仅内联 SVG 保留这个上限：位图/文档改走 asset protocol 后不再随体积线性拖慢读取，
 /// 上限失去意义（历史遗留的 64MB 文档拒绝逻辑也已随之删除）。
 const PREVIEW_IMAGE_LIMIT: u64 = 12 * 1024 * 1024;
-const PREVIEW_BASENAME_SEARCH_LIMIT: usize = 20_000;
 const CLIPBOARD_IMAGE_LIMIT: usize = 32 * 1024 * 1024;
 const CLIPBOARD_VIDEO_LIMIT: usize = 512 * 1024 * 1024;
 const SESSION_CAPTURE_LIMIT: usize = 128 * 1024 * 1024;
@@ -8831,22 +8871,50 @@ fn normalize_vcs_status_path(path: &str) -> String {
         .to_string()
 }
 
-/// 版本管理 Review / VCS 状态扫描统一排除的目录（大小写不敏感，按路径段匹配）。
-/// `.ultragamestudio` 是 UGS 自身的临时/缓存/备份目录，不能进入 Git/SVN/P4 的变更审阅，
-/// 也不该把它的 `p4 .../...` 查询发给集中式服务器。
-const VCS_STATUS_EXCLUDED_DIRS: &[&str] = &[".ultragamestudio", ".git", ".svn", ".hg"];
+/// VCS 元数据、引擎临时/缓存/生成目录（大小写不敏感，按路径段匹配）。
+/// 排除目录也不会进入 Git pathspec 或 P4 子目录查询，减少集中式服务器扫描量。
+const VCS_STATUS_EXCLUDED_DIRS: &[&str] = &[
+    ".ultragamestudio",
+    ".git",
+    ".svn",
+    ".hg",
+    ".vs",
+    ".godot",
+    "binaries",
+    "deriveddatacache",
+    "intermediate",
+    "saved",
+    "stagedbuilds",
+    "library",
+    "temp",
+    "obj",
+    "logs",
+    "usersettings",
+    "memorycaptures",
+];
+const VCS_STATUS_EXCLUDED_FILE_SUFFIXES: &[&str] = &[".generated.h", ".generated.hpp", ".gen.cpp"];
 
 fn vcs_status_path_excluded(path: &str) -> bool {
-    normalize_vcs_status_path(path).split('/').any(|segment| {
+    let normalized = normalize_vcs_status_path(path);
+    if normalized.split('/').any(|segment| {
         VCS_STATUS_EXCLUDED_DIRS
             .iter()
             .any(|dir| segment.eq_ignore_ascii_case(dir))
-    })
+    }) {
+        return true;
+    }
+    let file_name = normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    VCS_STATUS_EXCLUDED_FILE_SUFFIXES
+        .iter()
+        .any(|suffix| file_name.ends_with(suffix))
 }
 
 /// Git pathspec excludes for VCS scans. Applied directly to `git status` / `git diff`
-/// commands so `.ultragamestudio` is never traversed even when the repository has no
-/// `.gitignore` entry (or the ignore file was removed / the project moved elsewhere).
+/// commands so engine output and metadata are not traversed, even without ignore rules.
 fn git_vcs_exclude_pathspecs() -> Vec<String> {
     let mut specs = Vec::with_capacity(VCS_STATUS_EXCLUDED_DIRS.len() * 2);
     for dir in VCS_STATUS_EXCLUDED_DIRS {
@@ -11645,58 +11713,7 @@ fn skip_preview_search_dir(path: &Path) -> bool {
 }
 
 fn preview_bare_name_fallback(path: &str, cwd: Option<&str>) -> Option<PathBuf> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
-        return None;
-    }
-
-    let cwd = cwd?.trim();
-    if cwd.is_empty() {
-        return None;
-    }
-
-    let root = PathBuf::from(cwd);
-    if !root.is_dir() {
-        return None;
-    }
-
-    let mut stack = vec![root];
-    let mut seen = 0_usize;
-    let mut found: Option<PathBuf> = None;
-    while let Some(dir) = stack.pop() {
-        seen += 1;
-        if seen > PREVIEW_BASENAME_SEARCH_LIMIT {
-            break;
-        }
-
-        let read_dir = match std::fs::read_dir(&dir) {
-            Ok(read_dir) => read_dir,
-            Err(_) => continue,
-        };
-
-        for entry in read_dir.flatten() {
-            let entry_path = entry.path();
-            if entry_path.is_dir() {
-                if !skip_preview_search_dir(&entry_path) {
-                    stack.push(entry_path);
-                }
-                continue;
-            }
-
-            let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name != trimmed {
-                continue;
-            }
-            if found.is_some() {
-                return None;
-            }
-            found = Some(entry_path);
-        }
-    }
-
-    found
+    preview_file_index::resolve_for_preview(path, cwd)
 }
 
 fn probably_binary(bytes: &[u8]) -> bool {
@@ -12717,7 +12734,11 @@ async fn preview_local_file(
     path: String,
     cwd: Option<String>,
 ) -> Result<LocalFilePreview, String> {
-    native_background::run_bounded(native_background::file_lane(), std::time::Duration::from_secs(30), move || {
+    // Dedicated queued lane: preview must not contend with shell path validation
+    // or fail immediately via try_acquire when 4 file-lane slots are occupied.
+    static LANE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    let lane = LANE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8))).clone();
+    native_background::run_queued(lane, std::time::Duration::from_secs(15), || {}, move || {
         let preview = preview_local_file_blocking(path, cwd)?;
         allow_preview_stream(&app, &preview)?;
         Ok(preview)
@@ -12792,6 +12813,11 @@ fn read_image_thumbnail_blocking(
 ) -> Result<ImageThumbnail, String> {
     let path = normalize_preview_separators(&path);
     let resolved = preview_path(&path, cwd.as_deref())?;
+    let resolved = if resolved.exists() {
+        resolved
+    } else {
+        preview_bare_name_fallback(&path, cwd.as_deref()).unwrap_or(resolved)
+    };
     let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
     let max_edge = max_edge
         .unwrap_or(PREVIEW_THUMBNAIL_MAX_EDGE)
@@ -12824,22 +12850,63 @@ fn read_image_thumbnail_blocking(
 
 #[tauri::command]
 async fn file_exists(path: String, cwd: Option<String>) -> bool {
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = normalize_preview_separators(&path);
-        let Ok(resolved) = preview_path(&path, cwd.as_deref()) else {
-            return false;
+    static LANE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<String, (bool, std::time::Instant)>>> = OnceLock::new();
+    let normalized_path = normalize_preview_separators(&path);
+    let cache_key = format!("{}\n{}", cwd.as_deref().unwrap_or("").trim(), normalized_path.trim());
+    if let Some((cached, at)) = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .copied()
+    {
+        let ttl = if cached { std::time::Duration::from_secs(20) } else { std::time::Duration::from_secs(3) };
+        if at.elapsed() < ttl {
+            return cached;
+        }
+    }
+
+    let lane = LANE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16))).clone();
+    let result = native_background::run_queued(lane, std::time::Duration::from_secs(5), || {}, move || {
+        let Ok(resolved) = preview_path(&normalized_path, cwd.as_deref()) else {
+            return Ok(false);
         };
         if resolved.exists() {
-            return true;
+            return Ok(true);
         }
-        preview_depot_path_fallback(&path, cwd.as_deref())
-            .or_else(|| preview_workspace_app_fallback(&path, cwd.as_deref()))
-            .or_else(|| preview_bare_name_fallback(&path, cwd.as_deref()))
-            .map(|p| p.exists())
-            .unwrap_or(false)
+        if preview_depot_path_fallback(&normalized_path, cwd.as_deref()).is_some()
+            || preview_workspace_app_fallback(&normalized_path, cwd.as_deref()).is_some()
+        {
+            return Ok(true);
+        }
+        Ok(preview_file_index::resolve_for_preview(&normalized_path, cwd.as_deref()).is_some())
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(true); // transient backend pressure must not lock chips out of clicking
+
+    if let Some(mut map) = CACHE.get().map(|c| c.lock().unwrap_or_else(|e| e.into_inner())) {
+        if map.len() >= 8192 {
+            map.clear();
+        }
+        map.insert(cache_key, (result, std::time::Instant::now()));
+    }
+    result
+}
+
+#[tauri::command]
+async fn local_path_is_directory(path: String) -> Result<bool, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\0') {
+        return Err("路径无效".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::metadata(&trimmed)
+            .map(|metadata| metadata.is_dir())
+            .map_err(|_| "路径不存在或不可访问".to_string())
+    })
+    .await
+    .map_err(|_| "路径读取任务失败".to_string())?
 }
 
 fn upload_mime_for_path(path: &Path) -> Option<String> {
@@ -16694,6 +16761,7 @@ fn append_codex_project_mcp_config_args(args: &mut Vec<String>, cwd: Option<&str
 
 static CLAUDE_BARE_SUPPORT_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 static CLAUDE_STREAM_INPUT_SUPPORT_CACHE: OnceLock<native_background::ProbeCache> = OnceLock::new();
+static AGY_STREAM_INPUT_SUPPORT_CACHE: OnceLock<native_background::ProbeCache> = OnceLock::new();
 static CLAUDE_EFFORT_SUPPORT_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 static CODEX_APP_SERVER_SUPPORT_CACHE: OnceLock<native_background::ProbeCache> = OnceLock::new();
 
@@ -16702,6 +16770,10 @@ fn claude_help_supports_bare(help_text: &str) -> bool {
 }
 
 fn claude_help_supports_stream_input(help_text: &str) -> bool {
+    help_text.contains("--input-format") && help_text.contains("stream-json")
+}
+
+fn agy_help_supports_stream_input(help_text: &str) -> bool {
     help_text.contains("--input-format") && help_text.contains("stream-json")
 }
 
@@ -18047,6 +18119,18 @@ fn claude_cli_supports_stream_input(binary: &str, shell: &Option<ShellSpec>) -> 
     })
 }
 
+fn agy_cli_supports_stream_input(binary: &str, shell: &Option<ShellSpec>) -> bool {
+    let key = format!("{}\0{}", binary, shell_spec_cache_key(shell));
+    AGY_STREAM_INPUT_SUPPORT_CACHE.get_or_init(Default::default).get_or_probe(key, || {
+    let help_args = vec!["--help".to_string()];
+    let mut help_cmd = build_launch_command(binary, &help_args, shell);
+    help_cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+    let help_text = command_text_output_with_timeout(help_cmd, std::time::Duration::from_secs(5))
+        .unwrap_or_default();
+    agy_help_supports_stream_input(&help_text)
+    })
+}
+
 /// Kill-switch for the Codex App Server transport — the only channel that can
 /// steer a live GPT/Codex turn (`turn/steer`). Default ON: with it off the run
 /// is a one-shot `codex exec` process with no stdin the ⚡ 插话 action could
@@ -18109,6 +18193,7 @@ enum AiCliSteerChannel {
     CodexAppServer,
     ClaudeStreamInput,
     ZcodeAppServer,
+    AgyStreamInput,
 }
 
 /// The one decision for "does this run have a live in-turn steer channel?".
@@ -18136,6 +18221,12 @@ fn ai_cli_steer_channel(
         // property of the vendored runtime layout, which UGS ships.
         "zcode" if cli_runtime::resolve_zcode_runtime_entry(binary).is_some() => {
             AiCliSteerChannel::ZcodeAppServer
+        }
+        // agy stream-json runs one turn per stdin `user` message in one native
+        // conversation: steer messages keep the pipe open and run as the next
+        // turn(s) in the same process once the current turn's `result` arrives.
+        "gemini" if agy_cli_supports_stream_input(binary, shell) => {
+            AiCliSteerChannel::AgyStreamInput
         }
         _ => AiCliSteerChannel::None,
     }
@@ -18650,9 +18741,20 @@ async fn ai_cli_steer_supported(
     if protocol == "claude" {
         repair_claude_binary();
     }
+    // `ai_cli` launches Gemini through `gemini_account::ensure_installed` (the
+    // managed `agy` binary), which returns `installed_binary()` when present.
+    // Probe that exact binary so the UI answer and the launch transport agree.
+    let binary = if protocol == "gemini" {
+        gemini_account::installed_binary()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or(binary)
+    } else {
+        binary
+    };
     // One shared decision with `ai_cli` — see `ai_cli_steer_channel`. Codex App
-    // Server, Claude stream-json stdin and the zcode app-server session are the
-    // only transports with a real in-turn channel; everything else is `None`.
+    // Server, Claude stream-json stdin, the zcode app-server session and agy
+    // stream-json stdin are the only transports with a steer channel; everything
+    // else is `None`.
     let channel = ai_cli_steer_channel(&protocol, &binary, permission.as_deref(), &shell);
     Ok(channel != AiCliSteerChannel::None)
     }).await
@@ -18810,6 +18912,9 @@ fn steer_ai_cli_blocking(run_id: String, text: String) -> Result<bool, String> {
         ActiveAiCliSteer::Zcode(state) => {
             return steer_zcode_session(&state, text, deadline);
         }
+        ActiveAiCliSteer::Agy(state) => {
+            return steer_agy_session(&state, text);
+        }
         ActiveAiCliSteer::Codex(state) => state,
     };
 
@@ -18915,6 +19020,32 @@ fn steer_zcode_session(
         Ok(Err(error)) => Err(error),
         Err(mpsc::RecvTimeoutError::Timeout) => Err("ZCode steer 响应超时。".to_string()),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err("ZCode steer 通道已断开。".to_string()),
+    }
+}
+
+/// Queue a user message onto a live agy stream-json process. `agy` consumes it
+/// after the current turn's `result` in the SAME conversation. Holding `gate`
+/// across both the pipe write and `steer_sent += 1` serializes with the reader's
+/// `record_result` + `stdin.close()`, so a write that reports `Ok(true)` can
+/// never have its process closed underneath it by the previous turn's result.
+fn steer_agy_session(state: &ActiveAgySteer, text: &str) -> Result<bool, String> {
+    let mut gate = state
+        .gate
+        .lock()
+        .map_err(|_| "Gemini steer 状态锁已损坏。".to_string())?;
+    if gate.closing {
+        return Ok(false);
+    }
+    let message = gemini_account::prompt_message(text);
+    match state.stdin.write_bytes(
+        message.into_bytes(),
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    ) {
+        Ok(()) => {
+            gate.steer_sent += 1;
+            Ok(true)
+        }
+        Err(_) => Ok(false),
     }
 }
 
@@ -19151,10 +19282,16 @@ async fn ai_cli_runtime(
     let protocol = cli_runtime::adapter_protocol(&adapter);
     let gemini_google_account = protocol == "gemini"
         && env_vars.as_ref().is_some_and(gemini_account::is_selected);
-    let account_binary = if gemini_google_account {
+    let use_agy = protocol == "gemini";
+    let account_binary = if use_agy {
         let started = std::time::Instant::now();
+        let label = if gemini_google_account {
+            "正在下载 Google Antigravity CLI"
+        } else {
+            "正在下载 Antigravity CLI"
+        };
         let binary = gemini_account::ensure_installed(|percent| {
-            let stage = format!("正在下载 Google Antigravity CLI · {percent}%");
+            let stage = format!("{label} · {percent}%");
             let text = encode_running_status_patch(&run_id, started.elapsed().as_secs(), &stage);
             let _ = app.emit("ai-cli-progress", serde_json::json!({ "runId": run_id, "text": text }));
         }).await?;
@@ -19276,11 +19413,6 @@ async fn ai_cli_runtime(
         let is_claude = protocol == "claude";
         let is_codex = protocol == "codex";
         let is_gemini = protocol == "gemini";
-        let google_gemini_channel = env_vars.as_ref().is_some_and(|env| {
-            is_gemini
-                && env_has_value(env, "GEMINI_API_KEY")
-                && env_value(env, "GOOGLE_GEMINI_BASE_URL").is_some_and(is_google_gemini_api)
-        });
         let is_kimi = protocol == "kimi";
         let is_dsh = protocol == "deepseek-harness";
         let is_zcode = protocol == "zcode";
@@ -19331,6 +19463,7 @@ async fn ai_cli_runtime(
         let steer_channel =
             ai_cli_steer_channel(&protocol, &binary, permission.as_deref(), &shell);
         let claude_stream_input = steer_channel == AiCliSteerChannel::ClaudeStreamInput;
+        let agy_stream_input = use_agy && steer_channel == AiCliSteerChannel::AgyStreamInput;
         let codex_app_server = steer_channel == AiCliSteerChannel::CodexAppServer;
         let codex_last_message_path = if is_codex && !codex_app_server {
             Some(temp_output_path_for_cwd(
@@ -19376,6 +19509,11 @@ async fn ai_cli_runtime(
         // of the one-shot `--prompt --json` path. Set in the is_zcode branch
         // only when the vendor bundle is resolvable.
         let mut zcode_app_server = false;
+        // 自定义网关 Grok 的隔离 GROK_HOME（目录 + 带 /v1 的 base_url）：grok 只认
+        // config.toml 里 [model.*] 声明的 reasoning_efforts，且目录必须稳定以保留 sessions。
+        let mut grok_custom_home: Option<(PathBuf, String)> = None;
+        // ZCode 原生 reasoningLevel 过线值（`off` 已映射为 `disabled`）。
+        let mut zcode_wire_effort: Option<String> = None;
         // The full turn prompt (workspace note + prompt + language directive)
         // for the app-server writer thread; the one-shot path keeps it in argv.
         let mut zcode_task: Option<String> = None;
@@ -19413,6 +19551,24 @@ async fn ai_cli_runtime(
             .as_ref()
             .and_then(|vars| env_value(vars, "UGS_THINKING_PLAN"))
             .and_then(|raw| dsh_log::parse_thinking_plan(Some(&raw)));
+
+        if is_kimi {
+            // Kimi Code CLI 没有 --effort flag；KIMI_MODEL_THINKING_EFFORT 会被 CLI
+            // 映射为 thinking:{type:'enabled',effort} 或 off -> thinking:{type:'disabled'}。
+            if let Some(level) =
+                cli_thinking_config::kimi_effort(thinking_plan.as_ref(), thinking_level.as_deref())
+            {
+                env_vars
+                    .get_or_insert_with(HashMap::new)
+                    .insert("KIMI_MODEL_THINKING_EFFORT".into(), level);
+            }
+        }
+        if is_zcode {
+            zcode_wire_effort = cli_thinking_config::zcode_wire_effort(
+                thinking_plan.as_ref(),
+                thinking_level.as_deref(),
+            );
+        }
 
         if is_codex {
             if codex_app_server {
@@ -19508,8 +19664,18 @@ async fn ai_cli_runtime(
             }
         } else if gemini_google_account {
             args.extend(gemini_account::launch_args(model.as_deref(), permission.as_deref(), &extra_workspace_paths));
+            gemini_account::push_effort_args(&mut args, thinking_level.as_deref());
+            workdir = cwd.as_deref().map(str::trim).map(PathBuf::from).filter(|path| path.is_dir());
+        } else if use_agy {
+            // All Gemini CLI channels now default to `agy` with inline
+            // `modelProvider: "gemini"` so API-key / KuroGemini channels avoid
+            // gemini-cli's aggressive 256KB prefix-folding cache regressions.
+            args.extend(gemini_account::api_launch_args(model.as_deref(), permission.as_deref(), &extra_workspace_paths));
+            gemini_account::push_effort_args(&mut args, thinking_level.as_deref());
             workdir = cwd.as_deref().map(str::trim).map(PathBuf::from).filter(|path| path.is_dir());
         } else if is_gemini {
+            // Temporarily deprecated legacy gemini-cli path (unreachable while
+            // `use_agy` covers all `protocol == "gemini"` runs).
             // Gemini CLI has its own headless/MCP flags. The prompt still goes
             // through stdin; an empty --prompt enables non-interactive mode
             // without hitting command-line length limits.
@@ -19545,11 +19711,7 @@ async fn ai_cli_runtime(
                 .as_deref()
                 .filter(|m| cli_runtime::should_pass_model(&adapter, m))
             {
-                let m = if google_gemini_channel {
-                    m.strip_prefix("models/").unwrap_or(m)
-                } else {
-                    m
-                };
+                let m = m.strip_prefix("models/").unwrap_or(m);
                 args.push("--model".into());
                 args.push(m.to_string());
             }
@@ -19876,9 +20038,46 @@ async fn ai_cli_runtime(
                 args.push("--model".into());
                 args.push(m.to_string());
             }
-            if handoff_turn {
-                if let Some(level) = thinking_level.as_deref() {
-                    args.extend(["--reasoning-effort".into(), level.to_string()]);
+            if let Some(level) =
+                cli_thinking_config::grok_effort(thinking_plan.as_ref(), thinking_level.as_deref())
+            {
+                args.extend(["--reasoning-effort".into(), level]);
+            }
+            // 自定义网关（非 xAI 默认 OAuth）：隔离 GROK_HOME + config.toml 声明
+            // reasoning_efforts 与 env_key="XAI_API_KEY"。OAuth（无自定义 baseUrl）
+            // 不写 GROK_HOME，沿用用户已登录的 ~/.grok。
+            if let Some(custom_base) = env_vars
+                .as_ref()
+                .and_then(|vars| {
+                    env_value(vars, "UGS_GROK_CUSTOM_BASE_URL")
+                        .or_else(|| env_value(vars, "GROK_MODELS_BASE_URL"))
+                })
+                .map(str::to_string)
+            {
+                let base_with_v1 = cli_thinking_config::grok_models_base_url(&custom_base);
+                let selected_model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+                    .unwrap_or("grok-4.6")
+                    .to_string();
+                if !args.iter().any(|arg| arg == &selected_model) {
+                    args.push("--model".into());
+                    args.push(selected_model.clone());
+                }
+                if let Some(home_dir) = user_home_dir() {
+                    let grok_home =
+                        cli_thinking_config::grok_custom_home_dir(&home_dir, &base_with_v1);
+                    let config_path = grok_home.join("config.toml");
+                    let content =
+                        cli_thinking_config::grok_custom_config_toml(&base_with_v1, &selected_model);
+                    if std::fs::read_to_string(&config_path).ok().as_deref()
+                        != Some(content.as_str())
+                    {
+                        std::fs::write(&config_path, content.as_bytes())
+                            .map_err(|e| format!("写入 Grok 网关配置失败: {e}"))?;
+                    }
+                    grok_custom_home = Some((grok_home, base_with_v1));
                 }
             }
 
@@ -19953,18 +20152,61 @@ async fn ai_cli_runtime(
                 // gets the ~32767-char CreateProcess ceiling).
                 zcode_node_entry = Some(entry.to_string_lossy().to_string());
             }
+            // ZCode v2 注册表（~/.zcode/v2/provider_config.json）支持通过
+            // ZCODE_PERSONAL_PROVIDER_CONFIG_FILE + ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+            // 成对覆盖。生成合并后的临时 personal JSON（含选中模型 personalModelIds、
+            // 渠道 apiKey/baseUrl），不改动用户原文件；缺一个变量 ZCode 会拒绝启动，
+            // 所以必须两者都就绪才注入。
+            if let Some(home_dir) = user_home_dir() {
+                let zcode_model_ref = cli_thinking_config::zcode_model_string(
+                    model.as_deref(),
+                    env_vars.as_ref(),
+                )
+                .map(|selected| cli_thinking_config::zcode_provider_and_model(&selected));
+                let personal_src = std::fs::read_to_string(
+                    home_dir.join(".zcode").join("v2").join("provider_config.json"),
+                )
+                .ok();
+                let personal_json = cli_thinking_config::zcode_personal_provider_json(
+                    personal_src.as_deref(),
+                    env_vars.as_ref().and_then(|vars| env_value(vars, "ZCODE_API_KEY")),
+                    env_vars.as_ref().and_then(|vars| env_value(vars, "ZCODE_BASE_URL")),
+                    zcode_model_ref.as_ref(),
+                );
+                let personal_path =
+                    managed_temp_path(cwd.as_deref(), "sidecar", "ugs-zcode-personal", "json");
+                if std::fs::write(&personal_path, personal_json.as_bytes()).is_ok() {
+                    if let Some(builtin_path) = cli_thinking_config::find_zcode_builtin_json(
+                        &home_dir,
+                        zcode_node_entry.as_deref(),
+                    ) {
+                        temp_files.push(TempFileGuard::new(personal_path.clone()));
+                        let vars = env_vars.get_or_insert_with(HashMap::new);
+                        vars.insert(
+                            "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE".into(),
+                            personal_path.to_string_lossy().into_owned(),
+                        );
+                        vars.insert(
+                            "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE".into(),
+                            builtin_path.to_string_lossy().into_owned(),
+                        );
+                    } else {
+                        let _ = std::fs::remove_file(&personal_path);
+                    }
+                }
+            }
             if !zcode_app_server {
                 args.push("--prompt".into());
                 args.push(task);
                 args.push("--json".into());
-                if handoff_turn {
-                    if let Some(selected) = model.as_deref().filter(|value| !value.trim().is_empty()) {
-                        let selected = if selected.contains('/') { selected.to_string() } else { format!("zai/{selected}") };
-                        args.extend(["--model".into(), selected]);
-                    }
-                    if let Some(level) = thinking_level.as_deref() {
-                        args.extend(["--effort".into(), level.to_string()]);
-                    }
+                if let Some(selected) =
+                    cli_thinking_config::zcode_model_string(model.as_deref(), env_vars.as_ref())
+                {
+                    let selected = if selected.contains('/') { selected } else { format!("zai/{selected}") };
+                    args.extend(["--model".into(), selected]);
+                }
+                if let Some(level) = zcode_wire_effort.as_deref() {
+                    args.extend(["--effort".into(), level.to_string()]);
                 }
                 match permission.as_deref().unwrap_or("full") {
                     "readonly" => {
@@ -20015,9 +20257,70 @@ async fn ai_cli_runtime(
                 task.push_str(&language_directive);
             }
             minimax_prompt = Some(task);
-            let model_arg = model
-                .as_deref()
-                .filter(|m| cli_runtime::should_pass_model(&adapter, m));
+            // 选了思考档位时：mcode 本地会按 roster 模型的 thinking.effortOptions
+            // 校验 --effort（缺失直接 exit 2），且 --model 必须是 provider/model。
+            // 用临时 --config YAML 注册 custom_provider:ugs/<model>（effortOptions
+            // 五档齐全），不动用户 ~/.minimax/config.yaml；未选档保持原行为。
+            let mcode_effort = cli_thinking_config::selected_wire_effort(
+                thinking_plan.as_ref(),
+                thinking_level.as_deref(),
+                "cli-minimax-effort",
+            )
+            .filter(|level| matches!(level.as_str(), "low" | "medium" | "high" | "xhigh" | "max"));
+            let mut mcode_model_override: Option<String> = None;
+            let mut mcode_config_arg: Option<String> = None;
+            if let Some(level) = mcode_effort.as_deref() {
+                let raw_model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        env_vars
+                            .as_ref()
+                            .and_then(|vars| env_value(vars, "UGS_MCODE_MODEL"))
+                            .map(str::to_string)
+                    });
+                let model_id = raw_model
+                    .as_deref()
+                    .map(cli_thinking_config::mcode_bare_model_id)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| "MiniMax-M4".to_string());
+                if let Some(home_dir) = user_home_dir() {
+                    let base_yaml =
+                        std::fs::read_to_string(home_dir.join(".minimax").join("config.yaml")).ok();
+                    let base_url = env_vars
+                        .as_ref()
+                        .and_then(|vars| env_value(vars, "UGS_MCODE_BASE_URL"));
+                    let api_key = env_vars.as_ref().and_then(|vars| {
+                        env_value(vars, "UGS_MCODE_API_KEY")
+                            .or_else(|| env_value(vars, "MCODE_PROVIDER_API_KEY"))
+                    });
+                    if let Ok(Some(yaml_text)) = cli_thinking_config::mcode_thinking_config_yaml(
+                        base_yaml.as_deref(),
+                        &model_id,
+                        base_url,
+                        api_key,
+                        level,
+                    ) {
+                        let config_path =
+                            managed_temp_path(cwd.as_deref(), "sidecar", "ugs-mcode-config", "yaml");
+                        if std::fs::write(&config_path, yaml_text.as_bytes()).is_ok() {
+                            mcode_config_arg =
+                                Some(format!("--config={}", config_path.to_string_lossy()));
+                            mcode_model_override =
+                                Some(format!("custom_provider:ugs/{model_id}"));
+                            temp_files.push(TempFileGuard::new(config_path));
+                        }
+                    }
+                }
+            }
+            let model_arg_owned = mcode_model_override.or_else(|| {
+                model
+                    .as_deref()
+                    .filter(|m| cli_runtime::should_pass_model(&adapter, m))
+                    .map(str::to_string)
+            });
             let cwd_arg = cwd.as_deref().map(str::trim).filter(|dir| {
                 !dir.is_empty() && std::path::Path::new(dir).is_dir()
             });
@@ -20026,10 +20329,17 @@ async fn ai_cli_runtime(
             }
             args.extend(mcode_stream::exec_args(
                 cwd_arg,
-                model_arg,
-                thinking_level.as_deref(),
+                model_arg_owned.as_deref(),
+                mcode_effort.as_deref(),
                 permission.as_deref(),
             ));
+            if let Some(config_arg) = mcode_config_arg {
+                if args.first().map(String::as_str) == Some("exec") {
+                    args.insert(1, config_arg);
+                } else {
+                    args.push(config_arg);
+                }
+            }
         } else {
             // The prompt is fed via stdin (not a positional arg) so large
             // aggregation prompts can't hit the OS command-line length limit
@@ -20223,7 +20533,7 @@ async fn ai_cli_runtime(
             }
         }
 
-        let mut cmd = if gemini_google_account {
+        let mut cmd = if use_agy {
             build_launch_command(&binary, &args, &None)
         } else if let Some(entry) = dsh_node_entry.as_deref() {
             // dsh direct-node launch: `node <bin.js> --profile headless <task>`.
@@ -20265,16 +20575,24 @@ async fn ai_cli_runtime(
                 }
             }
         }
+        if use_agy {
+            // `agy` spawns `--bg-updater` with its own visible console even under CREATE_NO_WINDOW.
+            cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+        }
         if let Some(env) = env_vars.as_ref() {
             if gemini_google_account {
                 gemini_account::configure(&mut cmd, env)?;
-            } else if google_gemini_channel {
-                configure_google_gemini_cli(&mut cmd, env);
+            } else if use_agy {
+                gemini_account::configure_api(&mut cmd, env)?;
             } else if is_grok {
                 // OAuth (grok login) means no XAI_API_KEY to configure, but the
                 // spawn still needs an egress proxy when the machine has one.
                 configure_cli_https_proxy(&mut cmd, env, GROK_CLI_CHAT_PROXY_ORIGIN);
             }
+        }
+        if let Some((ref grok_home, ref grok_base)) = grok_custom_home {
+            cmd.env("GROK_HOME", grok_home);
+            cmd.env("GROK_MODELS_BASE_URL", grok_base);
         }
         if let Some(key) = codex_channel_key.as_deref() {
             // The channel credential, exported under the variable the selected
@@ -20407,6 +20725,12 @@ async fn ai_cli_runtime(
         } else {
             None
         };
+        let agy_stdin = if agy_stream_input {
+            cli_startup_step(&mut child, &run_id, || stdin_pipe.take().map(PipeWriter::new).transpose())?
+        } else {
+            None
+        };
+        let agy_gate = Arc::new(Mutex::new(AgyTurnGate::default()));
         // zcode app-server protocol state: the session id (populated by the
         // reader from the `session/create`/`session/resume` response) and the
         // startup error slot the writer fills when the handshake fails.
@@ -20444,12 +20768,22 @@ async fn ai_cli_runtime(
                     pending: Arc::clone(&zcode_pending),
                 }),
             );
+        } else if let Some(stdin) = agy_stdin.as_ref() {
+            register_ai_cli_steer(
+                &run_id,
+                ActiveAiCliSteer::Agy(ActiveAgySteer {
+                    stdin: Arc::clone(stdin),
+                    gate: Arc::clone(&agy_gate),
+                }),
+            );
         }
 
         let writer_stdin = codex_stdin.clone();
         let writer_claude_stdin = claude_stdin.clone();
+        let writer_agy_stdin = agy_stdin.clone();
         let claude_startup_error = Arc::new(Mutex::new(None::<String>));
         let writer_claude_startup_error = Arc::clone(&claude_startup_error);
+        let writer_agy_startup_error = Arc::clone(&claude_startup_error);
         let writer_thread_id = Arc::clone(&codex_thread_id);
         let writer_turn_id = Arc::clone(&codex_turn_id);
         let writer_startup_error = Arc::clone(&codex_startup_error);
@@ -20462,8 +20796,12 @@ async fn ai_cli_runtime(
         let writer_zcode_session_id = Arc::clone(&zcode_session_id);
         let writer_zcode_startup_error = Arc::clone(&zcode_startup_error);
         let writer_zcode_task = zcode_task.clone();
-        let writer_zcode_model = if handoff_turn && is_zcode { model.clone() } else { None };
-        let writer_zcode_effort = if handoff_turn && is_zcode { thinking_level.clone() } else { None };
+        let writer_zcode_model = if is_zcode {
+            cli_thinking_config::zcode_model_string(model.as_deref(), env_vars.as_ref())
+        } else {
+            None
+        };
+        let writer_zcode_effort = if is_zcode { zcode_wire_effort.clone() } else { None };
         let writer_resume = resume;
         let writer_resume_session_id = session_id.clone();
         let stdin_slot = stream_slot.clone();
@@ -20640,16 +20978,12 @@ async fn ai_cli_runtime(
                         "params": { "sessionId": resume_sid.unwrap() }
                     })
                 } else {
-                    let mut params = serde_json::json!({ "workspace": workspace, "mode": mode });
-                    if let Some(selected) = writer_zcode_model.as_deref().filter(|value| !value.trim().is_empty()) {
-                        let (provider, id) = selected.split_once('/').unwrap_or(("zai", selected));
-                        let mut model = serde_json::json!({ "providerId": provider, "modelId": id });
-                        if let Some(level) = writer_zcode_effort.as_deref() {
-                            model["options"] = serde_json::json!({ "reasoningLevel": level });
-                        }
-                        params["model"] = model;
-                    }
-                    if let Some(level) = writer_zcode_effort.as_deref() { params["thoughtLevel"] = serde_json::json!(level); }
+                    let params = cli_thinking_config::zcode_session_create_params(
+                        &workspace,
+                        mode,
+                        writer_zcode_model.as_deref(),
+                        writer_zcode_effort.as_deref(),
+                    );
                     serde_json::json!({
                         "method": "session/create",
                         "id": "ugs-zcode-session",
@@ -20675,6 +21009,22 @@ async fn ai_cli_runtime(
                         return;
                     }
                 };
+                // session/resume 会忽略创建/恢复参数里的 thoughtLevel，统一在拿到
+                // session_id 后、subscribe/send 前用 setModel / setThoughtLevel 显式
+                // 落档（两者与 send 在同一 session 锁下串行执行）。注意 params 不能带 workspace。
+                if let Some(set_msg) = cli_thinking_config::zcode_set_reasoning_message(
+                    &session_id,
+                    writer_zcode_model.as_deref(),
+                    writer_zcode_effort.as_deref(),
+                ) {
+                    if let Err(error) = write_zcode_protocol_message(&stdin, &set_msg) {
+                        set_codex_startup_error(
+                            &writer_zcode_startup_error,
+                            format!("ZCode 思考档位设置写入失败：{error}"),
+                        );
+                        return;
+                    }
+                }
                 // Subscribe BEFORE send: the runtime's session-event gate only
                 // starts pushing `session/event` deltas once `deliveryKind` is
                 // set, so skipping this yields no live stream at all.
@@ -20712,6 +21062,23 @@ async fn ai_cli_runtime(
                     );
                 }
             })
+        } else if agy_stream_input {
+            // Keep stdin open past the first prompt: steered messages are written
+            // onto this same PipeWriter and run as subsequent turns in the same
+            // native agy conversation. stdin closes on the final `result`.
+            std::thread::spawn(move || {
+                let _slot = stdin_slot;
+                if let Some(stdin) = writer_agy_stdin {
+                    if let Err(error) = stdin
+                        .write_bytes_until_closed(gemini_account::prompt_message(&prompt).into_bytes())
+                    {
+                        set_codex_startup_error(
+                            &writer_agy_startup_error,
+                            format!("Gemini 初始输入写入失败：{error}"),
+                        );
+                    }
+                }
+            })
         } else if is_minimax {
             let body = mcode_stream::stdin_body(minimax_prompt.as_deref().unwrap_or(&prompt));
             std::thread::spawn(move || {
@@ -20734,7 +21101,7 @@ async fn ai_cli_runtime(
             std::thread::spawn(move || {
                 let _slot = stdin_slot;
                 if let Some(mut stdin) = stdin_pipe {
-                    let prompt = if gemini_google_account {
+                    let prompt = if use_agy {
                         gemini_account::prompt_message(&prompt)
                     } else {
                         prompt
@@ -20767,6 +21134,8 @@ async fn ai_cli_runtime(
         let parse_zcode = is_zcode && !zcode_app_server;
         let parse_zcode_app_server = is_zcode && zcode_app_server;
         let claude_stdin_reader = claude_stdin.clone();
+        let agy_stdin_reader = agy_stdin.clone();
+        let agy_gate_reader = Arc::clone(&agy_gate);
         let zcode_session_id_reader = Arc::clone(&zcode_session_id);
         let zcode_startup_error_reader = Arc::clone(&zcode_startup_error);
         let zcode_pending_reader = Arc::clone(&zcode_pending);
@@ -20940,6 +21309,10 @@ async fn ai_cli_runtime(
             };
             let mut init_done = false;
             let mut account_stream = gemini_account::Stream::default();
+            // Set after a non-final agy turn `result` when queued steer turns
+            // still need to run; inserts a paragraph break before the next
+            // turn's first assistant text in both `acc` and live progress.
+            let mut agy_separate_next_turn = false;
             // Surface the `requesting` status once so the gap between session
             // init and the first token isn't filled only by "still running"
             // heartbeats (a slow first token on a cold/large request can take
@@ -21626,7 +21999,7 @@ async fn ai_cli_runtime(
                         Err(_) => continue,
                     };
                     if parse_gemini {
-                        let events = if gemini_google_account {
+                        let events = if use_agy {
                             account_stream.events(v)
                         } else {
                             [Some(v), None]
@@ -21655,6 +22028,19 @@ async fn ai_cli_runtime(
                                         if let Some(tx) =
                                             v.get("content").and_then(|content| content.as_str())
                                         {
+                                            if use_agy && agy_separate_next_turn {
+                                                if !acc.trim().is_empty() {
+                                                    if !acc.ends_with('\n') {
+                                                        acc.push('\n');
+                                                        progress.push("\n");
+                                                    }
+                                                    if !acc.ends_with("\n\n") {
+                                                        acc.push('\n');
+                                                        progress.push("\n");
+                                                    }
+                                                }
+                                                agy_separate_next_turn = false;
+                                            }
                                             acc.push_str(tx);
                                             progress.push(tx);
                                             received_content_reader.store(true, Ordering::Relaxed);
@@ -21678,13 +22064,31 @@ async fn ai_cli_runtime(
                                     }
                                 }
                                 Some("result") => {
-                                    if gemini_google_account {
-                                        if let Some(error) = claude_result_failure(&v) {
+                                    if use_agy {
+                                        let failure = claude_result_failure(&v);
+                                        let mut continue_turns = false;
+                                        if let Some(stdin) = agy_stdin_reader.as_ref() {
+                                            if let Ok(mut gate) = agy_gate_reader.lock() {
+                                                continue_turns = gate.record_result(failure.is_some());
+                                            }
+                                            if !continue_turns {
+                                                // All accepted steer turns have
+                                                // finished (or this turn failed):
+                                                // close stdin so agy exits on its
+                                                // own and stop accepting steers.
+                                                close_claude_stream_input(stdin);
+                                            }
+                                        }
+                                        if continue_turns {
+                                            agy_separate_next_turn = true;
+                                        } else {
+                                            stream_result_seen_reader.store(true, Ordering::Relaxed);
+                                        }
+                                        if let Some(error) = failure {
                                             if let Ok(mut slot) = claude_stream_error_reader.lock() {
                                                 *slot = Some(error);
                                             }
                                         }
-                                        stream_result_seen_reader.store(true, Ordering::Relaxed);
                                     }
                                     if v.get("stats").is_some_and(serde_json::Value::is_object) {
                                         if let Ok(mut current) = cli_usage_reader.lock() {
@@ -22200,7 +22604,7 @@ async fn ai_cli_runtime(
 
         // Reap inherited orphans before draining their inherited pipe handles.
         if let Some(job) = take_ai_cli_job(&run_id) { kill_job_processes(job); close_job_handle(job); }
-        if let Some(stdin) = codex_stdin.as_ref().or(claude_stdin.as_ref()).or(zcode_stdin.as_ref()) { stdin.close(); }
+        if let Some(stdin) = codex_stdin.as_ref().or(claude_stdin.as_ref()).or(zcode_stdin.as_ref()).or(agy_stdin.as_ref()) { stdin.close(); }
         let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut drain_error = native_background::join_until(stdin_handle, drain_deadline).err();
         #[cfg(test)]
@@ -22280,11 +22684,16 @@ async fn ai_cli_runtime(
             }
         }
 
-        if gemini_google_account && matches!(&wait_result, Ok(WaitOutcome::Exited(status)) if status.success())
+        if use_agy && matches!(&wait_result, Ok(WaitOutcome::Exited(status)) if status.success())
             && !stream_result_seen.load(Ordering::Relaxed)
         {
+            let msg = if gemini_google_account {
+                "Google 账号调用未返回完成事件。请检查登录状态后重试。"
+            } else {
+                "Gemini (agy) 调用未返回完成事件。请检查 API Key、网关地址或模型配置后重试。"
+            };
             return Err(append_cli_error_context(
-                "Google 账号调用未返回完成事件。请检查登录状态后重试。".into(),
+                msg.into(),
                 &output,
                 &stderr,
             ));
@@ -24326,6 +24735,48 @@ mod tests {
     }
 
     #[test]
+    fn agy_stream_input_help_probe_requires_stream_json_flag() {
+        assert!(agy_help_supports_stream_input(
+            "--input-format <format>  Input format: text or stream-json"
+        ));
+        assert!(!agy_help_supports_stream_input("--output-format stream-json"));
+        assert!(!agy_help_supports_stream_input(""));
+    }
+
+    #[test]
+    fn agy_turn_gate_waits_for_accepted_steer_turns_before_closing() {
+        // No steer queued: the first result finishes the run and closes.
+        let mut solo = AgyTurnGate::default();
+        assert!(!solo.record_result(false));
+        assert!(solo.closing);
+
+        // One steer accepted during turn 1: turn 1's result keeps running,
+        // turn 2's result closes. A second steer during turn 2 extends it again.
+        let mut steered = AgyTurnGate {
+            steer_sent: 1,
+            ..AgyTurnGate::default()
+        };
+        assert!(steered.record_result(false));
+        assert!(!steered.closing);
+        steered.steer_sent += 1;
+        assert!(steered.record_result(false));
+        assert!(!steered.closing);
+        assert!(!steered.record_result(false));
+        assert!(steered.closing);
+        // Once closing, extra queued counts never reopen the pipe.
+        steered.steer_sent += 1;
+        assert!(!steered.record_result(false));
+
+        // A failed turn closes immediately even if steer text was written.
+        let mut failed = AgyTurnGate {
+            steer_sent: 2,
+            ..AgyTurnGate::default()
+        };
+        assert!(!failed.record_result(true));
+        assert!(failed.closing);
+    }
+
+    #[test]
     fn codex_app_server_switch_defaults_on_with_an_opt_out() {
         assert!(codex_app_server_env_enabled(None));
         for value in ["1", "true", "TRUE", "yes", " on "] {
@@ -26113,6 +26564,44 @@ diff --git a/Source/Keep.cpp b/Source/Keep.cpp\n\
     }
 
     #[test]
+    fn vcs_status_paths_exclude_engine_output_and_generated_files() {
+        for path in [
+            "Engine/Binaries/DotNET/UnrealBuildTool.exe",
+            "Game/Intermediate/Build/Win64/Definitions.h",
+            "Game/Plugins/MapCheckExtensions/Intermediate/Build/Settings.generated.h",
+            "Game/DerivedDataCache/Compressed.ddp",
+            "Game/Saved/Logs/Moon.log",
+            "Game/StagedBuilds/Windows/Game.exe",
+            "Game/.vs/Game/v17/.suo",
+            "Unity/Library/PackageCache/Package/Editor.cs",
+            "Unity/Temp/UnityTempFile",
+            "Unity/obj/Debug/Assembly-CSharp.dll",
+            "Unity/Logs/AssetImportWorker.log",
+            "Unity/UserSettings/EditorUserSettings.asset",
+            "Unity/MemoryCaptures/capture.snap",
+            "Godot/.godot/imported/texture.ctex",
+            "Source/Settings.generated.h",
+            "Source/Settings.gen.cpp",
+            "Source/Settings.GENERATED.HPP",
+            "Source\\Intermediate\\Settings.cpp",
+        ] {
+            assert!(vcs_status_path_excluded(path), "should exclude {path}");
+        }
+        for path in [
+            "Source/Main.cpp",
+            "Source/Generated/HandWritten.cpp",
+            "Source/Build/CustomBuild.cs",
+            "Source/TempConverter.cpp",
+            "Content/IntermediateNotes.md",
+            "Config/DefaultEngine.ini",
+            "Unity/Packages/manifest.json",
+            "Unity/ProjectSettings/ProjectVersion.txt",
+        ] {
+            assert!(!vcs_status_path_excluded(path), "should keep {path}");
+        }
+    }
+
+    #[test]
     fn git_status_collection_skips_ultragamestudio_without_gitignore() {
         let root = std::env::temp_dir().join(format!(
             "ultragamestudio-git-skip-{}-{}",
@@ -26780,6 +27269,105 @@ fn disable_main_webview_f5_refresh(window: &tauri::WebviewWindow) -> tauri::Resu
     })
 }
 
+#[cfg(windows)]
+fn configure_main_webview_microphone_permission(
+    window: &tauri::WebviewWindow,
+) -> tauri::Result<()> {
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+            COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+            ICoreWebView2PermissionRequestedEventArgs2,
+        },
+        PermissionRequestedEventHandler,
+    };
+    use windows::{core::Interface, Win32::System::Com::CoTaskMemFree};
+
+    window.with_webview(|webview| {
+        let core = match unsafe { webview.controller().CoreWebView2() } {
+            Ok(core) => core,
+            Err(error) => {
+                log::warn!("failed to get CoreWebView2 for microphone permission: {error}");
+                return;
+            }
+        };
+        let handler = PermissionRequestedEventHandler::create(Box::new(|_, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+                if args.PermissionKind(&mut kind).is_err()
+                    || kind.0 != COREWEBVIEW2_PERMISSION_KIND_MICROPHONE.0
+                {
+                    return Ok(());
+                }
+                let mut raw_uri = windows::core::PWSTR::null();
+                if args.Uri(&mut raw_uri).is_err() {
+                    return Ok(());
+                }
+                let uri_str = raw_uri.to_string().unwrap_or_default();
+                if !raw_uri.0.is_null() {
+                    CoTaskMemFree(Some(raw_uri.0 as *const core::ffi::c_void));
+                }
+                if !is_allowed_microphone_origin(&uri_str) {
+                    return Ok(());
+                }
+                if let Err(error) = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW) {
+                    log::warn!("failed to set microphone permission allow: {error}");
+                    return Ok(());
+                }
+                if let Ok(args2) = args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
+                    if let Err(error) = args2.SetHandled(true) {
+                        log::warn!("failed to set microphone permission handled: {error}");
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        if let Err(error) = unsafe { core.add_PermissionRequested(&handler, &mut token) } {
+            log::warn!("failed to register microphone permission handler: {error}");
+        }
+    })
+}
+
+#[cfg(any(windows, test))]
+fn is_allowed_microphone_origin(uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(uri.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https" | "tauri") {
+        return false;
+    }
+    matches!(
+        parsed.host_str(),
+        Some("tauri.localhost" | "localhost" | "127.0.0.1")
+    )
+}
+
+#[cfg(test)]
+mod microphone_permission_tests {
+    use super::is_allowed_microphone_origin;
+
+    #[test]
+    fn allows_app_and_local_dev_origins_only_for_microphone() {
+        assert!(is_allowed_microphone_origin("http://tauri.localhost/index.html"));
+        assert!(is_allowed_microphone_origin("https://tauri.localhost/"));
+        assert!(is_allowed_microphone_origin("tauri://localhost/"));
+        assert!(is_allowed_microphone_origin("http://localhost:1420/"));
+        assert!(is_allowed_microphone_origin("http://127.0.0.1:5189/"));
+
+        assert!(!is_allowed_microphone_origin(
+            "https://tauri.localhost.evil.com/"
+        ));
+        assert!(!is_allowed_microphone_origin("https://evil.com/"));
+        assert!(!is_allowed_microphone_origin("http://localhost.evil.com/"));
+        assert!(!is_allowed_microphone_origin("file:///C:/microphone.html"));
+        assert!(!is_allowed_microphone_origin("javascript:alert(1)"));
+        assert!(!is_allowed_microphone_origin("not a url"));
+        assert!(!is_allowed_microphone_origin(""));
+    }
+}
+
 #[cfg(any(windows, test))]
 fn merge_windows_webview2_browser_args(existing: Option<&str>) -> String {
     const DISABLED_FEATURES: &[&str] = &[
@@ -26892,6 +27480,10 @@ pub fn run() {
                 #[cfg(windows)]
                 if let Err(error) = disable_main_webview_f5_refresh(&window) {
                     log::warn!("failed to configure main webview F5 handling: {error}");
+                }
+                #[cfg(windows)]
+                if let Err(error) = configure_main_webview_microphone_permission(&window) {
+                    log::warn!("failed to configure main webview microphone permission: {error}");
                 }
                 let window_to_hide = window.clone();
                 window.on_window_event(move |event| {
@@ -27056,6 +27648,7 @@ pub fn run() {
             preview_office_document,
             read_image_thumbnail,
             file_exists,
+            local_path_is_directory,
             read_local_file_for_upload,
             knowledge_base_scan_files,
             save_clipboard_image,

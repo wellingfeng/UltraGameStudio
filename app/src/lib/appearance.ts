@@ -10,6 +10,7 @@ export const BUILTIN_STYLE_PRESETS = [
   'aurora',
   'daylight',
   'ember',
+  'wave-cyan',
   'campbell',
   'campbell-powershell',
   'one-half-dark',
@@ -186,6 +187,19 @@ export const STYLE_PRESETS: Record<BuiltinStylePresetId, StylePresetDefinition> 
         '#4f3a29',
         '#f5843e',
         '#3fb8a8',
+      ],
+    },
+    'wave-cyan': {
+      id: 'wave-cyan',
+      labelKey: 'settings.appearancePresetWaveCyan',
+      descriptionKey: 'settings.appearancePresetWaveCyanDescription',
+      colorScheme: 'dark',
+      swatches: [
+        '#070b11',
+        '#0e1622',
+        '#26384f',
+        '#39d7ff',
+        '#b388ff',
       ],
     },
     campbell: {

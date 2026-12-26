@@ -402,6 +402,26 @@ fn describe_tool_call(name: &str, input: &Value) -> String {
                 None => "正在读取项目文件…".into(),
             }
         }
+        "query_project_history" => {
+            let op = input["operation"].as_str().unwrap_or("");
+            let path = input["path"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            match (op, path) {
+                ("status", _) => "正在查询版本控制状态…".into(),
+                ("log", Some(path)) => format!("正在查看 {} 的版本历史…", short_path_label(path)),
+                ("log", None) => "正在查看项目提交历史…".into(),
+                ("show", _) => {
+                    let rev = input["revision"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+                    format!("正在读取版本 {} 的改动…", short_label(rev, 24))
+                }
+                ("diff", Some(path)) => format!("正在对比 {} 的版本差异…", short_path_label(path)),
+                ("diff", None) => "正在对比版本差异…".into(),
+                ("blame", Some(path)) => format!("正在追溯 {} 的逐行修改来源…", short_path_label(path)),
+                ("blame", None) => "正在追溯代码修改来源…".into(),
+                ("file", Some(path)) => format!("正在读取 {} 的历史版本…", short_path_label(path)),
+                ("file", None) => "正在读取历史版本文件…".into(),
+                _ => "正在查询项目版本历史…".into(),
+            }
+        }
         _ => format!("正在执行工具 {}…", short_label(name, 32)),
     }
 }

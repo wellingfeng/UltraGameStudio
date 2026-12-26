@@ -353,7 +353,6 @@ export function FilePreviewTabs({ children }: { children: ReactNode }) {
 
   return <>
     <div ref={listRef} className="ugs-preview-tabs" role="tablist" aria-label="会话与文件预览"
-      data-tauri-drag-region="false"
       data-file-preview-ignore-outside-pointer="true"
       onDoubleClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {

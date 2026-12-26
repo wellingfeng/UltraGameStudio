@@ -29,6 +29,24 @@ describe('convertInlineHtml', () => {
     expect(convertInlineHtml('a<br/>b')).toBe('a\nb');
   });
 
+  it('protects <br> inside GFM table cells instead of splitting the row', () => {
+    const md = '| 优先级 | 改动 | 收益 |\n| --- | --- | --- |\n| **P0** | ① 第一<br>② 第二<br/>③ 第三 | 收益高 |';
+    const out = convertInlineHtml(md);
+    const mark = String.fromCharCode(0xe002);
+    expect(out).toBe(`| 优先级 | 改动 | 收益 |\n| --- | --- | --- |\n| **P0** | ① 第一${mark}② 第二${mark}③ 第三 | 收益高 |`);
+    expect(out.split('\n')).toHaveLength(3);
+  });
+
+  it('keeps non-table prose with a pipe converting <br> to newline', () => {
+    expect(convertInlineHtml('foo | bar<br>baz')).toBe('foo | bar\nbaz');
+  });
+
+  it('leaves <br> inside inline code of a table cell untouched', () => {
+    const md = '| a | b |\n| --- | --- |\n| `<br>`<br>x | y |';
+    const mark = String.fromCharCode(0xe002);
+    expect(convertInlineHtml(md)).toBe(`| a | b |\n| --- | --- |\n| \`<br>\`${mark}x | y |`);
+  });
+
   it('unwraps drop-only tags like <u> and <span>', () => {
     expect(convertInlineHtml('<u>x</u> <span>y</span>')).toBe('x y');
   });

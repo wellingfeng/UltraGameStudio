@@ -386,9 +386,8 @@ pub fn resolve_command_path(command: &str) -> Option<PathBuf> {
             return Some(path);
         }
     }
-    // Official Grok installer lands the active binary in ~/.grok/bin and
-    // prepends that directory. An older npm shim (@xai-official/grok 1.0.x)
-    // often stays earlier on a stale PATH and rejects every non-Grok model id.
+    // The unified 2.x agent-host entry point carries subscription third-party
+    // models; legacy grok 1.x and older npm shims do not.
     if command.eq_ignore_ascii_case("grok") {
         if let Some(path) = preferred_grok_path() {
             return Some(path);
@@ -459,9 +458,15 @@ fn preferred_grok_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
         .or_else(|| home_dir().map(|home| home.join(".grok")))?;
-    let name = if cfg!(windows) { "grok.exe" } else { "grok" };
-    let exe = root.join("bin").join(name);
-    exe.is_file().then_some(exe)
+    let names = if cfg!(windows) {
+        ["agent-host.exe", "grok.exe"]
+    } else {
+        ["agent-host", "grok"]
+    };
+    names
+        .iter()
+        .map(|name| root.join("bin").join(name))
+        .find(|path| path.is_file())
 }
 
 fn preferred_codex_path() -> Option<PathBuf> {
@@ -960,6 +965,35 @@ mod tests {
     fn zcode_adapter_mapping() {
         assert_eq!(adapter_binary("zcode"), "zcode");
         assert_eq!(adapter_protocol("zcode"), "zcode");
+    }
+
+    #[test]
+    fn grok_resolution_prefers_unified_binary() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!("ugs-grok-entry-{}", std::process::id()));
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let name = if cfg!(windows) { ".exe" } else { "" };
+        let unified = bin.join(format!("agent-host{name}"));
+        let legacy = bin.join(format!("grok{name}"));
+        fs::write(&unified, b"unified").unwrap();
+        fs::write(&legacy, b"legacy").unwrap();
+        let previous = std::env::var_os("GROK_HOME");
+        std::env::set_var("GROK_HOME", &root);
+        let result = (|| {
+            assert_eq!(resolve_launch_binary("grok").as_deref(), unified.to_str());
+            fs::remove_file(&unified).unwrap();
+            assert_eq!(resolve_launch_binary("grok").as_deref(), legacy.to_str());
+        })();
+        match previous {
+            Some(value) => std::env::set_var("GROK_HOME", value),
+            None => std::env::remove_var("GROK_HOME"),
+        }
+        let _ = fs::remove_dir_all(root);
+        result
     }
 
     #[test]

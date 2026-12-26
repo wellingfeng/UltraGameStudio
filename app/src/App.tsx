@@ -3,6 +3,7 @@ import Sidebar from '@/panels/Sidebar';
 import { MainSurfaceProvider } from '@/components/MainSurface';
 import WorkspaceToolsLayout from '@/components/floatingTools/WorkspaceToolsLayout';
 import ProjectFileTree from '@/panels/ProjectFileTree';
+import FilePreviewLightboxHost from '@/components/ai/FilePreviewLightboxHost';
 import ScheduledTaskRunner from '@/components/ScheduledTaskRunner';
 import MessagePlatformRunner from '@/components/MessagePlatformRunner';
 import BackgroundJobRunner from '@/components/BackgroundJobRunner';
@@ -83,6 +84,7 @@ export default function App() {
         </div>
         <StatusBar />
         <StartupStorageMigrationOverlay progress={startupMigration.progress} />
+        <FilePreviewLightboxHost />
       </TitleBarLayout>
     </div>
     </MainSurfaceProvider>

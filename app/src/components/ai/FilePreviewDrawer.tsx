@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,6 +22,8 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  PanelRight,
+  Scan,
   Video,
   X,
 } from 'lucide-react';
@@ -43,6 +46,7 @@ import { readWorkspaceFileDiffOnDemand } from '@/lib/scanHost';
 import { useResizableWidth } from '@/lib/useResizableWidth';
 import {
   displayFileRefPath,
+  isImageFileRef,
   parentDirectoryPath,
   type FileRef,
 } from './lib/filePath';
@@ -55,8 +59,16 @@ import PdfPreview from './PdfPreview';
 import CopyButton from './CopyButton';
 import { directImagePreviewSource } from './lib/imagePreview';
 import ImagePreviewPane from './ImagePreviewPane';
-import PreviewZoomControls from './PreviewZoomControls';
+import ModelViewer from './ModelViewer';
+import PreviewZoomControls, { PREVIEW_FLOATING_BAR_CLASS } from './PreviewZoomControls';
 import { useCtrlWheelZoom, usePreviewZoom } from './lib/previewZoom';
+import { attachAutoHideScroll } from '@/hooks/useAutoHideScroll';
+import { isPreviewableModelPath } from './lib/modelLink';
+import {
+  openFilePreviewMode,
+  useFilePreviewLightbox,
+  type FilePreviewMode,
+} from '@/store/filePreviewLightbox';
 
 type PreviewState =
   | { status: 'idle' }
@@ -86,7 +98,7 @@ const MARKDOWN_PREVIEW_EXT = new Set([
 ]);
 
 type TextPreviewMode = 'code' | 'html' | 'markdown';
-type FilePreviewDrawerVariant = 'overlay' | 'embedded' | 'main' | 'browser';
+type FilePreviewDrawerVariant = 'overlay' | 'embedded' | 'main' | 'browser' | 'lightbox';
 
 export interface FilePreviewCustomContent {
   label: string;
@@ -364,6 +376,42 @@ function minimapTop(line: number, totalLines: number): string {
   return `${top.toFixed(3)}%`;
 }
 
+const DIFF_OVERSCAN_ROWS = 60;
+const DIFF_FALLBACK_VIEWPORT_HEIGHT = 720;
+const DIFF_DEFAULT_CSS_ROW_HEIGHT = 18.1;
+
+function diffRangeForScroll(
+  totalRows: number,
+  scrollTop: number,
+  clientHeight: number,
+  cssRowHeight: number,
+  zoom: number,
+): { start: number; end: number } {
+  const visualRowHeight = Math.max(1, cssRowHeight * (zoom > 0 ? zoom : 1));
+  const firstVisible = Math.max(0, Math.floor(Math.max(0, scrollTop) / visualRowHeight));
+  const viewportRows = Math.max(
+    20,
+    Math.ceil(
+      (clientHeight > 0 ? clientHeight : DIFF_FALLBACK_VIEWPORT_HEIGHT) / visualRowHeight,
+    ),
+  );
+  return {
+    start: Math.max(0, firstVisible - DIFF_OVERSCAN_ROWS),
+    end: Math.min(totalRows, firstVisible + viewportRows + DIFF_OVERSCAN_ROWS),
+  };
+}
+
+function findDiffRowIndexForLine(rows: DiffPreviewRow[], line: number): number {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (!row.virtual && row.newLine === line) return i;
+  }
+  for (let i = 0; i < rows.length; i += 1) {
+    if (rows[i].anchorLine === line) return i;
+  }
+  return -1;
+}
+
 function DiffCodePreview({
   filePath,
   text,
@@ -374,6 +422,7 @@ function DiffCodePreview({
   targetStartLine,
   targetEndLine,
   jumpKey,
+  bottomPadding,
 }: {
   filePath: string;
   text: string;
@@ -384,21 +433,19 @@ function DiffCodePreview({
   targetStartLine?: number;
   targetEndLine?: number;
   jumpKey?: number;
+  bottomPadding?: string;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollLineRef = useRef<number | null>(null);
   useCtrlWheelZoom(scrollRef, zoom, onZoom);
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (element) return attachAutoHideScroll(element, 700, 20, 'both');
+  }, []);
   const rows = useMemo(() => buildDiffPreviewRows(text, diff), [diff, text]);
-  const highlightedRows = useMemo(
-    () =>
-      rows.map((row) => {
-        const highlighted = highlightCode(row.text, language);
-        return { ...row, html: highlighted.html || ' ', highlightClass: highlighted.className };
-      }),
-    [language, rows],
-  );
   const totalLines = useMemo(() => splitPreviewLines(text).length, [text]);
   const lineNumberWidth = Math.max(3, String(totalLines).length + 1);
-  const markers = highlightedRows.filter((row) => row.tone);
+  const markers = useMemo(() => rows.filter((row) => row.tone), [rows]);
   const targetRange = useMemo(() => {
     if (!targetStartLine || targetStartLine < 1 || totalLines < 1) return null;
     const start = Math.min(targetStartLine, totalLines);
@@ -408,14 +455,95 @@ function DiffCodePreview({
     return { start, end };
   }, [targetEndLine, targetStartLine, totalLines]);
 
-  const scrollToLine = useCallback((line: number) => {
+  const [rowCssHeight, setRowCssHeight] = useState(DIFF_DEFAULT_CSS_ROW_HEIGHT);
+  const [range, setRange] = useState(() => {
+    if (targetStartLine && targetStartLine > 0) {
+      const approx = Math.min(rows.length, targetStartLine - 1);
+      return {
+        start: Math.max(0, approx - DIFF_OVERSCAN_ROWS),
+        end: Math.min(rows.length, approx + 120),
+      };
+    }
+    return { start: 0, end: Math.min(rows.length, 180) };
+  });
+
+  const renderedRows = useMemo(
+    () =>
+      rows.slice(range.start, range.end).map((row) => {
+        const highlighted = highlightCode(row.text, language);
+        return { ...row, html: highlighted.html || ' ', highlightClass: highlighted.className };
+      }),
+    [language, range.end, range.start, rows],
+  );
+
+  const syncRangeFromScroll = useCallback(() => {
     const root = scrollRef.current;
     if (!root) return;
+    const next = diffRangeForScroll(rows.length, root.scrollTop, root.clientHeight, rowCssHeight, zoom);
+    setRange((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
+  }, [rowCssHeight, rows.length, zoom]);
+
+  useEffect(() => {
+    syncRangeFromScroll();
+  }, [filePath, syncRangeFromScroll]);
+
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!root) return;
+    root.addEventListener('scroll', syncRangeFromScroll, { passive: true });
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => syncRangeFromScroll());
+      observer.observe(root);
+    }
+    return () => {
+      root.removeEventListener('scroll', syncRangeFromScroll);
+      observer?.disconnect();
+    };
+  }, [syncRangeFromScroll]);
+
+  useLayoutEffect(() => {
+    const firstRow = scrollRef.current?.querySelector<HTMLElement>('.ai-file-preview-diff__line');
+    const rectHeight = firstRow?.getBoundingClientRect().height ?? 0;
+    if (rectHeight > 0 && zoom > 0) {
+      const measured = rectHeight / zoom;
+      setRowCssHeight((prev) => (Math.abs(prev - measured) > 0.05 ? measured : prev));
+    }
+  }, [language, range.end, range.start, zoom]);
+
+  const tryScrollTargetIntoView = useCallback((line: number): boolean => {
+    const root = scrollRef.current;
+    if (!root) return false;
     const target = root.querySelector<HTMLElement>(
       `[data-vcs-line="${line}"], [data-vcs-anchor="${line}"]`,
     );
-    target?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    if (!target) return false;
+    target.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    return true;
   }, []);
+
+  const scrollToLine = useCallback((line: number) => {
+    const root = scrollRef.current;
+    if (!root || rows.length === 0) return;
+    const idx = findDiffRowIndexForLine(rows, line);
+    if (idx < 0) return;
+    pendingScrollLineRef.current = line;
+    const visualRowHeight = Math.max(1, rowCssHeight * (zoom > 0 ? zoom : 1));
+    const viewportH = root.clientHeight > 0 ? root.clientHeight : DIFF_FALLBACK_VIEWPORT_HEIGHT;
+    const desiredTop = Math.max(0, idx * visualRowHeight - Math.max(0, (viewportH - visualRowHeight) / 2));
+    root.scrollTop = desiredTop;
+    setRange(diffRangeForScroll(rows.length, desiredTop, viewportH, rowCssHeight, zoom));
+    if (tryScrollTargetIntoView(line)) {
+      pendingScrollLineRef.current = null;
+    }
+  }, [rowCssHeight, rows, tryScrollTargetIntoView, zoom]);
+
+  useEffect(() => {
+    const pending = pendingScrollLineRef.current;
+    if (pending !== null && tryScrollTargetIntoView(pending)) {
+      pendingScrollLineRef.current = null;
+    }
+  });
 
   useEffect(() => {
     if (!targetRange) return;
@@ -424,12 +552,24 @@ function DiffCodePreview({
 
   return (
     <div className="ai-file-preview-diff">
-      <div ref={scrollRef} className="ai-file-preview-diff__scroll" tabIndex={0}>
+      <div
+        ref={scrollRef}
+        className="ai-file-preview-diff__scroll"
+        style={bottomPadding ? { paddingBottom: bottomPadding } : undefined}
+        tabIndex={0}
+      >
         <div
           className="ai-file-preview-diff__code"
           style={{ '--line-number-width': `${lineNumberWidth}ch`, zoom } as CSSProperties}
         >
-          {highlightedRows.map((row) => {
+          {range.start > 0 && (
+            <div
+              className="ai-file-preview-diff__spacer"
+              aria-hidden="true"
+              style={{ height: `${range.start * rowCssHeight}px` }}
+            />
+          )}
+          {renderedRows.map((row) => {
             const isTargetLine =
               !row.virtual &&
               row.newLine !== null &&
@@ -461,6 +601,13 @@ function DiffCodePreview({
               </div>
             );
           })}
+          {range.end < rows.length && (
+            <div
+              className="ai-file-preview-diff__spacer"
+              aria-hidden="true"
+              style={{ height: `${(rows.length - range.end) * rowCssHeight}px` }}
+            />
+          )}
         </div>
       </div>
       {markers.length > 0 && (
@@ -489,15 +636,21 @@ function MarkdownFilePreview({
   file,
   cwd,
   onOpenFile,
+  lightbox = false,
 }: {
   file: LocalFilePreview;
   cwd?: string;
   onOpenFile: OpenFileFn;
+  lightbox?: boolean;
 }) {
   const { zoom, setZoom } = usePreviewZoom(file.path);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [image, setImage] = useState<{ src: string; alt: string } | null>(null);
   useCtrlWheelZoom(scrollRef, zoom, setZoom);
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (element) return attachAutoHideScroll(element, 700, 20, 'both');
+  }, []);
   useEffect(() => { setImage(null); }, [file.path]);
   useEffect(() => {
     if (!image) return;
@@ -509,11 +662,13 @@ function MarkdownFilePreview({
   }, [image]);
   const docDir = file.path ? parentDirectoryPath(file.path) : cwd;
   return <div className="relative flex min-h-0 flex-1 flex-col bg-bg">
-    <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
-      <FileText size={12} />{file.mime ?? 'text/markdown'} · {formatBytes(file.sizeBytes)}
-      <div className="ml-auto"><PreviewZoomControls zoom={zoom} onZoom={setZoom} /></div>
-    </div>
-    <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto p-4">
+    {!lightbox && (
+      <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
+        <FileText size={12} />{file.mime ?? 'text/markdown'} · {formatBytes(file.sizeBytes)}
+        <div className="ml-auto"><PreviewZoomControls zoom={zoom} onZoom={setZoom} /></div>
+      </div>
+    )}
+    <div ref={scrollRef} className={lightbox ? 'min-h-0 flex-1 overflow-auto px-8 pb-16 pt-6' : 'min-h-0 flex-1 overflow-auto p-4'}>
       <div style={{ zoom }} onClickCapture={(event) => {
         const target = event.target;
         if (!(target instanceof HTMLImageElement) || !(target.currentSrc || target.src)) return;
@@ -523,10 +678,21 @@ function MarkdownFilePreview({
         <Markdown text={file.text ?? ''} cwd={docDir} onOpenFile={onOpenFile} />
       </div>
     </div>
-    {image && <div role="dialog" aria-label="图片查看" className="absolute inset-0 z-10 flex flex-col bg-bg">
-      <div className="flex justify-end border-b border-border-soft px-3 py-1.5" onClick={(event) => { if (event.target === event.currentTarget) setImage(null); }}><button type="button" onClick={() => setImage(null)} className="rounded px-2 py-1 text-xs text-fg-dim hover:bg-panel-2">关闭</button></div>
-      <ImagePreviewPane src={image.src} alt={image.alt} onDismiss={() => setImage(null)} />
-    </div>}
+    {lightbox && (
+      <div data-preview-floating-zoom="true" className={PREVIEW_FLOATING_BAR_CLASS} onClick={(event) => event.stopPropagation()}>
+        <PreviewZoomControls zoom={zoom} onZoom={setZoom} floating />
+      </div>
+    )}
+    {image && (lightbox ? (
+      <div role="dialog" aria-label="图片查看" className="absolute inset-0 z-30 bg-black/40 backdrop-blur-md">
+        <ImagePreviewPane src={image.src} alt={image.alt} presentation="lightbox" onDismiss={() => setImage(null)} />
+      </div>
+    ) : (
+      <div role="dialog" aria-label="图片查看" className="absolute inset-0 z-10 flex flex-col bg-bg">
+        <div className="flex justify-end border-b border-border-soft px-3 py-1.5" onClick={(event) => { if (event.target === event.currentTarget) setImage(null); }}><button type="button" onClick={() => setImage(null)} className="rounded px-2 py-1 text-xs text-fg-dim hover:bg-panel-2">关闭</button></div>
+        <ImagePreviewPane src={image.src} alt={image.alt} onDismiss={() => setImage(null)} />
+      </div>
+    ))}
   </div>;
 }
 
@@ -548,6 +714,7 @@ export default function FilePreviewDrawer({
   expandToMain = false,
   active = true,
   jumpKey,
+  dismissOnOutsideInteraction = true,
   onNavigateFile,
   onOpenChat,
   onClose,
@@ -563,6 +730,7 @@ export default function FilePreviewDrawer({
   expandToMain?: boolean;
   active?: boolean;
   jumpKey?: number;
+  dismissOnOutsideInteraction?: boolean;
   onNavigateFile?: (ref: FileRef, cwd?: string) => void;
   onOpenChat?: () => void;
   onClose: () => void;
@@ -580,6 +748,7 @@ export default function FilePreviewDrawer({
   const [manualJumpCount, setManualJumpCount] = useState(0);
   const asideRef = useRef<HTMLElement | null>(null);
   const embeddedPanelRef = useRef<HTMLDivElement | null>(null);
+  const lightboxDialogRef = useRef<HTMLDivElement | null>(null);
   const { width, onResizeStart } = useResizableWidth({
     storageKey: 'ultragamestudio.filePreviewWidth.v1',
     defaultWidth: filePreviewDefaultWidth(),
@@ -590,6 +759,19 @@ export default function FilePreviewDrawer({
   const open = Boolean(refData || customContent);
   const directImageSource = directImagePreviewSource(refData);
   const refPath = refData?.path ?? null;
+  const file = state.status === 'ready' ? state.file : null;
+  const imageLike = !customContent && Boolean(
+    directImageSource ||
+    file?.kind === 'image' ||
+    (!file && refData && (refData.previewKind === 'image' || isImageFileRef(refData))),
+  );
+  const lightbox = variant === 'lightbox' || (variant === 'overlay' && imageLike);
+  const globalLightboxOpen = useFilePreviewLightbox((state) => Boolean(state.target));
+  const coveredByGlobalLightbox = variant !== 'lightbox' && globalLightboxOpen;
+  const lightboxIsImage = lightbox && imageLike;
+  const isModelPreview = Boolean(
+    !customContent && refData && isPreviewableModelPath(refData.path),
+  );
 
   useEffect(() => {
     setNestedPreview(null);
@@ -602,15 +784,16 @@ export default function FilePreviewDrawer({
 
   useEffect(() => {
     if (embedded || overlayContainerRef) return;
+    const drawerOpen = open && !lightbox;
     publishFilePreviewDrawerLayout({
       id: drawerId,
-      open,
-      width: open
+      open: drawerOpen,
+      width: drawerOpen
         ? Math.round(isExpanded ? window.innerWidth : width)
         : 0,
-      expanded: open && isExpanded,
+      expanded: drawerOpen && isExpanded,
     });
-  }, [drawerId, embedded, isExpanded, open, overlayContainerRef, width]);
+  }, [drawerId, embedded, lightbox, isExpanded, open, overlayContainerRef, width]);
 
   useEffect(
     () => () => {
@@ -630,7 +813,7 @@ export default function FilePreviewDrawer({
   }, [embedded, isExpanded]);
 
   useEffect(() => {
-    if (!refPath || customContent || directImageSource) {
+    if (!refPath || customContent || directImageSource || isModelPreview) {
       setState({ status: 'idle' });
       setIsExpanded(false);
       return;
@@ -649,17 +832,21 @@ export default function FilePreviewDrawer({
     return () => {
       disposed = true;
     };
-  }, [customContent, cwd, directImageSource, main, previewFile, refPath]);
+  }, [customContent, cwd, directImageSource, isModelPreview, main, previewFile, refPath]);
 
+  const bareRefName = Boolean(refPath && !refPath.includes('/') && !refPath.includes('\\'));
+  const resolvedDiffPath = bareRefName
+    ? state.status === 'ready' ? state.file.path : null
+    : refPath;
   useEffect(() => {
-    if (!refPath || !cwd || customContent || directImageSource || !diffEnabled) {
+    if (!refPath || !resolvedDiffPath || !cwd || customContent || directImageSource || isModelPreview || !diffEnabled) {
       setDiffState({ status: 'idle' });
       return;
     }
 
     let disposed = false;
     setDiffState({ status: 'loading' });
-    void readWorkspaceFileDiffOnDemand({ rootPath: cwd, path: refPath })
+    void readWorkspaceFileDiffOnDemand({ rootPath: cwd, path: resolvedDiffPath })
       .then((diff) => {
         if (!disposed) setDiffState({ status: 'ready', diff });
       })
@@ -669,10 +856,10 @@ export default function FilePreviewDrawer({
     return () => {
       disposed = true;
     };
-  }, [customContent, cwd, diffEnabled, directImageSource, refPath]);
+  }, [customContent, cwd, diffEnabled, directImageSource, isModelPreview, refPath, resolvedDiffPath]);
 
   useEffect(() => {
-    if (!open || !active || nestedPreview) return;
+    if (!open || !active || nestedPreview || coveredByGlobalLightbox) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (!embedded && isExpanded) {
@@ -683,10 +870,10 @@ export default function FilePreviewDrawer({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [active, embedded, isExpanded, nestedPreview, onClose, open]);
+  }, [active, coveredByGlobalLightbox, embedded, isExpanded, nestedPreview, onClose, open]);
 
   useEffect(() => {
-    if (!open || !active || main || browser) return;
+    if (!open || !active || main || browser || lightbox || !dismissOnOutsideInteraction || coveredByGlobalLightbox) return;
     const onPointerDown = (event: PointerEvent) => {
       if (shouldIgnoreOutsidePointer(event.target)) return;
       const target = event.target as Node | null;
@@ -703,9 +890,8 @@ export default function FilePreviewDrawer({
       window.clearTimeout(timer);
       document.removeEventListener('pointerdown', onPointerDown, true);
     };
-  }, [active, browser, embedded, main, onClose, open]);
+  }, [active, browser, coveredByGlobalLightbox, dismissOnOutsideInteraction, embedded, lightbox, main, onClose, open]);
 
-  const file = state.status === 'ready' ? state.file : null;
   const { zoom: textZoom, setZoom: setTextZoom } = usePreviewZoom(file?.path ?? '');
   const imageUrl = useBase64ObjectUrl(
     file?.kind === 'image' ? file.base64 : null,
@@ -771,11 +957,293 @@ export default function FilePreviewDrawer({
     file?.kind === 'text' ? textPreviewModeFromPath(file.path, file.mime) : 'code';
   const vcsDiff = diffState.status === 'ready' ? diffState.diff : null;
 
+  const revealInFolder = () => {
+    if (!externalPath) return;
+    void openLocalPath(externalPath, { reveal: true }).then((opened) => {
+      if (!opened && typeof window !== 'undefined') {
+        window.alert(`无法在文件管理器中定位该文件：\n${externalPath}`);
+      }
+    });
+  };
+  const openInSystem = () => {
+    if (!externalPath) return;
+    void openLocalPath(externalPath).then((opened) => {
+      if (!opened && typeof window !== 'undefined') {
+        window.alert(`无法用系统默认程序打开该文件：\n${externalPath}`);
+      }
+    });
+  };
+  const switchMode = (mode: FilePreviewMode) => {
+    if (!refData || customContent) return;
+    const target = { ref: refData, cwd, previewFile, diffEnabled, canOpenExternally };
+    if (mode === 'lightbox') {
+      if (lightbox) return;
+      if (variant !== 'main' && variant !== 'embedded') onClose();
+      openFilePreviewMode('lightbox', target);
+      setSurface('chat');
+      return;
+    }
+    if (mode === 'sidebar') {
+      if (variant === 'embedded') return;
+      if (variant !== 'main') onClose();
+      openFilePreviewMode('sidebar', target);
+      setSurface('chat');
+      return;
+    }
+    if (variant === 'main') return;
+    onClose();
+    openMainPreview({
+      ref: refData, cwd, previewFile, diffEnabled, canOpenExternally,
+    });
+    setSurface('chat');
+  };
+
   if (!open) return null;
+
+  const headerButtonClass =
+    'flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-panel-2 text-fg-dim transition-colors hover:border-accent hover:text-fg';
+
+  const bodyContent = (
+    <>
+        {customContent && (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
+            {customContent.meta && !lightbox && (
+              <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
+                <FileText size={12} />
+                {customContent.meta}
+              </div>
+            )}
+            <div className="min-h-0 flex-1 overflow-hidden">{customContent.children}</div>
+          </div>
+        )}
+
+        {!customContent && !isModelPreview && state.status === 'loading' && (
+          <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-fg-dim">
+            <Loader2 size={16} className="animate-spin text-accent" />
+            读取中
+          </div>
+        )}
+
+        {!lightbox && !customContent && directImageSource && (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
+              <ImageIcon size={12} />
+              {directImageSource.startsWith('data:') ? '嵌入图片' : '远程图片'}
+            </div>
+            <ImagePreviewPane
+              src={directImageSource}
+              alt={refData?.basename ?? '图片预览'}
+            />
+          </div>
+        )}
+
+        {!customContent && state.status === 'error' && (
+          <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+            <div className="max-w-md rounded-md border border-status-error/40 bg-status-error/10 p-4 text-sm leading-relaxed text-fg-dim">
+              <div className="mb-2 flex items-center gap-2 font-medium text-status-error">
+                <FileWarning size={16} />
+                无法预览
+              </div>
+              <div className="mb-3">{state.message}</div>
+              {refData && (
+                <CopyButton
+                  value={displayFileRefPath(refData, cwd)}
+                  title="复制路径"
+                  label="复制路径"
+                  className="text-xs"
+                />
+              )}
+            </div>
+          </div>
+        )}
+
+        {!customContent && file?.truncated && (lightbox ? (
+          <div className="pointer-events-none absolute left-3 top-3 z-20 rounded-full bg-black/55 px-2.5 py-1 text-[11px] text-amber-200 backdrop-blur-md">
+            文件较大，已截断显示 · {formatBytes(file.sizeBytes)}
+          </div>
+        ) : (
+          <div className="shrink-0 border-b border-accent-3/30 bg-accent-3/10 px-3 py-1.5 text-xs text-accent-3">
+            文件较大，已截断显示。原始大小 {formatBytes(file.sizeBytes)}。
+          </div>
+        ))}
+
+        {!lightbox && file?.kind === 'image' && file.mime && (file.streamPath || imageUrl) && (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
+              <ImageIcon size={12} />
+              {file.mime} · {formatBytes(file.sizeBytes)}
+            </div>
+            <ImagePreviewPane
+              src={file.streamPath ? convertFileSrc(file.streamPath) : (imageUrl ?? '')}
+              alt={file.fileName}
+            />
+          </div>
+        )}
+
+        {isModelPreview && refData && (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
+            <ModelViewer src={refData.path} cwd={cwd} label={label} fill floatingControls={lightbox} />
+          </div>
+        )}
+
+        {file?.kind === 'video' && file.mime && (
+          <div className="flex min-h-0 flex-1 flex-col">
+            {!lightbox && (
+              <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
+                <Video size={12} />
+                {file.mime} · {formatBytes(file.sizeBytes)}
+              </div>
+            )}
+            <div className={lightbox ? 'flex min-h-0 flex-1 items-center justify-center bg-black' : 'flex min-h-0 flex-1 items-center justify-center bg-black p-4'}>
+              <video
+                src={convertFileSrc(file.streamPath ?? file.path)}
+                controls
+                preload="metadata"
+                className={lightbox ? 'max-h-full max-w-full bg-black' : 'max-h-full max-w-full rounded border border-border bg-black'}
+              />
+            </div>
+          </div>
+        )}
+
+        {file?.kind === 'text' && textPreviewMode === 'html' && (
+          <div className="flex min-h-0 flex-1 flex-col bg-bg">
+            {!lightbox && (
+              <div className="flex shrink-0 items-center gap-2 border-b border-border-soft bg-panel px-3 py-1.5 font-mono text-[10px] text-fg-faint">
+                <Globe2 size={12} />
+                {file.mime ?? 'text/html'} · {formatBytes(file.sizeBytes)}
+              </div>
+            )}
+            <HtmlPreviewPane file={file} openLinksExternally={main} floatingControls={lightbox} />
+          </div>
+        )}
+
+        {file?.kind === 'text' && textPreviewMode === 'markdown' && (
+          <MarkdownFilePreview file={file} cwd={cwd} onOpenFile={handleOpenMarkdownFile} lightbox={lightbox} />
+        )}
+
+        {file?.kind === 'text' && textPreviewMode === 'code' && (
+          <div className={cn('ai-file-preview-code min-h-0 flex-1 overflow-hidden bg-bg', lightbox && 'relative')}>
+            {!lightbox ? (
+              <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
+                <Code2 size={12} />
+                {file.mime ?? 'text/plain'} · {formatBytes(file.sizeBytes)}
+                {refData?.startLine && (
+                  <button
+                    type="button"
+                    onClick={() => setManualJumpCount((count) => count + 1)}
+                    title={`定位到第 ${refData.startLine}${refData.endLine ? `-${refData.endLine}` : ''} 行`}
+                    className="rounded border border-accent/35 bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent transition-colors hover:bg-accent/20"
+                  >
+                    第 {refData.startLine}{refData.endLine ? `-${refData.endLine}` : ''} 行
+                  </button>
+                )}
+                {diffEnabled && diffState.status === 'loading' && (
+                  <span className="flex items-center gap-1"><Loader2 size={10} className="animate-spin" />读取差异中</span>
+                )}
+                {diffEnabled && diffState.status === 'ready' && vcsDiff && (
+                  <span className="text-fg-dim">相对版本库 · +{vcsDiff.lines.filter((line) => isAddedDiffKind(line.kind)).length} / -{vcsDiff.lines.filter((line) => isDeletedDiffKind(line.kind)).length}</span>
+                )}
+                <div className="ml-auto"><PreviewZoomControls zoom={textZoom} onZoom={setTextZoom} /></div>
+              </div>
+            ) : (refData?.startLine || (diffEnabled && diffState.status === 'ready' && Boolean(vcsDiff))) && (
+              <div className={cn('absolute left-3 z-20 flex items-center gap-2 rounded-full bg-black/55 px-2 py-1 text-[11px] text-white/80 backdrop-blur-md', file?.truncated ? 'top-11' : 'top-3')}>
+                {refData?.startLine && (
+                  <button
+                    type="button"
+                    onClick={() => setManualJumpCount((count) => count + 1)}
+                    title={`定位到第 ${refData.startLine}${refData.endLine ? `-${refData.endLine}` : ''} 行`}
+                    className="rounded-full bg-accent/20 px-2 py-0.5 text-accent hover:bg-accent/30"
+                  >
+                    第 {refData.startLine}{refData.endLine ? `-${refData.endLine}` : ''} 行
+                  </button>
+                )}
+                {diffEnabled && diffState.status === 'ready' && vcsDiff && (
+                  <span>+{vcsDiff.lines.filter((line) => isAddedDiffKind(line.kind)).length} / -{vcsDiff.lines.filter((line) => isDeletedDiffKind(line.kind)).length}</span>
+                )}
+              </div>
+            )}
+            {diffEnabled && diffState.status === 'error' && (
+              <div role="status" className={lightbox
+                ? 'absolute bottom-14 left-1/2 z-20 -translate-x-1/2 rounded-full bg-status-error/20 px-3 py-1 text-xs text-status-error backdrop-blur-md'
+                : 'shrink-0 border-b border-status-error/30 bg-status-error/10 px-3 py-1.5 text-xs text-status-error'}>
+                差异读取失败：{diffState.message}
+              </div>
+            )}
+            <DiffCodePreview
+              filePath={file.path}
+              text={file.text ?? ''}
+              diff={vcsDiff}
+              language={languageFromPath(file.path)}
+              zoom={textZoom}
+              onZoom={setTextZoom}
+              targetStartLine={refData?.startLine}
+              targetEndLine={refData?.endLine}
+              jumpKey={(jumpKey ?? 0) + manualJumpCount}
+              bottomPadding={lightbox ? '3.5rem' : undefined}
+            />
+            {lightbox && (
+              <div data-preview-floating-zoom="true" className={PREVIEW_FLOATING_BAR_CLASS}>
+                <PreviewZoomControls zoom={textZoom} onZoom={setTextZoom} floating />
+              </div>
+            )}
+          </div>
+        )}
+
+        {file?.kind === 'document' && file.mime && (
+          <div className="flex min-h-0 flex-1 flex-col">
+            {!lightbox && (
+              <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
+                <FileText size={12} />
+                {file.mime} · {formatBytes(file.sizeBytes)}
+                {file.pageCount ? ` · ${file.pageCount} 页` : ''}
+              </div>
+            )}
+            {file.streamPath ? (
+              <PdfPreview url={convertFileSrc(file.streamPath)} floatingControls={lightbox} />
+            ) : (
+              <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-sm text-fg-dim">
+                无法获取 PDF 的流式路径。
+              </div>
+            )}
+          </div>
+        )}
+
+        {file?.kind === 'office' && file.mime && (
+          <div className="flex min-h-0 flex-1 flex-col">
+            {!lightbox && (
+              <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
+                <FileText size={12} />
+                {file.mime} · {formatBytes(file.sizeBytes)}
+                {file.pageCount ? ` · ${file.pageCount} 页` : ''}
+              </div>
+            )}
+            <OfficePreviewPane
+              path={file.path}
+              streamPath={file.streamPath}
+              mime={file.mime}
+              fileName={file.fileName}
+              floatingControls={lightbox}
+            />
+          </div>
+        )}
+
+        {!isModelPreview && file?.kind === 'binary' && (
+          <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+            <div className="max-w-md rounded-md border border-border bg-panel-2 p-4 text-sm leading-relaxed text-fg-dim">
+              <div className="mb-2 flex items-center gap-2 font-medium text-fg">
+                <FileWarning size={16} />
+                二进制文件
+              </div>
+              系统未提供此文件的缩略图。可用右上角按钮打开默认程序。大小 {formatBytes(file.sizeBytes)}。
+            </div>
+          </div>
+        )}
+    </>
+  );
 
   const panelContent = (
     <>
-        {!embedded && !isExpanded && (
+        {!embedded && !isExpanded && !lightbox && (
           <div
             onMouseDown={onResizeStart}
             title="拖动调整预览宽度"
@@ -800,30 +1268,47 @@ export default function FilePreviewDrawer({
               {path || customContent?.meta}
             </div>
           </div>
+          {refData && !customContent && (
+            <button
+              type="button"
+              onClick={() => switchMode('lightbox')}
+              title="放大预览模式（窗口内居中弹层，背景保持可见）"
+              aria-label="放大预览模式"
+              className={headerButtonClass}
+            >
+              <Scan size={14} />
+            </button>
+          )}
+          {refData && !customContent && (
+            <button
+              type="button"
+              onClick={() => switchMode('sidebar')}
+              title="放到右侧边栏预览（锁定在右侧对比查看）"
+              aria-label="右侧预览"
+              aria-pressed={variant === 'embedded'}
+              className={cn(headerButtonClass, variant === 'embedded' && 'border-accent/60 bg-accent/10 text-accent')}
+            >
+              <PanelRight size={14} />
+            </button>
+          )}
           {!main && (!overlayContainerRef || expandToMain) && refData && !customContent && (
             <button
               type="button"
-              onClick={() => {
-                openMainPreview({
-                  ref: refData, cwd, previewFile, diffEnabled, canOpenExternally,
-                });
-                setSurface('chat');
-                onClose();
-              }}
-              title="在主区域预览"
+              onClick={() => switchMode('main')}
+              title="大预览模式（独立标签页全屏）"
               aria-label="在主区域预览"
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-panel-2 text-fg-dim transition-colors hover:border-accent hover:text-fg"
+              className={headerButtonClass}
             >
               <Maximize2 size={14} />
             </button>
           )}
-          {!embedded && !expandToMain && (
+          {!embedded && !expandToMain && !lightbox && (
             <button
               type="button"
               onClick={() => setIsExpanded((value) => !value)}
               title={isExpanded ? '还原预览宽度' : overlayContainerRef ? '占满区域' : '占满窗口'}
               aria-label={isExpanded ? '还原预览宽度' : overlayContainerRef ? '占满区域' : '占满窗口'}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-panel-2 text-fg-dim transition-colors hover:border-accent hover:text-fg"
+              className={headerButtonClass}
             >
               {isExpanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
             </button>
@@ -831,20 +1316,10 @@ export default function FilePreviewDrawer({
           {externalPath && canOpenExternally && (
             <button
               type="button"
-              onClick={() => {
-                // Jump straight to the folder that holds this file. The header
-                // path is otherwise only copyable text, so a deep asset or a
-                // generated artifact buried under .ultragamestudio/ could not be
-                // located on disk from inside the preview.
-                void openLocalPath(externalPath, { reveal: true }).then((opened) => {
-                  if (!opened && typeof window !== 'undefined') {
-                    window.alert(`无法在文件管理器中定位该文件：\n${externalPath}`);
-                  }
-                });
-              }}
+              onClick={revealInFolder}
               title="在文件夹中显示"
               aria-label="在文件夹中显示"
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-panel-2 text-fg-dim transition-colors hover:border-accent hover:text-fg"
+              className={headerButtonClass}
             >
               <FolderOpen size={14} />
             </button>
@@ -852,16 +1327,10 @@ export default function FilePreviewDrawer({
           {externalPath && canOpenExternally && (
             <button
               type="button"
-              onClick={() => {
-                void openLocalPath(externalPath).then((opened) => {
-                  if (!opened && typeof window !== 'undefined') {
-                    window.alert(`无法用系统默认程序打开该文件：\n${externalPath}`);
-                  }
-                });
-              }}
+              onClick={openInSystem}
               title="用系统默认程序打开"
               aria-label="用系统默认程序打开"
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-panel-2 text-fg-dim transition-colors hover:border-accent hover:text-fg"
+              className={headerButtonClass}
             >
               <ExternalLink size={14} />
             </button>
@@ -876,196 +1345,11 @@ export default function FilePreviewDrawer({
             <X size={15} />
           </button>
         </header>}
-        {!browser && refData && !customContent && !directImageSource && active && (
+        {!browser && !lightbox && refData && !customContent && !directImageSource && !isModelPreview && active && (
           <PreviewFloatingTools label="针对当前文件随手聊" source={() => fileSource(refData, cwd)} onOpen={main ? onOpenChat : undefined}
             className="ugs-file-preview-floating-tools" />
         )}
-
-        {customContent && (
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
-            {customContent.meta && (
-              <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
-                <FileText size={12} />
-                {customContent.meta}
-              </div>
-            )}
-            <div className="min-h-0 flex-1 overflow-hidden">{customContent.children}</div>
-          </div>
-        )}
-
-        {!customContent && state.status === 'loading' && (
-          <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-fg-dim">
-            <Loader2 size={16} className="animate-spin text-accent" />
-            读取中
-          </div>
-        )}
-
-        {!customContent && directImageSource && (
-          <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
-              <ImageIcon size={12} />
-              {directImageSource.startsWith('data:') ? '嵌入图片' : '远程图片'}
-            </div>
-            <ImagePreviewPane src={directImageSource} alt={refData?.basename ?? '图片预览'} />
-          </div>
-        )}
-
-        {!customContent && state.status === 'error' && (
-          <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-            <div className="max-w-md rounded-md border border-status-error/40 bg-status-error/10 p-4 text-sm leading-relaxed text-fg-dim">
-              <div className="mb-2 flex items-center gap-2 font-medium text-status-error">
-                <FileWarning size={16} />
-                无法预览
-              </div>
-              <div className="mb-3">{state.message}</div>
-              {refData && (
-                <CopyButton
-                  value={displayFileRefPath(refData, cwd)}
-                  title="复制路径"
-                  label="复制路径"
-                  className="text-xs"
-                />
-              )}
-            </div>
-          </div>
-        )}
-
-        {!customContent && file?.truncated && (
-          <div className="shrink-0 border-b border-accent-3/30 bg-accent-3/10 px-3 py-1.5 text-xs text-accent-3">
-            文件较大，已截断显示。原始大小 {formatBytes(file.sizeBytes)}。
-          </div>
-        )}
-
-        {file?.kind === 'image' && file.mime && (file.streamPath || imageUrl) && (
-          <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
-              <ImageIcon size={12} />
-              {file.mime} · {formatBytes(file.sizeBytes)}
-            </div>
-            <ImagePreviewPane
-              src={file.streamPath ? convertFileSrc(file.streamPath) : (imageUrl ?? '')}
-              alt={file.fileName}
-            />
-          </div>
-        )}
-
-        {file?.kind === 'video' && file.mime && (
-          <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
-              <Video size={12} />
-              {file.mime} · {formatBytes(file.sizeBytes)}
-            </div>
-            <div className="flex min-h-0 flex-1 items-center justify-center bg-black p-4">
-              <video
-                src={convertFileSrc(file.streamPath ?? file.path)}
-                controls
-                preload="metadata"
-                className="max-h-full max-w-full rounded border border-border bg-black"
-              />
-            </div>
-          </div>
-        )}
-
-        {file?.kind === 'text' && textPreviewMode === 'html' && (
-          <div className="flex min-h-0 flex-1 flex-col bg-bg">
-            <div className="flex shrink-0 items-center gap-2 border-b border-border-soft bg-panel px-3 py-1.5 font-mono text-[10px] text-fg-faint">
-              <Globe2 size={12} />
-              {file.mime ?? 'text/html'} · {formatBytes(file.sizeBytes)}
-            </div>
-            <HtmlPreviewPane file={file} openLinksExternally={main} />
-          </div>
-        )}
-
-        {file?.kind === 'text' && textPreviewMode === 'markdown' && (
-          <MarkdownFilePreview file={file} cwd={cwd} onOpenFile={handleOpenMarkdownFile} />
-        )}
-
-        {file?.kind === 'text' && textPreviewMode === 'code' && (
-          <div className="ai-file-preview-code min-h-0 flex-1 overflow-hidden bg-bg">
-            <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
-              <Code2 size={12} />
-              {file.mime ?? 'text/plain'} · {formatBytes(file.sizeBytes)}
-              {refData?.startLine && (
-                <button
-                  type="button"
-                  onClick={() => setManualJumpCount((count) => count + 1)}
-                  title={`定位到第 ${refData.startLine}${refData.endLine ? `-${refData.endLine}` : ''} 行`}
-                  className="rounded border border-accent/35 bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent transition-colors hover:bg-accent/20"
-                >
-                  第 {refData.startLine}{refData.endLine ? `-${refData.endLine}` : ''} 行
-                </button>
-              )}
-              {diffEnabled && diffState.status === 'loading' && (
-                <span className="flex items-center gap-1"><Loader2 size={10} className="animate-spin" />读取差异中</span>
-              )}
-              {diffEnabled && diffState.status === 'ready' && vcsDiff && (
-                <span className="text-fg-dim">相对版本库 · +{vcsDiff.lines.filter((line) => isAddedDiffKind(line.kind)).length} / -{vcsDiff.lines.filter((line) => isDeletedDiffKind(line.kind)).length}</span>
-              )}
-              <div className="ml-auto"><PreviewZoomControls zoom={textZoom} onZoom={setTextZoom} /></div>
-            </div>
-            {diffEnabled && diffState.status === 'error' && (
-              <div role="status" className="shrink-0 border-b border-status-error/30 bg-status-error/10 px-3 py-1.5 text-xs text-status-error">
-                差异读取失败：{diffState.message}
-              </div>
-            )}
-            <DiffCodePreview
-              filePath={file.path}
-              text={file.text ?? ''}
-              diff={vcsDiff}
-              language={languageFromPath(file.path)}
-              zoom={textZoom}
-              onZoom={setTextZoom}
-              targetStartLine={refData?.startLine}
-              targetEndLine={refData?.endLine}
-              jumpKey={(jumpKey ?? 0) + manualJumpCount}
-            />
-          </div>
-        )}
-
-        {file?.kind === 'document' && file.mime && (
-          <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
-              <FileText size={12} />
-              {file.mime} · {formatBytes(file.sizeBytes)}
-              {file.pageCount ? ` · ${file.pageCount} 页` : ''}
-            </div>
-            {file.streamPath ? (
-              <PdfPreview url={convertFileSrc(file.streamPath)} />
-            ) : (
-              <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-sm text-fg-dim">
-                无法获取 PDF 的流式路径。
-              </div>
-            )}
-          </div>
-        )}
-
-        {file?.kind === 'office' && file.mime && (
-          <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
-              <FileText size={12} />
-              {file.mime} · {formatBytes(file.sizeBytes)}
-              {file.pageCount ? ` · ${file.pageCount} 页` : ''}
-            </div>
-            <OfficePreviewPane
-              path={file.path}
-              streamPath={file.streamPath}
-              mime={file.mime}
-              fileName={file.fileName}
-            />
-          </div>
-        )}
-
-        {file?.kind === 'binary' && (
-          <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-            <div className="max-w-md rounded-md border border-border bg-panel-2 p-4 text-sm leading-relaxed text-fg-dim">
-              <div className="mb-2 flex items-center gap-2 font-medium text-fg">
-                <FileWarning size={16} />
-                二进制文件
-              </div>
-              系统未提供此文件的缩略图。可用右上角按钮打开默认程序。大小 {formatBytes(file.sizeBytes)}。
-            </div>
-          </div>
-        )}
+        {bodyContent}
     </>
   );
 
@@ -1076,13 +1360,142 @@ export default function FilePreviewDrawer({
       previewFile={linkedPreviewFile}
       canOpenExternally={canOpenExternally}
       variant="overlay"
-      overlayContainerRef={(embedded ? embeddedPanelRef : asideRef) as RefObject<HTMLElement>}
+      overlayContainerRef={(lightbox ? lightboxDialogRef : embedded ? embeddedPanelRef : asideRef) as RefObject<HTMLElement>}
       active={active}
       jumpKey={nestedPreview.jumpKey}
       onNavigateFile={handleNestedNavigate}
       onClose={handleCloseNested}
     />
   );
+
+  if (lightbox) {
+    const lightboxSrc = directImageSource
+      || (file?.kind === 'image'
+        ? (file.streamPath ? convertFileSrc(file.streamPath) : imageUrl)
+        : null);
+    const pillIconButtonClass =
+      'flex h-7 w-7 items-center justify-center rounded-full text-white/85 transition-colors hover:bg-white/15 hover:text-white';
+    return createPortal(
+      <div
+        data-file-lightbox="true"
+        data-image-lightbox={lightboxIsImage ? 'true' : undefined}
+        data-anchor="viewport"
+        data-borderless="true"
+        className="fixed inset-0 z-[80] flex items-center justify-center overflow-hidden bg-transparent"
+        onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
+      >
+        <div
+          ref={lightboxDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxIsImage ? '图片查看' : '放大预览'}
+          data-preview-label={`${label}${lineSuffix}`}
+          data-preview-path={path}
+          className="relative flex h-[82%] w-[89%] flex-col"
+          onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
+        >
+          <div
+            data-preview-mode-toolbar="true"
+            className="absolute right-3 top-3 z-30 flex items-center gap-0.5 rounded-full bg-black/55 p-1 text-white/85 opacity-90 shadow-lg backdrop-blur-md transition-opacity hover:opacity-100"
+            onClick={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              title={`当前：放大预览模式 · ${label}${lineSuffix}（点外部或 Esc 关闭）`}
+              aria-label="放大预览模式"
+              aria-pressed="true"
+              className={cn(pillIconButtonClass, 'bg-white/20 text-white')}
+            >
+              <Scan size={14} />
+            </button>
+            <button
+              type="button"
+              onClick={() => switchMode('sidebar')}
+              title="放到右侧边栏预览（锁定在右侧对比查看）"
+              aria-label="右侧预览"
+              className={pillIconButtonClass}
+            >
+              <PanelRight size={14} />
+            </button>
+            <button
+              type="button"
+              onClick={() => switchMode('main')}
+              title="放大到大预览模式（独立标签页全屏）"
+              aria-label="在主区域预览"
+              className={pillIconButtonClass}
+            >
+              <Maximize2 size={14} />
+            </button>
+            {externalPath && canOpenExternally && (
+              <>
+                <span className="mx-0.5 h-4 w-px bg-white/15" aria-hidden="true" />
+                <button
+                  type="button"
+                  onClick={revealInFolder}
+                  title="在文件夹中显示"
+                  aria-label="在文件夹中显示"
+                  className={pillIconButtonClass}
+                >
+                  <FolderOpen size={14} />
+                </button>
+                <button
+                  type="button"
+                  onClick={openInSystem}
+                  title="用系统默认程序打开"
+                  aria-label="用系统默认程序打开"
+                  className={pillIconButtonClass}
+                >
+                  <ExternalLink size={14} />
+                </button>
+              </>
+            )}
+            <span className="mx-0.5 h-4 w-px bg-white/15" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={onClose}
+              title="关闭 (Esc)"
+              aria-label="关闭"
+              className={pillIconButtonClass}
+            >
+              <X size={16} />
+            </button>
+          </div>
+          {lightboxIsImage ? (
+            lightboxSrc ? (
+              <ImagePreviewPane
+                src={lightboxSrc}
+                alt={label}
+                presentation="lightbox"
+                onDismiss={onClose}
+              />
+            ) : state.status === 'error' ? (
+              <div className="flex flex-1 items-center justify-center p-6">
+                <div role="status" className="max-w-md rounded-lg border border-white/15 bg-black/60 px-4 py-3 text-sm text-white shadow-xl backdrop-blur-md">
+                  <div className="mb-1 font-medium">图片加载失败</div>
+                  <div className="text-xs text-white/75">{state.message}</div>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-1 items-center justify-center text-white/85">
+                <Loader2 size={24} className="animate-spin" />
+                <span className="sr-only">读取中</span>
+              </div>
+            )
+          ) : (
+            <div
+              data-lightbox-card="true"
+              className="relative flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-lg border border-border bg-bg shadow-2xl"
+            >
+              {bodyContent}
+            </div>
+          )}
+          {nestedDrawer}
+        </div>
+      </div>,
+      document.body,
+    );
+  }
 
   if (embedded) {
     return (

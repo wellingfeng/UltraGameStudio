@@ -12,8 +12,15 @@ use std::time::Duration;
 
 pub(super) const LOGIN_HINT: &str = "请在 Grok 渠道点「登录 xAI 账号」，完成授权后重试。";
 
+fn grok_home_dir() -> Option<PathBuf> {
+    std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| crate::storage_paths::user_home_dir().map(|home| home.join(".grok")))
+}
+
 fn auth_file() -> Option<PathBuf> {
-    crate::storage_paths::user_home_dir().map(|home| home.join(".grok").join("auth.json"))
+    Some(grok_home_dir()?.join("auth.json"))
 }
 
 pub(super) fn installed_binary() -> Option<PathBuf> {
@@ -117,18 +124,94 @@ pub(crate) struct GrokAccountStatus {
 }
 
 /// `~/.grok/auth.json` 的形状：`{ "<issuer>::<client-id>": { key, email,
-/// expires_at, refresh_token, … } }`。只读取展示所需的字段，绝不外传 token。
+/// expires_at, refresh_token, oidc_issuer, … } }`。统一版 CLI 还会写入
+/// `cursor::session`（Cursor 订阅会话）。只读取展示所需的字段，绝不外传 token。
+fn is_xai_issuer(text: &str) -> bool {
+    let trimmed = text.trim().trim_end_matches('/');
+    let host_port = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host = host_port.split(['/', ':']).next().unwrap_or("");
+    host.eq_ignore_ascii_case("x.ai") || host.to_ascii_lowercase().ends_with(".x.ai")
+}
+
+fn is_xai_session(map_key: &str, entry: &Value) -> bool {
+    if entry
+        .get("oidc_issuer")
+        .and_then(Value::as_str)
+        .is_some_and(is_xai_issuer)
+    {
+        return true;
+    }
+    let scope = map_key.split("::").next().unwrap_or(map_key);
+    is_xai_issuer(scope)
+}
+
+fn is_cursor_session(map_key: &str, entry: &Value) -> bool {
+    if map_key
+        .split("::")
+        .next()
+        .is_some_and(|scope| scope.eq_ignore_ascii_case("cursor"))
+    {
+        return true;
+    }
+    entry
+        .get("oidc_issuer")
+        .and_then(Value::as_str)
+        .and_then(|issuer| issuer.split("://").nth(1))
+        .and_then(|rest| rest.split(['/', ':']).next())
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("cursor.com")
+                || host.to_ascii_lowercase().ends_with(".cursor.com")
+        })
+}
+
+fn select_xai_entry(value: &Value, require_key: bool) -> Option<&Value> {
+    let usable = |entry: &Value| {
+        let has_key = entry
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| !key.trim().is_empty());
+        if require_key {
+            return has_key;
+        }
+        has_key || entry.get("refresh_token").and_then(Value::as_str).is_some()
+    };
+    let flat = value
+        .as_object()
+        .filter(|obj| obj.get("key").is_some() || obj.get("refresh_token").is_some())
+        .map(|_| vec![("", value)]);
+    let candidates: Vec<(&str, &Value)> = match flat {
+        Some(list) => list,
+        None => value
+            .as_object()?
+            .iter()
+            .filter(|(_, entry)| entry.is_object())
+            .map(|(key, entry)| (key.as_str(), entry))
+            .collect(),
+    };
+    if let Some((_, entry)) = candidates
+        .iter()
+        .find(|(key, entry)| is_xai_session(key, entry) && usable(entry))
+    {
+        return Some(*entry);
+    }
+    candidates
+        .into_iter()
+        .find(|(key, entry)| {
+            entry.get("oidc_issuer").and_then(Value::as_str).is_none()
+                && !is_cursor_session(key, entry)
+                && usable(entry)
+        })
+        .map(|(_, entry)| entry)
+}
+
 fn parse_auth(raw: &str) -> GrokAccountStatus {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
         return GrokAccountStatus::default();
     };
-    let Some(entries) = value.as_object() else {
-        return GrokAccountStatus::default();
-    };
-    let Some(entry) = entries.values().find(|entry| {
-        entry.get("refresh_token").and_then(Value::as_str).is_some()
-            || entry.get("key").and_then(Value::as_str).is_some()
-    }) else {
+    let Some(entry) = select_xai_entry(&value, false) else {
         return GrokAccountStatus::default();
     };
     GrokAccountStatus {
@@ -156,7 +239,7 @@ pub(crate) fn grok_account_status() -> GrokAccountStatus {
         .unwrap_or_default()
 }
 
-/// `~/.grok/auth.json` 里当前登录会话的 OAuth access token（`key` 字段），
+/// `~/.grok/auth.json` 里 xAI 登录会话的 OAuth access token（`key` 字段），
 /// 供用量面板查询官方 billing 接口。token 只在本机 Rust 侧使用，不外传前端。
 pub(crate) fn access_token() -> Option<String> {
     let raw = std::fs::read_to_string(auth_file()?).ok()?;
@@ -165,10 +248,9 @@ pub(crate) fn access_token() -> Option<String> {
 
 fn parse_access_token(raw: &str) -> Option<String> {
     let value = serde_json::from_str::<Value>(raw).ok()?;
-    let entries = value.as_object()?;
-    entries
-        .values()
-        .find_map(|entry| entry.get("key").and_then(Value::as_str))
+    select_xai_entry(&value, true)?
+        .get("key")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|token| !token.is_empty())
         .map(str::to_owned)
@@ -239,15 +321,10 @@ fn push_model_id(models: &mut Vec<String>, id: &str) {
     }
 }
 
-/// `~/.grok/models_cache.json`：CLI 向 `cli-chat-proxy.grok.com/v1/models`
-/// 拉目录后的本地缓存。统一版 2.x 会把第三方模型也写进来；`grok models`
-/// 文本漏了时作为补集。
+/// `~/.grok/models_cache.json`：旧版 1.x 目录可能只写入缓存，作为其文本目录的
+/// 补集。统一版返回第三方模型时以实时目录为准，避免混入旧版缓存里的失效模型。
 fn models_cache_file() -> Option<PathBuf> {
-    let root = std::env::var_os("GROK_HOME")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .or_else(|| crate::storage_paths::user_home_dir().map(|home| home.join(".grok")))?;
-    Some(root.join("models_cache.json"))
+    Some(grok_home_dir()?.join("models_cache.json"))
 }
 
 fn parse_models_cache(raw: &str) -> Vec<String> {
@@ -274,6 +351,12 @@ fn parse_models_cache(raw: &str) -> Vec<String> {
 }
 
 fn merge_model_ids(primary: Vec<String>, extra: Vec<String>) -> Vec<String> {
+    if primary
+        .iter()
+        .any(|id| !id.starts_with("grok-") && id != "default")
+    {
+        return primary;
+    }
     let mut models = primary;
     for id in extra {
         push_model_id(&mut models, &id);
@@ -473,6 +556,20 @@ mod tests {
     }
 
     #[test]
+    fn third_party_catalog_does_not_revive_stale_legacy_models() {
+        let listed = parse_models(
+            "Available models:\n  - grok-4.7\n  - claude-sonnet-5-6\n  - gpt-6.2-sol\n",
+        );
+        let cached = parse_models_cache(
+            r#"{"models":{"grok-4.7-build-fast":{"info":{"id":"grok-4.7-build-fast"}}}}"#,
+        );
+        assert_eq!(
+            merge_model_ids(listed, cached),
+            vec!["grok-4.7", "claude-sonnet-5-6", "gpt-6.2-sol"]
+        );
+    }
+
+    #[test]
     fn ignores_preamble_when_model_list_is_missing() {
         let output = "You are logged in with grok.com.\nDefault model: grok-4.6\n";
         assert!(parse_models(output).is_empty());
@@ -517,6 +614,54 @@ mod tests {
             parse_access_token(r#"{"https://auth.x.ai::c":{"key":" ","refresh_token":"r"}}"#),
             None
         );
+    }
+
+    #[test]
+    fn cursor_session_in_auth_file_never_overrides_xai_session() {
+        let raw = r#"{
+            "cursor::session": {
+                "key": "cursor-jwt",
+                "auth_mode": "oidc",
+                "oidc_issuer": "https://cursor.com",
+                "email": null,
+                "expires_at": "2027-02-21T02:17:56Z"
+            },
+            "https://auth.x.ai::b1a00492": {
+                "key": "xai-jwt",
+                "auth_mode": "oidc",
+                "oidc_issuer": "https://auth.x.ai",
+                "email": "user@example.com",
+                "refresh_token": "r",
+                "expires_at": "2026-12-23T07:34:13Z"
+            }
+        }"#;
+        assert_eq!(parse_access_token(raw).as_deref(), Some("xai-jwt"));
+        let status = parse_auth(raw);
+        assert!(status.logged_in);
+        assert_eq!(status.email.as_deref(), Some("user@example.com"));
+        assert_eq!(status.expires_at.as_deref(), Some("2026-12-23T07:34:13Z"));
+    }
+
+    #[test]
+    fn cursor_only_auth_file_is_not_logged_into_xai() {
+        let raw = r#"{
+            "cursor::session": {
+                "key": "cursor-jwt",
+                "refresh_token": "cursor-refresh",
+                "oidc_issuer": "https://cursor.com"
+            }
+        }"#;
+        assert_eq!(parse_access_token(raw), None);
+        assert_eq!(parse_auth(raw), GrokAccountStatus::default());
+    }
+
+    #[test]
+    fn legacy_entry_without_issuer_still_works_alongside_cursor() {
+        let raw = r#"{
+            "cursor::session": { "key": "cursor-jwt", "oidc_issuer": "https://cursor.com" },
+            "session": { "key": "legacy-xai", "refresh_token": "r" }
+        }"#;
+        assert_eq!(parse_access_token(raw).as_deref(), Some("legacy-xai"));
     }
 
     #[test]

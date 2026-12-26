@@ -36,6 +36,7 @@ import { t } from '@/lib/i18n';
 import { fileExists, previewLocalFile, readImageThumbnail } from '@/lib/tauri';
 import { createObjectUrlFromBase64, revokeObjectUrl } from '@/lib/objectUrl';
 import { useFileActionsMenu } from './useFileActionsMenu';
+import { previewModeMenuItems } from './lib/previewModeMenuItems';
 
 export interface OpenFileIntent {
   reveal?: boolean;
@@ -45,6 +46,8 @@ export interface OpenFileIntent {
    * opens the folder alone — the "跳转到这个文件的目录" action.
    */
   openContainingFolder?: boolean;
+  /** Preferred preview surface when left-clicking or opening from a menu. */
+  previewMode?: 'lightbox' | 'sidebar' | 'main';
 }
 
 export interface OpenFileFn {
@@ -119,6 +122,41 @@ export function FileChipLimitNotice() {
 
 const menuIconClass = 'shrink-0 text-fg-faint';
 
+const fileExistsRequestCache = new Map<string, Promise<boolean>>();
+const thumbnailRequestCache = new Map<string, ReturnType<typeof readImageThumbnail>>();
+
+function cachedFileExists(path: string, cwd: string | undefined): Promise<boolean> {
+  const key = `${cwd ?? ''}\n${path}`;
+  const existing = fileExistsRequestCache.get(key);
+  if (existing) return existing;
+  const req = fileExists(path, { cwd });
+  if (fileExistsRequestCache.size >= 4000) {
+    const firstKey = fileExistsRequestCache.keys().next().value;
+    if (firstKey !== undefined) fileExistsRequestCache.delete(firstKey);
+  }
+  fileExistsRequestCache.set(key, req);
+  void req.catch(() => {
+    if (fileExistsRequestCache.get(key) === req) fileExistsRequestCache.delete(key);
+  });
+  return req;
+}
+
+function cachedReadImageThumbnail(path: string, cwd: string | undefined): ReturnType<typeof readImageThumbnail> {
+  const key = `${cwd ?? ''}\n${path}`;
+  const existing = thumbnailRequestCache.get(key);
+  if (existing) return existing;
+  const req = readImageThumbnail(path, { cwd });
+  if (thumbnailRequestCache.size >= 512) {
+    const firstKey = thumbnailRequestCache.keys().next().value;
+    if (firstKey !== undefined) thumbnailRequestCache.delete(firstKey);
+  }
+  thumbnailRequestCache.set(key, req);
+  void req.catch(() => {
+    if (thumbnailRequestCache.get(key) === req) thumbnailRequestCache.delete(key);
+  });
+  return req;
+}
+
 type ThumbState =
   | { status: 'loading' }
   | { status: 'ready'; url: string }
@@ -147,7 +185,7 @@ function useFileExists(path: string | null, cwd: string | undefined): 'checking'
 
     void (async () => {
       try {
-        const ok = await fileExists(path, { cwd });
+        const ok = await cachedFileExists(path, cwd);
         if (!disposed) setState(ok ? 'exists' : 'missing');
       } catch {
         if (!disposed) setState('exists'); // optimistic fallback
@@ -206,7 +244,7 @@ function useImageThumbnail(
     // Thumbnails are downscaled in Rust, so a chat holding twenty 4K
     // screenshots moves a few KB per chip instead of twenty full-resolution
     // base64 payloads.
-    void readImageThumbnail(path, { cwd })
+    void cachedReadImageThumbnail(path, cwd)
       .then(async (thumb) => {
         if (disposed) return;
         try {
@@ -324,6 +362,7 @@ export function FoldedFileChip({
         icon: <FileCode size={13} className={menuIconClass} />,
         onSelect: () => void onOpenFile(refData),
       },
+      ...previewModeMenuItems(refData, cwd, locale),
       {
         key: 'open-containing-folder',
         label: t(locale, 'chat.openContainingFolder'),
@@ -400,7 +439,15 @@ export default function FileChip({
     if (label != null) {
       return <><FileChipLimitNotice /><FoldedFileChip refData={refData} onOpenFile={onOpenFile} cwd={cwd} label={label} /></>;
     }
-    return overflowFallback ?? <FileChipLimitNotice />;
+    if (thumbnailOnly) return <FileChipLimitNotice />;
+    // The notice slot must still render a clickable chip: returning raw inline-code
+    // fallback here made the 13th file reference look identical yet dead on click.
+    return (
+      <>
+        <FileChipLimitNotice />
+        <FoldedFileChip refData={refData} onOpenFile={onOpenFile} cwd={cwd} fallback={overflowFallback} />
+      </>
+    );
   }
   if (slot === 'hidden') {
     // Over-budget slots in the composer strip stay invisible: falling back to a
@@ -457,7 +504,7 @@ export function VisibleFileChip({
   const isImage = isImageFileRef(refData);
   const isDocument = isDocumentFileRef(refData);
   const thumb = useImageThumbnail(isImage ? resolvedPath : null, cwd);
-  const existsState = useFileExists(interactive ? resolvedPath : null, cwd);
+  const existsState = useFileExists(interactive ? originalPath : null, cwd);
   const [copied, copyToClipboard] = useCopyToClipboard();
   const {
     open: openActionsMenu,
@@ -472,10 +519,8 @@ export function VisibleFileChip({
 
   const openFile = () => {
     closeActionsMenu();
-    if (fileMissing) return; // Don't attempt to open a non-existent file.
-    // Keep left-click type-aware inside the app. FilePreviewDrawer renders
-    // images as images, source/text files as text, and unsupported binaries
-    // without delegating the primary click to Windows.
+    // Never block clicks on a preflight existence hint: bare names can resolve in
+    // linked folders and the preview drawer reports true misses with system actions.
     if (interactive) void onOpenFile(refData);
   };
 
@@ -520,6 +565,7 @@ export function VisibleFileChip({
         icon: <FileCode size={13} className={menuIconClass} />,
         onSelect: previewInApp,
       },
+      ...previewModeMenuItems(refData, cwd, locale),
       {
         key: 'open-containing-folder',
         label: t(locale, 'chat.openContainingFolder'),
@@ -545,8 +591,8 @@ export function VisibleFileChip({
   // UGS requirement: every AI-output document/image path must stay visible as
   // clickable text — a bare thumbnail with no path label reads as "not a file
   // chip" and previously hid the open-in-preview affordance entirely. Both the
-  // chip label and the thumbnail route through onOpenFile so the right-side
-  // preview drawer opens exactly as before. While the thumbnail loads we show
+  // chip label and the thumbnail route through onOpenFile to the magnified
+  // lightbox preview (switchable to sidebar or main-tab mode). While loading we show
   // a spinner inside the card; if it can't be loaded (browser mode, missing
   // file) we fall through to just the plain path chip below.
   //
@@ -565,9 +611,9 @@ export function VisibleFileChip({
       >
         <button
           type="button"
-          disabled={!interactive || fileMissing}
+          disabled={!interactive}
           data-file-preview-trigger="true"
-          onClick={interactive && !fileMissing ? openFile : undefined}
+          onClick={interactive ? openFile : undefined}
           onContextMenu={openContextMenu}
           title={
             interactive
@@ -577,7 +623,7 @@ export function VisibleFileChip({
           className={
             'ai-file-chip-thumb group relative inline-flex shrink-0 items-center justify-center overflow-hidden rounded-md border border-border/70 bg-panel-2/40 ' +
             (thumbnailOnly ? 'h-14 w-14 ' : 'h-[72px] w-[72px] align-middle ') +
-            (interactive && !fileMissing ? 'cursor-pointer hover:border-accent' : 'cursor-default') +
+            (interactive ? 'cursor-pointer hover:border-accent' : 'cursor-default') +
             (fileMissing ? ' border-status-error/50' : '')
           }
         >
@@ -616,14 +662,14 @@ export function VisibleFileChip({
         {!thumbnailOnly && (
           <button
             type="button"
-            disabled={!interactive || fileMissing}
+            disabled={!interactive}
             data-file-preview-trigger="true"
-            onClick={interactive && !fileMissing ? openFile : undefined}
+            onClick={interactive ? openFile : undefined}
             onContextMenu={openContextMenu}
             title={chipTitle}
             className={
               'ai-file-chip inline-flex max-w-full items-center gap-1 rounded border border-transparent bg-transparent px-0.5 py-px align-baseline font-mono text-[12px] leading-snug ' +
-              (interactive && !fileMissing
+              (interactive
                 ? 'ai-file-chip--interactive cursor-pointer'
                 : 'cursor-default text-fg-dim')
             }
@@ -647,14 +693,14 @@ export function VisibleFileChip({
     <span className="relative inline-flex max-w-full align-baseline">
       <button
         type="button"
-        disabled={!interactive || fileMissing}
+        disabled={!interactive}
         data-file-preview-trigger="true"
-        onClick={interactive && !fileMissing ? openFile : undefined}
+        onClick={interactive ? openFile : undefined}
         onContextMenu={openContextMenu}
         title={chipTitle}
         className={
           'ai-file-chip inline-flex max-w-full items-center gap-1 rounded border border-transparent bg-transparent px-0.5 py-px align-baseline font-mono text-[12px] leading-snug ' +
-          (interactive && !fileMissing
+          (interactive
             ? 'ai-file-chip--interactive cursor-pointer'
             : 'cursor-default text-fg-dim')
         }

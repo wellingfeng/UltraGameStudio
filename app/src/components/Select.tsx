@@ -6,8 +6,8 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
-import { createPortal } from 'react-dom';
 import { cn } from '@/lib/cn';
 import type { SelectOption } from '@/store/types';
 
@@ -32,10 +32,12 @@ export interface SelectProps {
   variant?: 'default' | 'ghost';
   showSelectedHint?: boolean;
   /** Optional leading glyph, e.g. a folder icon for the workspace selector. */
-  icon?: string;
+  icon?: ReactNode;
   /** Accessible label for the trigger. */
   title?: string;
   className?: string;
+  /** Optional extra classes applied directly to the trigger button. */
+  triggerClassName?: string;
   /** 可折叠的分组头：点击组头切换展开/收起。折叠态按 collapsedGroupsKey 持久化。 */
   collapsibleGroups?: boolean;
   /** localStorage key，用于持久化已折叠的分组集合。 */
@@ -50,6 +52,12 @@ export interface SelectProps {
   subValue?: string;
   subTitle?: string;
   onSubChange?: (id: string, subId: string) => void;
+  /** 可选的第二列次级菜单（如每个模型的上下文上限设置）。 */
+  getContextSubOptions?: (id: string) => SelectOption[];
+  getContextSubValue?: (id: string) => string | undefined;
+  getContextSubLabel?: (id: string) => string | undefined;
+  contextSubTitle?: string;
+  onContextSubChange?: (id: string, subId: string) => void;
   triggerSuffix?: string;
   /** 当前选中项已打开快速模式时，在触发器上显示标记。 */
   triggerFast?: boolean;
@@ -69,6 +77,12 @@ const MENU_MAX_HEIGHT = 320;
 const MENU_MAX_WIDTH = 520;
 /** 搜索行的估算高度，用于反推列表可用高度（px）。 */
 const MENU_SEARCH_HEIGHT = 34;
+/** 内联插入二级菜单列的宽度（px）。 */
+const SUBMENU_INLINE_WIDTH = 220;
+const CONTEXT_SUBMENU_INLINE_WIDTH = 168;
+/** 右侧固定列宽度（px），需与 className 中的 w-[4.75rem] / w-[2.75rem] 保持一致。 */
+const CONTEXT_COLUMN_WIDTH = 76;
+const FAST_COLUMN_WIDTH = 44;
 
 /**
  * 弹层相对触发器的摆放方式。
@@ -108,6 +122,7 @@ export default function Select({
   icon,
   title,
   className,
+  triggerClassName,
   collapsibleGroups = false,
   collapsedGroupsKey,
   pinnable = false,
@@ -117,6 +132,11 @@ export default function Select({
   subValue,
   subTitle,
   onSubChange,
+  getContextSubOptions,
+  getContextSubValue,
+  getContextSubLabel,
+  contextSubTitle,
+  onContextSubChange,
   triggerSuffix,
   triggerFast = false,
   supportsFast,
@@ -126,10 +146,16 @@ export default function Select({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const rootRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const submenuRef = useRef<HTMLDivElement>(null);
-  const [submenu, setSubmenu] = useState<{ id: string; anchor: HTMLElement } | null>(null);
-  const [submenuPosition, setSubmenuPosition] = useState({ left: 0, top: 0, maxHeight: MENU_MAX_HEIGHT });
+  const [submenu, setSubmenu] = useState<{
+    kind: 'sub' | 'context';
+    id: string;
+    anchor: HTMLElement;
+  } | null>(null);
+  const [scrollbarWidth, setScrollbarWidth] = useState(0);
   const [menuPlacement, setMenuPlacement] =
     useState<MenuPlacement>(INITIAL_PLACEMENT);
 
@@ -157,6 +183,11 @@ export default function Select({
       MENU_MIN_HEIGHT,
       Math.min(MENU_MAX_HEIGHT, verticalSpace),
     );
+    const inlineExtraWidth = submenu
+      ? submenu.kind === 'context'
+        ? CONTEXT_SUBMENU_INLINE_WIDTH
+        : SUBMENU_INLINE_WIDTH
+      : 0;
     return {
       horizontal,
       vertical,
@@ -165,12 +196,12 @@ export default function Select({
       minWidth: rect.width,
       maxWidth: Math.max(
         rect.width,
-        Math.min(MENU_MAX_WIDTH, Math.max(sideSpace, rect.width)),
+        Math.min(MENU_MAX_WIDTH + inlineExtraWidth, Math.max(sideSpace, rect.width)),
       ),
       maxHeight,
       maxListHeight: Math.max(64, maxHeight - MENU_SEARCH_HEIGHT),
     };
-  }, []);
+  }, [submenu]);
 
   // 打开时以及在窗口缩放/滚动过程中重算，保证弹层始终贴着触发器且不出屏。
   useLayoutEffect(() => {
@@ -252,29 +283,20 @@ export default function Select({
     return () => cancelAnimationFrame(id);
   }, [open]);
 
+  // 测量列表滚动条宽度，使内联插入的二级菜单列紧贴右侧固定列对齐。
   useLayoutEffect(() => {
-    if (!open || !submenu) return;
+    if (!open || !submenu) {
+      setScrollbarWidth(0);
+      return;
+    }
     const update = () => {
-      const rect = submenu.anchor.getBoundingClientRect();
-      const width = Math.min(260, window.innerWidth - MENU_VIEWPORT_MARGIN * 2);
-      const maxHeight = Math.min(MENU_MAX_HEIGHT, window.innerHeight - MENU_VIEWPORT_MARGIN * 2);
-      const height = Math.min(submenuRef.current?.offsetHeight || maxHeight, maxHeight);
-      const left = rect.left >= width + MENU_VIEWPORT_MARGIN
-        ? rect.left - width
-        : Math.min(rect.right, window.innerWidth - width - MENU_VIEWPORT_MARGIN);
-      setSubmenuPosition({
-        left: Math.max(MENU_VIEWPORT_MARGIN, left),
-        top: Math.max(MENU_VIEWPORT_MARGIN, Math.min(rect.bottom - height, window.innerHeight - height - MENU_VIEWPORT_MARGIN)),
-        maxHeight,
-      });
+      const listEl = listRef.current;
+      const sb = listEl ? Math.max(0, listEl.offsetWidth - listEl.clientWidth) : 0;
+      setScrollbarWidth((prev) => (prev === sb ? prev : sb));
     };
     update();
     window.addEventListener('resize', update);
-    window.addEventListener('scroll', update, true);
-    return () => {
-      window.removeEventListener('resize', update);
-      window.removeEventListener('scroll', update, true);
-    };
+    return () => window.removeEventListener('resize', update);
   }, [open, submenu]);
 
   // Match case-insensitive substrings first, then in-order non-contiguous characters.
@@ -297,6 +319,28 @@ export default function Select({
     );
   }, [options, query]);
 
+  const hasSubColumn = useMemo(
+    () =>
+      !!onSubChange &&
+      filtered.some((opt) => !opt.action && !!getSubOptions?.(opt.id).length),
+    [filtered, getSubOptions, onSubChange],
+  );
+  const hasContextColumn = useMemo(
+    () =>
+      !!onContextSubChange &&
+      filtered.some(
+        (opt) => !opt.action && !!getContextSubOptions?.(opt.id).length,
+      ),
+    [filtered, getContextSubOptions, onContextSubChange],
+  );
+  const hasFastColumn = useMemo(
+    () =>
+      !!onFastToggle &&
+      filtered.some((opt) => !opt.action && !!supportsFast?.(opt.id)),
+    [filtered, onFastToggle, supportsFast],
+  );
+  const showColumnHeader = hasContextColumn || hasFastColumn;
+
   // 点模型名本身就提交：有二级菜单时取第一项（思考深度的「默认（不指定）」），
   // 不必先点 › 再选档。› 只负责打开二级菜单。
   const commitOption = useCallback(
@@ -312,9 +356,37 @@ export default function Select({
     [getSubOptions, onChange, onSubChange],
   );
 
-  const openSubmenu = useCallback((id: string, anchor: HTMLElement) => {
-    setSubmenu({ id, anchor });
-  }, []);
+  const openSubmenu = useCallback(
+    (kind: 'sub' | 'context', id: string, anchor: HTMLElement) => {
+      setSubmenu({ kind, id, anchor });
+    },
+    [],
+  );
+
+  const toggleSubmenu = useCallback(
+    (kind: 'sub' | 'context', id: string, anchor: HTMLElement) => {
+      setSubmenu((prev) =>
+        prev && prev.kind === kind && prev.id === id ? null : { kind, id, anchor },
+      );
+    },
+    [],
+  );
+
+  const activeSubmenuValid =
+    !!submenu &&
+    (submenu.kind === 'context'
+      ? !!getContextSubOptions && !!onContextSubChange
+      : !!getSubOptions && !!onSubChange);
+  const inlineSubOpen = activeSubmenuValid && submenu?.kind === 'sub';
+  const inlineContextOpen = activeSubmenuValid && submenu?.kind === 'context';
+  const inlineSubWidth = submenu?.kind === 'context'
+    ? CONTEXT_SUBMENU_INLINE_WIDTH
+    : SUBMENU_INLINE_WIDTH;
+  const inlineSubRight =
+    scrollbarWidth +
+    (hasFastColumn ? FAST_COLUMN_WIDTH : 0) +
+    (inlineSubOpen && hasContextColumn ? CONTEXT_COLUMN_WIDTH : 0);
+  const hasAnyInlineColumn = hasSubColumn || hasContextColumn;
 
   return (
     <div
@@ -336,6 +408,7 @@ export default function Select({
               ? 'border-accent bg-border-soft text-fg'
               : 'border-border bg-panel-2 text-fg-dim hover:border-accent hover:text-fg',
           disabled && 'cursor-not-allowed opacity-50 hover:border-border hover:text-fg-dim',
+          triggerClassName,
         )}
       >
         {icon && <span className="shrink-0 text-fg-faint">{icon}</span>}
@@ -363,6 +436,7 @@ export default function Select({
 
       {open && !disabled && (
         <div
+          ref={menuRef}
           className={cn(
             'absolute z-50 overflow-hidden rounded-md border border-border bg-panel shadow-lg',
             menuPlacement.vertical === 'up' ? 'bottom-full mb-1' : 'top-full mt-1',
@@ -402,12 +476,67 @@ export default function Select({
               className="w-full bg-transparent text-xs text-fg outline-none placeholder:text-fg-faint"
             />
           </div>
-          {/* Options list */}
-          <ul
-            className="overflow-y-auto py-1"
-            style={{ maxHeight: menuPlacement.maxListHeight }}
-            role="listbox"
-          >
+          {/* Optional column header when multi-column controls are visible */}
+          {showColumnHeader && filtered.length > 0 && (
+            <div
+              role="presentation"
+              className="flex items-center border-b border-border-soft bg-panel-2/40 text-[10px] text-fg-faint"
+            >
+              <span className="min-w-0 flex-1 px-3 py-1">
+                {isZh ? '模型 / 默认档' : 'Model / Default'}
+              </span>
+              {hasSubColumn && (
+                <span className="shrink-0 px-2 py-1 text-right">
+                  {subTitle ?? (isZh ? '思考深度' : 'Thinking')}
+                </span>
+              )}
+              {inlineSubOpen && (
+                <span
+                  data-submenu-header="sub"
+                  className="shrink-0 border-l border-border-soft bg-panel px-2.5 py-1 text-fg-dim"
+                  style={{ width: SUBMENU_INLINE_WIDTH }}
+                >
+                  {subTitle ?? (isZh ? '思考深度' : 'Thinking')}
+                </span>
+              )}
+              {hasContextColumn && (
+                <span className="w-[4.75rem] shrink-0 whitespace-nowrap border-l border-border-soft px-2 py-1 text-right">
+                  {contextSubTitle ?? (isZh ? '上下文' : 'Context')}
+                </span>
+              )}
+              {inlineContextOpen && (
+                <span
+                  data-submenu-header="context"
+                  className="shrink-0 border-l border-border-soft bg-panel px-2.5 py-1 text-fg-dim"
+                  style={{ width: CONTEXT_SUBMENU_INLINE_WIDTH }}
+                >
+                  {contextSubTitle ?? (isZh ? '上下文上限' : 'Context')}
+                </span>
+              )}
+              {hasFastColumn && (
+                <span className="w-[2.75rem] shrink-0 border-l border-border-soft px-1.5 py-1 text-center">
+                  Fast
+                </span>
+              )}
+              {scrollbarWidth > 0 && (
+                <span aria-hidden="true" className="shrink-0" style={{ width: scrollbarWidth }} />
+              )}
+            </div>
+          )}
+          {/* Options list (+ optional inline submenu slot between columns) */}
+          {(() => {
+            const listContent = (
+              <ul
+                ref={listRef}
+                className="overflow-y-auto py-1"
+                style={{
+                  maxHeight: menuPlacement.maxListHeight,
+                  minHeight: activeSubmenuValid
+                    ? Math.min(200, menuPlacement.maxListHeight)
+                    : undefined,
+                }}
+                role="listbox"
+              >
             {filtered.length === 0 ? (
               <li className="px-3 py-2 text-xs text-fg-faint">
                 {isZh ? '无匹配结果' : 'No matches'}
@@ -429,6 +558,16 @@ export default function Select({
                 if (groupCollapsed && !showGroupHeader) return null;
                 const isPinned = pinnedSet.has(opt.id);
                 const hasSubmenu = !!onSubChange && !!getSubOptions?.(opt.id).length;
+                const hasContextSubmenu =
+                  !opt.action &&
+                  !!onContextSubChange &&
+                  !!getContextSubOptions?.(opt.id).length;
+                const contextVal = hasContextSubmenu
+                  ? getContextSubValue?.(opt.id)
+                  : undefined;
+                const contextLabel = hasContextSubmenu
+                  ? (getContextSubLabel?.(opt.id) ?? (isZh ? '自动' : 'Auto'))
+                  : undefined;
                 const showFast = !opt.action && !!onFastToggle && !!supportsFast?.(opt.id);
                 const fastEnabled = showFast && !!fastOn?.(opt.id);
                 return (
@@ -485,16 +624,15 @@ export default function Select({
                           role="option"
                           aria-selected={active}
                           aria-haspopup={hasSubmenu ? 'menu' : undefined}
-                          aria-expanded={hasSubmenu ? submenu?.id === opt.id : undefined}
-                          onMouseEnter={(event) => {
-                            if (hasSubmenu) openSubmenu(opt.id, event.currentTarget);
-                            else setSubmenu(null);
-                          }}
+                          aria-expanded={hasSubmenu ? submenu?.kind === 'sub' && submenu.id === opt.id : undefined}
                           onClick={() => commitOption(opt.id)}
                           onKeyDown={(event) => {
                             if (hasSubmenu && event.key === 'ArrowRight') {
                               event.preventDefault();
-                              openSubmenu(opt.id, event.currentTarget);
+                              const subTrigger =
+                                event.currentTarget.closest('li')?.querySelector<HTMLElement>('[data-submenu-trigger="sub"]') ??
+                                event.currentTarget;
+                              openSubmenu('sub', opt.id, subTrigger);
                               requestAnimationFrame(() => submenuRef.current?.querySelector<HTMLButtonElement>('button')?.focus());
                             }
                           }}
@@ -571,110 +709,213 @@ export default function Select({
                         {hasSubmenu && (
                           <button
                             type="button"
+                            data-submenu-trigger="sub"
                             aria-haspopup="menu"
-                            aria-expanded={submenu?.id === opt.id}
+                            aria-expanded={submenu?.kind === 'sub' && submenu.id === opt.id}
                             aria-label={
                               isZh
                                 ? `${opt.label} 的${subTitle ?? '思考深度'}`
                                 : `${opt.label} ${subTitle ?? 'thinking'}`
                             }
                             title={subTitle}
-                            onMouseEnter={(event) => {
-                              const optionEl = event.currentTarget.parentElement?.querySelector<HTMLElement>('[role="option"]');
-                              openSubmenu(opt.id, optionEl ?? event.currentTarget);
-                            }}
                             onClick={(event) => {
                               event.preventDefault();
                               event.stopPropagation();
-                              const optionEl = event.currentTarget.parentElement?.querySelector<HTMLElement>('[role="option"]');
-                              openSubmenu(opt.id, optionEl ?? event.currentTarget);
+                              toggleSubmenu('sub', opt.id, event.currentTarget);
                             }}
-                            className="flex shrink-0 items-center gap-1 self-stretch px-2 text-[10px] text-fg-faint hover:bg-border-soft hover:text-fg"
+                            className={cn(
+                              'flex shrink-0 items-center gap-1 self-stretch px-2 text-[10px] hover:bg-border-soft hover:text-fg',
+                              submenu?.kind === 'sub' && submenu.id === opt.id
+                                ? 'bg-border-soft text-fg'
+                                : 'text-fg-faint',
+                            )}
                           >
                             {opt.hint && (
-                              <span className="max-w-[9rem] truncate">{opt.hint}</span>
+                              <span
+                                className={cn(
+                                  'truncate',
+                                  showColumnHeader ? 'max-w-[7.5rem]' : 'max-w-[9rem]',
+                                )}
+                              >
+                                {opt.hint}
+                              </span>
                             )}
                             <span className="text-xs">›</span>
                           </button>
                         )}
-                        {showFast && (
+                        {inlineSubOpen && (
+                          <span
+                            aria-hidden="true"
+                            className="shrink-0 self-stretch border-l border-border-soft"
+                            style={{ width: SUBMENU_INLINE_WIDTH }}
+                          />
+                        )}
+                        {hasContextSubmenu && (
                           <button
                             type="button"
-                            role="switch"
-                            aria-checked={fastEnabled}
-                            aria-label={isZh ? `${opt.label} 快速模式` : `${opt.label} fast mode`}
-                            title={isZh
-                              ? '快速模式：同一模型，输出更快，按更高费率计费'
-                              : 'Fast mode: same model, higher speed, higher price'}
-                            onMouseDown={(event) => event.stopPropagation()}
+                            data-submenu-trigger="context"
+                            aria-haspopup="menu"
+                            aria-expanded={
+                              submenu?.kind === 'context' && submenu.id === opt.id
+                            }
+                            aria-label={
+                              isZh
+                                ? `${opt.label} 的${contextSubTitle ?? '上下文上限'}`
+                                : `${opt.label} ${contextSubTitle ?? 'context window'}`
+                            }
+                            title={contextSubTitle}
                             onClick={(event) => {
-                              event.stopPropagation();
                               event.preventDefault();
-                              onFastToggle?.(opt.id, !fastEnabled);
+                              event.stopPropagation();
+                              toggleSubmenu('context', opt.id, event.currentTarget);
                             }}
-                            className="mr-1.5 flex shrink-0 items-center self-center px-1"
+                            className={cn(
+                              'flex w-[4.75rem] shrink-0 items-center justify-end gap-1 self-stretch whitespace-nowrap border-l border-border-soft px-2 text-[10px] hover:bg-border-soft hover:text-fg',
+                              submenu?.kind === 'context' && submenu.id === opt.id
+                                ? 'bg-border-soft text-fg'
+                                : contextVal && contextVal !== 'auto'
+                                  ? 'text-accent'
+                                  : 'text-fg-faint',
+                            )}
                           >
-                            <span
-                              className={cn(
-                                'relative h-3.5 w-6 rounded-full transition-colors',
-                                fastEnabled ? 'bg-accent' : 'bg-border',
-                              )}
+                            <span className="truncate">{contextLabel}</span>
+                            <span className="text-xs">›</span>
+                          </button>
+                        )}
+                        {inlineContextOpen && (
+                          <span
+                            aria-hidden="true"
+                            className="shrink-0 self-stretch border-l border-border-soft"
+                            style={{ width: CONTEXT_SUBMENU_INLINE_WIDTH }}
+                          />
+                        )}
+                        {hasFastColumn &&
+                          (showFast ? (
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={fastEnabled}
+                              aria-label={isZh ? `${opt.label} 快速模式` : `${opt.label} fast mode`}
+                              title={isZh
+                                ? '快速模式：同一模型，输出更快，按更高费率计费'
+                                : 'Fast mode: same model, higher speed, higher price'}
+                              onMouseDown={(event) => event.stopPropagation()}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                event.preventDefault();
+                                onFastToggle?.(opt.id, !fastEnabled);
+                              }}
+                              className="flex w-[2.75rem] shrink-0 items-center justify-center self-stretch border-l border-border-soft px-1.5"
                             >
                               <span
                                 className={cn(
-                                  'absolute top-0.5 h-2.5 w-2.5 rounded-full bg-white transition-all',
-                                  fastEnabled ? 'left-3' : 'left-0.5',
+                                  'relative h-3.5 w-6 rounded-full transition-colors',
+                                  fastEnabled ? 'bg-accent' : 'bg-border',
                                 )}
-                              />
-                            </span>
-                          </button>
-                        )}
+                              >
+                                <span
+                                  className={cn(
+                                    'absolute top-0.5 h-2.5 w-2.5 rounded-full bg-white transition-all',
+                                    fastEnabled ? 'left-3' : 'left-0.5',
+                                  )}
+                                />
+                              </span>
+                            </button>
+                          ) : (
+                            <span
+                              aria-hidden="true"
+                              className="w-[2.75rem] shrink-0 self-stretch border-l border-border-soft"
+                            />
+                          ))}
                       </li>
                     )}
                   </Fragment>
                 );
               })
             )}
-          </ul>
-        </div>
-      )}
-      {open && !disabled && submenu && getSubOptions && onSubChange && createPortal(
-        <div
-          ref={submenuRef}
-          role="menu"
-          aria-label={subTitle}
-          className="fixed z-[1000] overflow-y-auto rounded-md border border-border bg-panel py-1 shadow-lg"
-          style={{ ...submenuPosition, width: Math.min(260, window.innerWidth - MENU_VIEWPORT_MARGIN * 2) }}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape' || event.key === 'ArrowLeft') {
-              event.preventDefault();
-              submenu.anchor.focus();
-              setSubmenu(null);
+              </ul>
+            );
+
+            if (!hasAnyInlineColumn) {
+              return listContent;
             }
-          }}
-        >
-          {subTitle && <div className="px-3 pb-1 pt-1 text-[11px] text-fg-faint">{subTitle}</div>}
-          {getSubOptions(submenu.id).map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              role="menuitemradio"
-              aria-checked={submenu.id === value && option.id === subValue}
-              onClick={() => {
-                onSubChange(submenu.id, option.id);
-                setOpen(false);
-              }}
-              className="flex w-full items-start gap-2 px-3 py-1.5 text-left text-xs text-fg-dim hover:bg-border-soft hover:text-fg"
-            >
-              <span className="min-w-0 flex-1">
-                <span className="block">{option.label}</span>
-                {option.hint && <span className="mt-0.5 block whitespace-normal text-[10px] text-fg-faint">{option.hint}</span>}
-              </span>
-              {submenu.id === value && option.id === subValue && <span className="text-accent">✓</span>}
-            </button>
-          ))}
-        </div>,
-        document.body,
+
+            return (
+              <div className="relative">
+                {listContent}
+                {activeSubmenuValid && submenu && (() => {
+                  const isContext = submenu.kind === 'context';
+                  const titleText = isContext ? contextSubTitle : subTitle;
+                  const items = isContext
+                    ? (getContextSubOptions?.(submenu.id) ?? [])
+                    : (getSubOptions?.(submenu.id) ?? []);
+                  const currentContextVal = isContext
+                    ? getContextSubValue?.(submenu.id)
+                    : undefined;
+                  return (
+                    <div
+                      ref={submenuRef}
+                      role="menu"
+                      aria-label={titleText}
+                      data-inline-submenu={submenu.kind}
+                      className="absolute inset-y-0 z-10 overflow-y-auto border-l border-border-soft bg-panel py-1"
+                      style={{
+                        right: inlineSubRight,
+                        width: inlineSubWidth,
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Escape' || event.key === 'ArrowLeft') {
+                          event.preventDefault();
+                          submenu.anchor.focus();
+                          setSubmenu(null);
+                        }
+                      }}
+                    >
+                      {!showColumnHeader && titleText && (
+                        <div className="px-2.5 pb-1 pt-0.5 text-[10px] text-fg-faint">
+                          {titleText}
+                        </div>
+                      )}
+                      {items.map((option) => {
+                        const checked = isContext
+                          ? option.id === currentContextVal
+                          : submenu.id === value && option.id === subValue;
+                        return (
+                          <button
+                            key={option.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={checked}
+                            onClick={() => {
+                              if (isContext) {
+                                onContextSubChange?.(submenu.id, option.id);
+                                setSubmenu(null);
+                              } else {
+                                onSubChange?.(submenu.id, option.id);
+                                setOpen(false);
+                              }
+                            }}
+                            className="flex w-full items-start gap-2 px-2.5 py-1.5 text-left text-xs text-fg-dim hover:bg-border-soft hover:text-fg"
+                          >
+                            <span className="min-w-0 flex-1">
+                              <span className="block">{option.label}</span>
+                              {option.hint && (
+                                <span className="mt-0.5 block whitespace-normal text-[10px] text-fg-faint">
+                                  {option.hint}
+                                </span>
+                              )}
+                            </span>
+                            {checked && <span className="shrink-0 text-accent">✓</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </div>
+            );
+          })()}
+        </div>
       )}
     </div>
   );

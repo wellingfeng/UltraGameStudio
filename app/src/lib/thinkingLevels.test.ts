@@ -35,10 +35,31 @@ describe('thinking level capability resolver', () => {
     ]);
   });
 
-  it('exposes the six model_reasoning_effort values for codex', () => {
+  it('exposes measured model_reasoning_effort values for codex by model', () => {
+    // 未指定模型：四档交集（所有受测 GPT 模型均接受 low/medium/high/xhigh）。
     expect(ids({ adapter: 'codex' })).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+    expect(ids({ adapter: 'codex', model: 'gpt-6-astra' })).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect(ids({ adapter: 'codex', model: 'gpt-5.6-sol' })).toEqual([
       'none',
-      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect(ids({ adapter: 'codex', model: 'gpt-5.5' })).toEqual([
+      'none',
       'low',
       'medium',
       'high',
@@ -46,14 +67,15 @@ describe('thinking level capability resolver', () => {
     ]);
   });
 
-  it('exposes the four DeepSeek native levels on the official endpoint', () => {
+  it('exposes the five DeepSeek native levels on the official endpoint', () => {
     expect(
       ids({ adapter: 'deepseek-harness', baseUrl: 'https://api.deepseek.com' }),
-    ).toEqual(['off', 'low', 'high', 'max']);
+    ).toEqual(['off', 'low', 'medium', 'high', 'max']);
     // 空 baseURL = 用 CLI 自身默认端点（官方）。
     expect(ids({ adapter: 'deepseek-harness' })).toEqual([
       'off',
       'low',
+      'medium',
       'high',
       'max',
     ]);
@@ -67,10 +89,10 @@ describe('thinking level capability resolver', () => {
       'medium',
       'high',
     ]);
-    // DeepSeek 族：off/low/high/max。
+    // DeepSeek 族：off/low/medium/high/max。
     expect(
       ids({ adapter: 'deepseek-harness', baseUrl: gateway, model: 'deepseek-v4-pro' }),
-    ).toEqual(['off', 'low', 'high', 'max']);
+    ).toEqual(['off', 'low', 'medium', 'high', 'max']);
     // Anthropic 族：low/medium/high。
     expect(
       ids({ adapter: 'deepseek-harness', baseUrl: gateway, model: 'claude-opus-4.8' }),
@@ -86,7 +108,7 @@ describe('thinking level capability resolver', () => {
         baseUrl: gateway,
         model: 'deepseek/deepseek-reasoner:free',
       }),
-    ).toEqual(['off', 'low', 'high', 'max']);
+    ).toEqual(['off', 'low', 'medium', 'high', 'max']);
   });
 
   it('hides the selector only for models that provably do not reason', () => {
@@ -110,7 +132,7 @@ describe('thinking level capability resolver', () => {
         transport: 'openai-compatible',
         model: 'deepseek-v4-pro',
       }),
-    ).toEqual(['off', 'low', 'high', 'max']);
+    ).toEqual(['off', 'low', 'medium', 'high', 'max']);
   });
 
   it('lets an explicit channel declaration override the family table', () => {
@@ -126,7 +148,8 @@ describe('thinking level capability resolver', () => {
   });
 
   it('validates a stored level against the current channel', () => {
-    expect(isSupportedThinkingLevel({ adapter: 'codex' }, 'minimal')).toBe(true);
+    expect(isSupportedThinkingLevel({ adapter: 'codex' }, 'minimal')).toBe(false);
+    expect(isSupportedThinkingLevel({ adapter: 'codex' }, 'xhigh')).toBe(true);
     expect(isSupportedThinkingLevel({ adapter: 'codex' }, 'off')).toBe(false);
     expect(
       isSupportedThinkingLevel(
@@ -162,8 +185,14 @@ describe('thinking channel routing', () => {
     expect(
       resolveThinkingChannel({ adapter: 'deepseek-harness', baseUrl: 'https://gw.example.com' }),
     ).toBe('dsh-pi-ai');
-    // 没有已验证思考通道的 CLI 适配器不臆造档位。
-    expect(resolveThinkingChannel({ adapter: 'kimi' })).toBeNull();
+    expect(resolveThinkingChannel({ adapter: 'kimi' })).toBe('cli-kimi-effort');
+    expect(resolveThinkingChannel({ adapter: 'grok' })).toBe('cli-grok-effort');
+    expect(resolveThinkingChannel({ adapter: 'zcode' })).toBe('cli-zcode-effort');
+    expect(resolveThinkingChannel({ adapter: 'minimax' })).toBe('cli-minimax-effort');
+    // CLI 渠道若显式切到 HTTP 直连，仍按直连协议解析。
+    expect(resolveThinkingChannel({ adapter: 'kimi', transport: 'openai-compatible' })).toBe(
+      'http-openai',
+    );
   });
 });
 
@@ -176,7 +205,13 @@ describe('thinking plan', () => {
     expect(plan?.channel).toBe('dsh-pi-ai');
     expect(plan?.wire).toBe('high');
     expect(plan?.thinkingFormat).toBe('deepseek');
-    expect(plan?.efforts).toEqual({ off: null, low: 'low', high: 'high', max: 'max' });
+    expect(plan?.efforts).toEqual({
+      off: null,
+      low: 'low',
+      medium: 'medium',
+      high: 'high',
+      max: 'max',
+    });
     expect(plan?.openaiBody).toEqual({ reasoning_effort: 'high' });
   });
 
@@ -209,7 +244,9 @@ describe('thinking plan', () => {
     expect(
       resolveThinkingPlan({ adapter: 'deepseek-harness', baseUrl: 'https://api.deepseek.com' }, 'xhigh'),
     ).toBeNull();
-    expect(resolveThinkingPlan({ adapter: 'kimi' }, 'high')).toBeNull();
+    expect(resolveThinkingPlan({ adapter: 'kimi' }, 'medium')).toBeNull();
+    expect(resolveThinkingPlan({ adapter: 'kimi', model: 'k3.1-pro' }, 'off')).toBeNull();
+    expect(resolveThinkingPlan({ adapter: 'kimi', model: 'k3.1-pro' }, 'high')?.wire).toBe('high');
     expect(resolveThinkingPlan({ adapter: 'codex' }, undefined)).toBeNull();
   });
 
@@ -273,7 +310,7 @@ describe('default thinking level', () => {
   });
 });
 
-describe('cli-agy-effort (Google 账号 · Antigravity CLI)', () => {
+describe('cli-agy-effort (Antigravity CLI：Google 账号与非 Google 账号)', () => {
   const seedCatalog = () =>
     addCachedModels(GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY, [
       'claude-opus-5-5-low',
@@ -290,12 +327,22 @@ describe('cli-agy-effort (Google 账号 · Antigravity CLI)', () => {
     window.localStorage.clear();
   });
 
-  it('routes gemini adapter over the Google account CLI to the agy channel', () => {
+  it('routes every Gemini CLI channel to agy and keeps HTTP direct unchanged', () => {
     expect(
       resolveThinkingChannel({ adapter: 'gemini', googleAccount: true }),
     ).toBe('cli-agy-effort');
-    // 未标记 Google 账号的 gemini 渠道（API key / 中转）保持原行为：无档位。
-    expect(resolveThinkingChannel({ adapter: 'gemini' })).toBeNull();
+    // Gemini CLI 已废弃：API key / 中转网关的 gemini CLI 渠道也统一走 agy。
+    expect(resolveThinkingChannel({ adapter: 'gemini' })).toBe('cli-agy-effort');
+    expect(
+      resolveThinkingChannel({ adapter: 'gemini', googleAccount: false, transport: 'cli' }),
+    ).toBe('cli-agy-effort');
+    // 非 CLI 的直连协议仍走各自的 HTTP 通道。
+    expect(
+      resolveThinkingChannel({ adapter: 'gemini', transport: 'openai-compatible' }),
+    ).toBe('http-openai');
+    expect(
+      resolveThinkingChannel({ adapter: 'gemini', transport: 'anthropic' }),
+    ).toBe('http-anthropic');
   });
 
   it('derives levels from the catalog variants of the base model', () => {
@@ -342,5 +389,139 @@ describe('cli-agy-effort (Google 账号 · Antigravity CLI)', () => {
     expect(
       thinkingDefault({ adapter: 'gemini', googleAccount: true }),
     ).toEqual({ level: null, hintKey: 'dock.thinkingDefaultAgy' });
+  });
+
+  it('offers measured levels for non-Google agy Gemini models', () => {
+    const source = (model?: string) => ({
+      adapter: 'gemini',
+      googleAccount: false,
+      transport: 'cli',
+      baseUrl: 'https://ai-gateway.kurogames.com',
+      model,
+    });
+    expect(ids(source('gemini-4-neon'))).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+    // Kuro 拒绝 max，即使 agy 本地放行 helium 的 max 也不展示。
+    expect(ids(source('gemini-helium'))).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+    expect(ids(source('gemini-3.8-flash'))).toEqual(['low', 'medium', 'high']);
+    expect(ids(source('gemini-3.7-flash'))).toEqual(['low', 'medium', 'high']);
+    // 非推理生图模型不展示；未指定模型给通用三档。
+    expect(ids(source('gemini-3.1-flash-image'))).toEqual([]);
+    expect(ids(source(undefined))).toEqual(['low', 'medium', 'high']);
+
+    const neonPlan = resolveThinkingPlan(source('gemini-4-neon'), 'xhigh');
+    expect(neonPlan).toMatchObject({
+      channel: 'cli-agy-effort',
+      level: 'xhigh',
+      wire: 'xhigh',
+    });
+    expect(thinkingPlanEnv(neonPlan).UGS_THINKING_LEVEL).toBe('xhigh');
+    // 超出该模型实测集合的档位不下发。
+    expect(resolveThinkingPlan(source('gemini-4-neon'), 'max')).toBeNull();
+    expect(resolveThinkingPlan(source('gemini-3.8-flash'), 'xhigh')).toBeNull();
+
+    // 设置里的手写档位覆盖仍然优先生效。
+    expect(
+      ids({ ...source('gemini-4-neon'), declaredLevels: ['low', 'high', 'max'] }),
+    ).toEqual(['low', 'high', 'max']);
+  });
+});
+
+describe('CLI thinking levels per model (measured)', () => {
+  it('claude-code narrows glm-5.3 to low/high/max and hides non-reasoning models', () => {
+    expect(ids({ adapter: 'claude-code', model: 'claude-opus-5' })).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect(ids({ adapter: 'claude-code', model: 'glm-5.3' })).toEqual(['low', 'high', 'max']);
+    expect(ids({ adapter: 'claude-code', model: 'glm-5.3-flash' })).toEqual([
+      'low',
+      'high',
+      'max',
+    ]);
+    expect(ids({ adapter: 'claude-code', model: 'claude-haiku-4-5' })).toEqual([]);
+  });
+
+  it('kimi offers off/low/high/max for k3 family and low/high/max for k3.1-pro', () => {
+    expect(ids({ adapter: 'kimi', model: 'k3.1-pro' })).toEqual(['low', 'high', 'max']);
+    expect(ids({ adapter: 'kimi', model: 'k3.1-pro-highspeed' })).toEqual([
+      'low',
+      'high',
+      'max',
+    ]);
+    expect(ids({ adapter: 'kimi', model: 'k3.2-flash' })).toEqual(['low', 'high', 'max']);
+    expect(ids({ adapter: 'kimi', model: 'k3' })).toEqual(['off', 'low', 'high', 'max']);
+    expect(ids({ adapter: 'kimi', model: 'kimi-k3' })).toEqual(['off', 'low', 'high', 'max']);
+    const offPlan = resolveThinkingPlan({ adapter: 'kimi', model: 'kimi-k3' }, 'off');
+    expect(offPlan?.channel).toBe('cli-kimi-effort');
+    expect(offPlan?.wire).toBe('off');
+    expect(thinkingPlanEnv(offPlan).UGS_THINKING_LEVEL).toBe('off');
+    // 显式覆盖优先于模型表。
+    expect(
+      ids({ adapter: 'kimi', model: 'MiniMax-M3', declaredLevels: ['low', 'high'] }),
+    ).toEqual(['low', 'high']);
+  });
+
+  it('grok offers the four effort words grok CLI accepts', () => {
+    expect(ids({ adapter: 'grok', model: 'grok-4.6' })).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+    expect(ids({ adapter: 'grok', model: 'grok-4.7' })).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+    const plan = resolveThinkingPlan({ adapter: 'grok', model: 'grok-4.7' }, 'xhigh');
+    expect(plan?.channel).toBe('cli-grok-effort');
+    expect(plan?.wire).toBe('xhigh');
+  });
+
+  it('zcode maps builtin reasoningLevel values with disabled->off and enabled->enabled', () => {
+    expect(ids({ adapter: 'zcode', model: 'glm-5.3-flash' })).toEqual(['low', 'high', 'max']);
+    expect(ids({ adapter: 'zcode', model: 'zai/glm-5.3' })).toEqual(['low', 'high', 'max']);
+    const glm52 = thinkingLevelOptions({ adapter: 'zcode', model: 'glm-5.2' });
+    expect(glm52.map((o) => o.id)).toEqual(['off', 'high', 'max']);
+    expect(glm52[0].wire).toBe('disabled');
+    const glm51 = thinkingLevelOptions({ adapter: 'zcode', model: 'glm-5.1' });
+    expect(glm51.map((o) => o.id)).toEqual(['off', 'enabled']);
+    expect(glm51.map((o) => o.wire)).toEqual(['disabled', 'enabled']);
+    expect(ids({ adapter: 'zcode', model: 'kimi-k3' })).toEqual(['low', 'high', 'max']);
+    // 未命中专属规则的模型落到 zcode-builtin 的 `.*` 开关兜底。
+    expect(ids({ adapter: 'zcode', model: 'some-other-model' })).toEqual(['off', 'enabled']);
+    expect(ids({ adapter: 'zcode', model: 'text-embedding-3-large' })).toEqual([]);
+  });
+
+  it('minimax only offers effort levels on mcode models with effortOptions', () => {
+    expect(ids({ adapter: 'minimax', model: 'MiniMax-M4' })).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect(ids({ adapter: 'minimax', model: 'MiniMax-M3' })).toEqual([]);
+    expect(ids({ adapter: 'minimax', model: 'MiniMax-M3.1-Flash' })).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
   });
 });

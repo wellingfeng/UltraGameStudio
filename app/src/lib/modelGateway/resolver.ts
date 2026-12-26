@@ -37,14 +37,7 @@ import {
   thinkingPlanEnv,
 } from '@/lib/thinkingLevels';
 import { fastModeEnv } from '@/lib/fastMode';
-import {
-  agyModelWithEffort,
-  splitAgyModelId,
-} from '@/lib/agyModelCatalog';
-import {
-  GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY,
-  getCachedModels,
-} from '@/lib/modelLists';
+import { splitAgyModelId } from '@/lib/agyModelCatalog';
 import { loadThinkingLevelOverrides } from '@/lib/composerStorage';
 import { isTauri } from '@/lib/tauri';
 import {
@@ -393,13 +386,15 @@ export function resolveGatewayRoute(
     return cliFallbackRoute(selection, source);
   }
 
-  // Google 账号（Antigravity CLI）渠道：同一登录态跑 gemini / claude / gpt
-  // 模型，档位通过「目录匹配」拼进 `--model`。旧配置里保存的带档位后缀 id
-  // （如 claude-opus-5-5-medium）先归一化为「基础模型 + 档位」，再按档位
-  // 反查目录里的精确 id —— 旧会话不丢状态，也不会把虚构 id 传给 agy。
+  // 所有 Gemini CLI 渠道统一走 Antigravity CLI（`agy`），思考深度通过
+  // `--effort` 下发（Rust 侧读取 UGS_THINKING_LEVEL 追加 `--effort`）。
+  // `--model <base>-<level>` 与 `--effort` 同时传会被 agy 判为冲突，因此选中
+  // 档位时 `--model` 必须保持基础模型 id；Google 账号旧配置里带档位后缀的
+  // modelOverride 先归一化为「基础模型 + thinkingLevel」，不丢历史状态。
+  const geminiAgyCliChannel =
+    provider.adapter === 'gemini' && channel.route.transport === 'cli';
   const googleAccountChannel =
-    provider.adapter === 'gemini' &&
-    channel.route.transport === 'cli' &&
+    geminiAgyCliChannel &&
     usesGeminiGoogleAccount({
       kind: provider.adapter,
       apiKey: channel.apiKey ?? '',
@@ -409,11 +404,10 @@ export function resolveGatewayRoute(
     ? normalizeAgyGoogleAccountSelection(selection)
     : selection;
   let model = resolveChannelModel(provider, channel, routeSelection);
-  if (googleAccountChannel && model) {
+  if (geminiAgyCliChannel && model) {
     const level = routeSelection.thinkingLevel;
     if (level && level !== THINKING_LEVEL_DEFAULT_ID) {
-      model =
-        agyModelWithEffort(model, level, googleAccountCatalogIds()) ?? model;
+      model = splitAgyModelId(model).base;
     }
   }
   const baseUrl = (channel.route.baseUrl ?? channel.baseUrl ?? '').trim();
@@ -752,10 +746,17 @@ export function gatewayRouteEnv(
         }
       }
     } else if (route.adapter === 'grok') {
-      // grok (`@xai-official/grok`) reads its xAI credential from `XAI_API_KEY`
-      // (a "xai-..." key from console.x.ai). The model id rides `--model` in
-      // the CLI branch, so only the key needs an env override here.
+      // grok (`@xai-official/grok`) reads its xAI credential from `XAI_API_KEY`.
+      // 自定义网关（baseUrl 非空）还需要 `/v1` 形式的 models_base_url 与隔离的
+      // GROK_HOME config.toml（Rust 侧据 UGS_GROK_CUSTOM_BASE_URL 生成），否则
+      // grok 会因模型目录缺少 reasoning_efforts 忽略 --reasoning-effort，或拿
+      // OAuth session token 打第三方网关导致 401。
       if (route.apiKey) env.XAI_API_KEY = route.apiKey;
+      if (route.baseUrl) {
+        const modelsBaseUrl = normalizeGrokBaseUrl(route.baseUrl);
+        env.GROK_MODELS_BASE_URL = modelsBaseUrl;
+        env.UGS_GROK_CUSTOM_BASE_URL = modelsBaseUrl;
+      }
     } else if (route.adapter === 'minimax') {
       // mcode reads a configured provider key from `MCODE_PROVIDER_API_KEY`
       // when the provider was saved with that env name. Login sessions ignore
@@ -763,7 +764,10 @@ export function gatewayRouteEnv(
       if (route.apiKey) {
         env.MCODE_PROVIDER_API_KEY = route.apiKey;
         env.MINIMAX_API_KEY = route.apiKey;
+        env.UGS_MCODE_API_KEY = route.apiKey;
       }
+      if (route.baseUrl) env.UGS_MCODE_BASE_URL = route.baseUrl;
+      if (route.model) env.UGS_MCODE_MODEL = route.model;
     }
   }
   return Object.keys(env).length > 0 ? env : undefined;
@@ -788,6 +792,23 @@ function normalizeKimiBaseUrl(baseUrl: string): string {
     // Keep non-URL inputs untouched.
   }
   return trimmed;
+}
+
+/** Grok CLI 自定义网关 base_url / models_base_url 需要带 `/v1`（裸域名补 `/v1`，已有路径保留）。 */
+function normalizeGrokBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (cleanPath === '') {
+      parsed.pathname = '/v1';
+      return parsed.toString().replace(/\/+$/, '');
+    }
+  } catch {
+    // Keep non-URL inputs untouched.
+  }
+  return trimmed.replace(/\/+$/, '');
 }
 
 function normalizeKnownProviderModel(
@@ -1052,15 +1073,10 @@ function normalizeAdapter(value: unknown): RuntimeAdapterId {
   return 'claude-code';
 }
 
-/** Google 账号目录里的精确模型 id（`agy models` 缓存），供目录匹配。 */
-function googleAccountCatalogIds(): string[] {
-  return getCachedModels(GEMINI_GOOGLE_ACCOUNT_MODEL_CACHE_KEY)?.models ?? [];
-}
-
 /**
  * 旧配置兼容：`claude-opus-5-5-medium` 这类带档位后缀的 modelOverride
  * 归一化为「基础模型 + thinkingLevel」。显式设置的 thinkingLevel 优先，
- * 后缀档位只作为缺省回填。
+ * 后缀档位只作为缺省回填；下发时由 `--effort` 传档，不再拼回模型 id。
  */
 function normalizeAgyGoogleAccountSelection(
   selection: GatewaySelection,

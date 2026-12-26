@@ -2,6 +2,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { TitleBarContent, TitleBarLayout } from './TitleBar';
+import { FilePreviewTabs } from './ai/FilePreviewTabs';
 
 const native = vi.hoisted(() => ({
   available: true,
@@ -16,7 +17,12 @@ const native = vi.hoisted(() => ({
     startDragging: vi.fn(async () => {}),
   },
 }));
-vi.mock('@/lib/tauri', () => ({ tauriAvailable: () => native.available }));
+vi.mock('@/lib/tauri', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/tauri')>()),
+  tauriAvailable: () => native.available,
+}));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => undefined) }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => native.window }));
 let root: Root;
 let host: HTMLDivElement;
@@ -75,6 +81,17 @@ it('drags nested blank space in the portaled header exactly once before Tauri do
   } finally {
     document.removeEventListener('mousedown', documentHandler);
   }
+});
+
+it('drags blank space in the real preview tab strip without dragging its tabs', async () => {
+  await act(async () => root.render(
+    <TitleBarLayout><main><TitleBarContent enabled><header data-tauri-drag-region><FilePreviewTabs><button>会话标题</button></FilePreviewTabs></header></TitleBarContent></main></TitleBarLayout>,
+  ));
+  const strip = host.querySelector('[role="tablist"]')!;
+  await act(async () => strip.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, detail: 1 })));
+  expect(native.window.startDragging).toHaveBeenCalledTimes(1);
+  await act(async () => host.querySelector('[role="tab"]')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, detail: 1 })));
+  expect(native.window.startDragging).toHaveBeenCalledTimes(1);
 });
 
 it('preserves controls, editing, file tabs, right click and canceled mouse events', async () => {

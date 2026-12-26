@@ -21,7 +21,9 @@ vi.mock('@/lib/tauri', () => ({
 }));
 
 import {
+  DEFAULT_REVIEW_FILE_TYPES,
   REVIEW_AUTO_REFRESH_INTERVAL_MS,
+  classifyReviewFile,
   filterReviewFiles,
   isReviewIgnoredPath,
   nextAutoRefreshDelayMs,
@@ -155,6 +157,24 @@ describe('workspaceReview 30-minute per-project throttle', () => {
     });
   });
 
+  it('classifies code, shaders, configs, images, binaries, and other files', () => {
+    const classify = (path: string, binary = false) => classifyReviewFile({ path, binary });
+
+    expect(DEFAULT_REVIEW_FILE_TYPES).toEqual(['code', 'shader']);
+    expect(classify('Source/Actor.cpp')).toBe('code');
+    expect(classify('Scripts/Editor.CS')).toBe('code');
+    expect(classify('Shaders/Shadow.usf')).toBe('shader');
+    expect(classify('Shaders/Material.shadergraph')).toBe('shader');
+    expect(classify('Config/DefaultEngine.ini')).toBe('config');
+    expect(classify('Client.uproject')).toBe('config');
+    expect(classify('Content/Textures/Noise.PNG')).toBe('image');
+    expect(classify('Binaries/Game.dll')).toBe('binary');
+    expect(classify('Content/Maps/Main.umap')).toBe('binary');
+    expect(classify('Docs/Notes.md')).toBe('other');
+    expect(classify('LICENSE')).toBe('other');
+    expect(classify('Content/Unknown.custom', true)).toBe('binary');
+  });
+
   it('filters .ultragamestudio temp paths from snapshots and hydrated cache', async () => {
     expect(isReviewIgnoredPath('.ultragamestudio/backup/a.h')).toBe(true);
     expect(isReviewIgnoredPath('Source\\.UltraGameStudio\\temp\\a.h')).toBe(true);
@@ -188,5 +208,49 @@ describe('workspaceReview 30-minute per-project throttle', () => {
     });
     const hydrated = await useWorkspaceReviewStore.getState().hydrateCache('E:\\RepoCached');
     expect(hydrated?.files.map((file) => file.path)).toEqual(['Source/Main.cpp']);
+  });
+
+  it('filters engine output directories and UE generated source files', () => {
+    const ignoredPaths = [
+      'Engine/Binaries/DotNET/UnrealBuildTool.exe',
+      'Game/Intermediate/Build/Win64/Definitions.h',
+      'Game/Plugins/MapCheckExtensions/Intermediate/Build/MapCheckExtensionsSettings.generated.h',
+      'Game/DerivedDataCache/Compressed.ddp',
+      'Game/Saved/Logs/Moon.log',
+      'Game/StagedBuilds/Windows/Game.exe',
+      'Game/.vs/Game/v17/.suo',
+      'Unity/Library/PackageCache/Package/Editor.cs',
+      'Unity/Temp/UnityTempFile',
+      'Unity/obj/Debug/Assembly-CSharp.dll',
+      'Unity/Logs/AssetImportWorker.log',
+      'Unity/UserSettings/EditorUserSettings.asset',
+      'Unity/MemoryCaptures/capture.snap',
+      'Godot/.godot/imported/texture.ctex',
+      'Source/MapCheckExtensionsSettings.generated.h',
+      'Source/MapCheckExtensions.gen.cpp',
+      'Source/MapCheckExtensions.GENERATED.HPP',
+    ];
+    const keptPaths = [
+      'Source/Main.cpp',
+      'Source/Generated/HandWritten.cpp',
+      'Source/Build/CustomBuild.cs',
+      'Source/TempConverter.cpp',
+      'Content/IntermediateNotes.md',
+      'Config/DefaultEngine.ini',
+      'Unity/Packages/manifest.json',
+      'Unity/ProjectSettings/ProjectVersion.txt',
+    ];
+    for (const path of ignoredPaths) expect(isReviewIgnoredPath(path)).toBe(true);
+    for (const path of keptPaths) expect(isReviewIgnoredPath(path)).toBe(false);
+
+    const files = [...ignoredPaths, ...keptPaths].map((path): WorkspaceChangeFile => ({
+      path,
+      oldPath: null,
+      status: 'modified',
+      binary: false,
+      truncated: false,
+      lines: [],
+    }));
+    expect(filterReviewFiles(files).map((file) => file.path)).toEqual(keptPaths);
   });
 });

@@ -6,8 +6,9 @@ import { useStore } from '@/store/useStore';
 import { t, tArgs } from '@/lib/i18n';
 import { usePreviewTheme } from './lib/previewTheme';
 import PdfPreview from './PdfPreview';
-import PreviewZoomControls from './PreviewZoomControls';
+import PreviewZoomControls, { PREVIEW_FLOATING_BAR_CLASS } from './PreviewZoomControls';
 import { usePreviewZoom, withPreviewInteractions } from './lib/previewZoom';
+import { cn } from '@/lib/cn';
 
 const DOCX_MIME =
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
@@ -60,11 +61,13 @@ export default function OfficePreviewPane({
   streamPath,
   mime,
   fileName,
+  floatingControls = false,
 }: {
   path: string;
   streamPath?: string | null;
   mime: string;
   fileName: string;
+  floatingControls?: boolean;
 }) {
   const locale = useStore((s) => s.locale);
   const theme = usePreviewTheme();
@@ -168,8 +171,10 @@ export default function OfficePreviewPane({
 
   if (state.status === 'docx') {
     return (
-      <div className="flex min-h-0 flex-1 flex-col bg-bg">
-        <div className="flex shrink-0 justify-end border-b border-border-soft bg-panel px-3 py-1.5"><PreviewZoomControls zoom={zoom} onZoom={setZoom} /></div>
+      <div className="relative flex min-h-0 flex-1 flex-col bg-bg">
+        {!floatingControls && (
+          <div className="flex shrink-0 justify-end border-b border-border-soft bg-panel px-3 py-1.5"><PreviewZoomControls zoom={zoom} onZoom={setZoom} /></div>
+        )}
         <iframe
           ref={frameRef}
           onLoad={onFrameLoad}
@@ -178,12 +183,17 @@ export default function OfficePreviewPane({
           srcDoc={wrapOfficeHtml(state.html, theme)}
           className="min-h-0 flex-1 border-0 bg-bg"
         />
+        {floatingControls && (
+          <div data-preview-floating-zoom="true" className={PREVIEW_FLOATING_BAR_CLASS} onClick={(event) => event.stopPropagation()}>
+            <PreviewZoomControls zoom={zoom} onZoom={setZoom} floating />
+          </div>
+        )}
       </div>
     );
   }
 
   if (state.status === 'presentation') {
-    return <PdfPreview url={convertFileSrc(state.pdfPath)} />;
+    return <PdfPreview url={convertFileSrc(state.pdfPath)} floatingControls={floatingControls} />;
   }
 
   const { preview, layoutError } = state;
@@ -193,52 +203,72 @@ export default function OfficePreviewPane({
   const html = isSlides
     ? preview.pages.map((page) => `<section class="preview-slide">${page.html}</section>`).join('')
     : current?.html ?? '';
-  const navButton =
-    'flex h-6 w-6 items-center justify-center rounded border border-border text-fg-dim transition-colors hover:text-fg disabled:cursor-not-allowed disabled:opacity-40';
+  const navButton = floatingControls
+    ? 'flex h-6 w-6 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-35'
+    : 'flex h-6 w-6 items-center justify-center rounded border border-border text-fg-dim transition-colors hover:text-fg disabled:cursor-not-allowed disabled:opacity-40';
+  const pageControls = !isSlides && (
+    <>
+      <button
+        type="button"
+        className={navButton}
+        onClick={() => setPageNumber((value) => Math.max(1, value - 1))}
+        disabled={pageNumber <= 1}
+        title={t(locale, 'doc.prevPage')}
+        aria-label={t(locale, 'doc.prevPage')}
+      >
+        <ChevronLeft size={13} />
+      </button>
+      <span className={`font-mono tabular-nums${floatingControls ? ' text-[11px] text-white/85' : ''}`}>
+        {tArgs(locale, 'doc.pageOf', { current: pageNumber, total })}
+      </span>
+      <button
+        type="button"
+        className={navButton}
+        onClick={() => setPageNumber((value) => Math.min(total, value + 1))}
+        disabled={pageNumber >= total}
+        title={t(locale, 'doc.nextPage')}
+        aria-label={t(locale, 'doc.nextPage')}
+      >
+        <ChevronRight size={13} />
+      </button>
+    </>
+  );
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-bg">
-      {layoutError !== undefined && (
+    <div className="relative flex min-h-0 flex-1 flex-col bg-bg">
+      {layoutError !== undefined && (floatingControls ? (
+        <div role="status" title={layoutError} className="absolute left-3 top-3 z-20 max-w-[55%] truncate rounded-full bg-black/60 px-2.5 py-1 text-[11px] text-white/85 backdrop-blur-md">
+          {t(locale, 'doc.presentationLayoutFallback')}
+        </div>
+      ) : (
         <div role="status" title={layoutError} className="shrink-0 border-b border-border-soft px-3 py-1.5 text-xs text-fg-dim">
           {t(locale, 'doc.presentationLayoutFallback')}
         </div>
-      )}
-      <div className="flex shrink-0 items-center justify-center gap-3 border-b border-border-soft bg-panel px-3 py-1.5 text-xs text-fg-dim">
-        <PreviewZoomControls zoom={zoom} onZoom={setZoom} />
-        {!isSlides && (
-          <>
-            <button
-              type="button"
-              className={navButton}
-              onClick={() => setPageNumber((value) => Math.max(1, value - 1))}
-              disabled={pageNumber <= 1}
-              title={t(locale, 'doc.prevPage')}
-            >
-              <ChevronLeft size={13} />
-            </button>
-            <span className="font-mono tabular-nums">
-              {tArgs(locale, 'doc.pageOf', { current: pageNumber, total })}
+      ))}
+      {floatingControls ? (
+        <div data-preview-floating-zoom="true" className={cn(PREVIEW_FLOATING_BAR_CLASS, 'gap-2 px-2.5')} onClick={(event) => event.stopPropagation()}>
+          <PreviewZoomControls zoom={zoom} onZoom={setZoom} floating />
+          {pageControls}
+          {preview.truncated && (
+            <span className="text-[11px] text-white/60">
+              {tArgs(locale, 'doc.truncatedPages', { shown: preview.pages.length, total: preview.pageCount })}
             </span>
-            <button
-              type="button"
-              className={navButton}
-              onClick={() => setPageNumber((value) => Math.min(total, value + 1))}
-              disabled={pageNumber >= total}
-              title={t(locale, 'doc.nextPage')}
-            >
-              <ChevronRight size={13} />
-            </button>
-          </>
-        )}
-        {preview.truncated && (
-          <span className="text-fg-faint">
-            {tArgs(locale, 'doc.truncatedPages', {
-              shown: preview.pages.length,
-              total: preview.pageCount,
-            })}
-          </span>
-        )}
-      </div>
+          )}
+        </div>
+      ) : (
+        <div className="flex shrink-0 items-center justify-center gap-3 border-b border-border-soft bg-panel px-3 py-1.5 text-xs text-fg-dim">
+          <PreviewZoomControls zoom={zoom} onZoom={setZoom} />
+          {pageControls}
+          {preview.truncated && (
+            <span className="text-fg-faint">
+              {tArgs(locale, 'doc.truncatedPages', {
+                shown: preview.pages.length,
+                total: preview.pageCount,
+              })}
+            </span>
+          )}
+        </div>
+      )}
       <iframe
         ref={frameRef}
         onLoad={onFrameLoad}

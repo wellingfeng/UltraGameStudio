@@ -9,7 +9,7 @@
  *   1. explicit override (`cliCommand` arg — an absolute path or a bare name)
  *   2. `UGS_<ADAPTER>_PATH` env var (e.g. UGS_CLAUDE_PATH / UGS_CODEX_PATH)
  *   3. config-file `adapters.<adapter>.path` (passed in by the caller)
- *   4. official Codex runtime (`CODEX_CLI_PATH` / Codex Desktop config)
+ *   4. official Codex/Grok runtime (`CODEX_CLI_PATH` / `~/.grok/bin/agent-host`)
  *   5. PATH scan for the adapter's default binary name (+ PATHEXT on Windows)
  */
 import { chmodSync, copyFileSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -252,13 +252,16 @@ export function resolveCommand(command: string): string | null {
   return searchPath(command);
 }
 
-/** Active `grok` from the official installer (`~/.grok/bin`), ahead of a stale npm shim. */
+/** Grok unified 2.x entry point (`agent-host`), with legacy 1.x fallback. */
 function preferredGrokPath(): string | null {
   // GROK_HOME is the config root (default ~/.grok), not the user home.
   const root = process.env.GROK_HOME?.trim() || join(userHomeDir(), '.grok');
-  const exe = IS_WINDOWS ? 'grok.exe' : 'grok';
-  const candidate = join(root, 'bin', exe);
-  return isExecutableFile(candidate) ? candidate : null;
+  const names = IS_WINDOWS ? ['agent-host.exe', 'grok.exe'] : ['agent-host', 'grok'];
+  for (const name of names) {
+    const candidate = join(root, 'bin', name);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
 }
 
 export interface WhichCliOptions {
