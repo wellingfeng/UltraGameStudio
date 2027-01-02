@@ -56,7 +56,8 @@ import {
 } from './useStore';
 
 // --- types ---
-import type { Session, ScheduledTaskConfig, SessionComposerSettings } from './types';
+import type { Message, Session, ScheduledTaskConfig, SessionComposerSettings } from './types';
+import type { WorkflowSessionKey } from './storeState';
 
 // --- same-dir helpers ---
 import { historyStore } from './history/store';
@@ -702,19 +703,31 @@ export function initHistory(): void {
   void initHistoryFromDisk();
 }
 
-export async function ensureSessionStartupWorkspace(): Promise<void> {
+export async function ensureSessionStartupWorkspace(
+  target?: WorkflowSessionKey,
+  baseMessages?: Message[],
+): Promise<void> {
   const state = useStore.getState();
+  const isTargetActive =
+    !target ||
+    ((target.workspaceId ?? null) === (state.activeWorkspaceId ?? null) &&
+      (target.sessionId ?? null) === (state.activeSessionId ?? null));
+  const sessionKey = target ?? activeWorkflowSessionKey(state);
+  const keyId = workflowSessionKeyId(sessionKey);
+  const targetComposer = isTargetActive
+    ? state.composer
+    : (state.composerBySession[keyId]?.composer ?? state.composer);
+  const targetMessages = isTargetActive ? state.messages : (baseMessages ?? []);
   // Worktree isolation is a session-open-time action: only meaningful before
   // the conversation starts (no messages) and only in 'worktree' mode. Mirror
   // the cacheTtl lock so an already-started session is never re-pointed.
-  if (state.composer.startupMode !== 'worktree') return;
-  if (state.messages.length > 0) return;
+  if (targetComposer.startupMode !== 'worktree') return;
+  if (targetMessages.length > 0) return;
   if (!isTauri()) return;
-  const { cwd } = composerCliWorkspaceOptions(state.composer);
+  const { cwd } = composerCliWorkspaceOptions(targetComposer);
   const root = cwd?.trim();
   if (!root) return;
   // A stable session id keeps the preparation idempotent across retries.
-  const sessionKey = activeWorkflowSessionKey(state);
   const sessionId = sessionKey.sessionId ?? state.activeSessionId ?? 'session';
   try {
     const isolated = await prepareIsolatedWorkspace(root, sessionId);
@@ -722,17 +735,23 @@ export async function ensureSessionStartupWorkspace(): Promise<void> {
     if (!isolatedPath || isolatedPath === root) return;
     // Re-check the lock: a turn may have started while we awaited the backend.
     const latest = useStore.getState();
-    if (latest.messages.length > 0) return;
-    if (latest.composer.startupMode !== 'worktree') return;
+    const latestComposer = isTargetActive
+      ? latest.composer
+      : (latest.composerBySession[keyId]?.composer ?? latest.composer);
+    if (isTargetActive && latest.messages.length > 0) return;
+    if (latestComposer.startupMode !== 'worktree') return;
     // Repoint only this session's composer cwd at the isolated directory —
     // never switch the active workspace or add a sidebar entry. Keep the
     // primary folder isolated while preserving any extra workspace folders.
-    useStore.getState().setComposer({
-      workspace: isolatedPath,
-      workspaceFolders: latest.composer.workspaceFolders.filter(
-        (folder) => folder !== root,
-      ),
-    });
+    useStore.getState().setComposer(
+      {
+        workspace: isolatedPath,
+        workspaceFolders: latestComposer.workspaceFolders.filter(
+          (folder) => folder !== root,
+        ),
+      },
+      isTargetActive ? undefined : sessionKey,
+    );
   } catch {
     // No backend / git failure: fall back to running in the original
     // workspace rather than blocking the send.

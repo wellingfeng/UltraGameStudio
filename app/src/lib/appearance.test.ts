@@ -5,22 +5,30 @@ import {
   BUILTIN_STREAM_SCHEMES,
   BUILTIN_STYLE_PRESETS,
   DEFAULT_APPEARANCE_SETTINGS,
+  DEFAULT_EXECUTION_STEP_FX,
   DEFAULT_FONT_FAMILY_ID,
   DEFAULT_FONT_SIZE_PX,
+  DEFAULT_STREAM_ASCII_CARET,
+  DEFAULT_STREAM_ASCII_INTENSITY,
   DEFAULT_STREAM_SCHEME_ID,
+  DEFAULT_STREAM_TEXT_FX,
   DEFAULT_STYLE_PRESET_ID,
+  EXECUTION_STEP_FX_PRESETS,
   FONT_FAMILY_LIST,
   FONT_SIZE_LIMITS,
   STREAM_SCHEME_LIST,
+  STREAM_TEXT_FX_PRESETS,
   STYLE_PRESET_LIST,
   TERMINAL_STYLE_PRESET_IDS,
   applyAppearance,
   isUnsupportedStreamScheme,
   isUnsupportedStylePreset,
   normalizeAppearanceSettings,
+  resolveExecutionStepFx,
   resolveFontFamilyId,
   resolveFontSizePx,
   resolveStreamSchemeId,
+  resolveStreamTextFx,
   resolveStylePresetId,
   streamSchemeForStylePresetId,
 } from './appearance';
@@ -408,6 +416,10 @@ describe('appearance presets', () => {
       streamSchemeId: 'campbell',
       fontFamilyId: DEFAULT_FONT_FAMILY_ID,
       fontSizePx: DEFAULT_FONT_SIZE_PX,
+      streamAsciiIntensity: DEFAULT_STREAM_ASCII_INTENSITY,
+      streamAsciiCaret: DEFAULT_STREAM_ASCII_CARET,
+      streamTextFx: DEFAULT_STREAM_TEXT_FX,
+      executionStepFx: DEFAULT_EXECUTION_STEP_FX,
     });
     expect(
       normalizeAppearanceSettings({
@@ -427,6 +439,54 @@ describe('appearance presets', () => {
     );
     expect(resolveFontSizePx('18px')).toBe(18);
     expect(resolveFontSizePx('bad')).toBe(DEFAULT_FONT_SIZE_PX);
+  });
+
+  it('defaults streamTextFx to pixel-assemble and supports all 8 presets plus off', () => {
+    expect(DEFAULT_STREAM_TEXT_FX).toBe('pixel-assemble');
+    expect(DEFAULT_APPEARANCE_SETTINGS.streamTextFx).toBe('pixel-assemble');
+    expect(STREAM_TEXT_FX_PRESETS).toEqual([
+      'off',
+      'pixel-assemble',
+      'phosphor-sparks',
+      'bayer-dither',
+      'glyph-resolve',
+      'voxel-drop',
+      'scanline-sweep',
+      'ember-trail',
+      'ugs-signature',
+    ]);
+    for (const preset of STREAM_TEXT_FX_PRESETS) {
+      expect(resolveStreamTextFx(preset)).toBe(preset);
+    }
+    expect(resolveStreamTextFx('unknown-fx')).toBe('pixel-assemble');
+    applyAppearance({
+      ...DEFAULT_APPEARANCE_SETTINGS,
+      streamTextFx: 'bayer-dither',
+    });
+    expect(document.documentElement.dataset.ugsStreamTextFx).toBe('bayer-dither');
+  });
+
+  it('defaults executionStepFx to pixel-digits and supports all 6 presets plus off', () => {
+    expect(DEFAULT_EXECUTION_STEP_FX).toBe('pixel-digits');
+    expect(DEFAULT_APPEARANCE_SETTINGS.executionStepFx).toBe('pixel-digits');
+    expect(EXECUTION_STEP_FX_PRESETS).toEqual([
+      'off',
+      'pixel-digits',
+      'odometer-dna',
+      'matrix-flip',
+      'tape-ruler',
+      'spark-bars',
+      'holo-pill',
+    ]);
+    for (const preset of EXECUTION_STEP_FX_PRESETS) {
+      expect(resolveExecutionStepFx(preset)).toBe(preset);
+    }
+    expect(resolveExecutionStepFx('unknown-step-fx')).toBe('pixel-digits');
+    applyAppearance({
+      ...DEFAULT_APPEARANCE_SETTINGS,
+      executionStepFx: 'holo-pill',
+    });
+    expect(document.documentElement.dataset.ugsExecutionStepFx).toBe('holo-pill');
   });
 
   it('applyAppearance writes font CSS variables', () => {

@@ -7,6 +7,7 @@ export function renderTemporaryChatMarkdown(
   doc: Document,
   source: string,
   renderMath?: (target: HTMLElement, formula: string, display: boolean) => void,
+  renderFence?: (language: string, code: string, closed: boolean) => Node | null,
 ): DocumentFragment {
   const fence = /^\s{0,3}(`{3,}|~{3,})\s*([\w+-]*)/;
   const heading = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
@@ -43,7 +44,31 @@ export function renderTemporaryChatMarkdown(
       else if (match[6] !== undefined || match[7] !== undefined) { const strong = el('strong'); inline(strong, (match[6] ?? match[7]).trim()); target.appendChild(strong); }
       else if (match[8] !== undefined) { const del = el('del'); inline(del, match[8]); target.appendChild(del); }
       else if (match[9] !== undefined) { const em = el('em'); inline(em, match[9]); target.appendChild(em); }
-      else if (match[10] !== undefined) { const link = el('span', 'link'); link.title = match[11]; inline(link, match[10]); target.appendChild(link); }
+      else if (match[10] !== undefined) {
+        const href = match[11];
+        if (/^#visual:[a-z0-9_-]+=[a-z0-9_.:/-]{1,48}(?:&[a-z0-9_-]+=[a-z0-9_.:/-]{1,48}){0,4}$/i.test(href)) {
+          const params = href.slice(8);
+          const isOrange = /(?:^|&)tone=orange(?:&|$)/i.test(params);
+          const chip = el('button', isOrange ? 'term-chip is-orange' : 'term-chip') as HTMLButtonElement;
+          chip.type = 'button';
+          chip.setAttribute('data-visual-link', params);
+          inline(chip, match[10]);
+          target.appendChild(chip);
+        } else if (/^https?:\/\//i.test(href)) {
+          const link = el('a', 'link');
+          link.setAttribute('data-url', href);
+          link.setAttribute('role', 'link');
+          link.setAttribute('tabindex', '0');
+          link.title = href;
+          inline(link, match[10]);
+          target.appendChild(link);
+        } else {
+          const link = el('span', 'link');
+          link.title = href;
+          inline(link, match[10]);
+          target.appendChild(link);
+        }
+      }
       else target.appendChild(el('br'));
     }
     if (last < text.length) target.appendChild(doc.createTextNode(text.slice(last)));
@@ -61,13 +86,24 @@ export function renderTemporaryChatMarkdown(
       const fenced = line.match(fence);
       if (fenced) {
         const body: string[] = [];
+        const closePattern = new RegExp('^\\s{0,3}' + fenced[1][0] + '{' + fenced[1].length + ',}\\s*$');
+        let closed = false;
         i++;
-        while (i < lines.length && !new RegExp('^\\s{0,3}' + fenced[1][0] + '{' + fenced[1].length + ',}\\s*$').test(lines[i])) body.push(lines[i++]);
-        i++;
+        while (i < lines.length) {
+          if (closePattern.test(lines[i])) { closed = true; i++; break; }
+          body.push(lines[i++]);
+        }
+        const language = fenced[2] || '';
+        const text = body.join('\n');
+        if (renderFence) {
+          let custom: Node | null = null;
+          try { custom = renderFence(language, text, closed); } catch { custom = null; }
+          if (custom) { target.appendChild(custom); continue; }
+        }
         const pre = el('pre');
         const code = el('code');
-        if (fenced[2]) code.setAttribute('data-language', fenced[2]);
-        code.textContent = body.join('\n');
+        if (language) code.setAttribute('data-language', language);
+        code.textContent = text;
         pre.appendChild(code);
         target.appendChild(pre);
         continue;

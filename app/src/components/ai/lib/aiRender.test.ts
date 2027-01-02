@@ -143,6 +143,25 @@ describe('parseFileRef', () => {
     expect(isDocumentFileRef(r!)).toBe(true);
   });
 
+  it('treats bare spreadsheet names including non-xlsx formats as document refs', () => {
+    for (const name of [
+      'h.画质分级系统.xlsx',
+      'Config/Raw/BaseTables/t.数值.xls',
+      'report.xlsm',
+      'export.xlsb',
+      'sheet.ods',
+      'table.csv',
+      'table.tsv',
+      'table.tab',
+      'data.et',
+    ]) {
+      const ref = parseFileRef(name);
+      expect(ref, name).not.toBeNull();
+      expect(isDocumentFileRef(ref!), name).toBe(true);
+    }
+    expect(isDocumentFileRef({ path: 'readme.md' })).toBe(false);
+  });
+
   it('rejects bare words and prose-y tokens', () => {
     expect(parseFileRef('config')).toBeNull();
     expect(parseFileRef('version')).toBeNull();

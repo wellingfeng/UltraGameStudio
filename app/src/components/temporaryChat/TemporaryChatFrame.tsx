@@ -11,6 +11,8 @@ import { useStore } from '@/store/useStore';
 import { TemporaryChat, handleChatAction } from './chat';
 import { observeCurrentSource, type ContextSource } from './context';
 import { temporaryChatDocument, TEMPORARY_CHAT_PERMISSIONS, TEMPORARY_CHAT_SANDBOX } from './document';
+import TemporaryChatVisualModal, { type ExpandedVisualPayload } from './TemporaryChatVisualModal';
+import type { TemporaryChatVisualTheme, TemporaryChatVisualUiState } from './visuals';
 import {
   nativePointInsideElement,
   postTemporaryChatDropActive,
@@ -28,7 +30,8 @@ export default function TemporaryChatFrame({ source, title, hidden = false, file
   const initialSource = useRef(source);
   const pasteCwd = useRef(source?.cwd);
   const controllerRef = useRef<TemporaryChat | null>(null);
-  const [document] = useState(() => temporaryChatDocument({ fileTab, pasteImages: tauriAvailable() }));
+  const [document] = useState(() => temporaryChatDocument({ fileTab, pasteImages: tauriAvailable(), hostExpand: true }));
+  const [expandedVisual, setExpandedVisual] = useState<ExpandedVisualPayload | null>(null);
 
   useEffect(() => {
     const controller = new TemporaryChat(state => frame.current?.contentWindow?.postMessage({ scope: 'ugs-temporary-chat', type: 'state', state }, '*'), undefined, initialSource.current);
@@ -37,6 +40,15 @@ export default function TemporaryChatFrame({ source, title, hidden = false, file
     const receive = (event: MessageEvent) => {
       if (event.source !== frame.current?.contentWindow) return;
       const action = event.data;
+      if (action?.scope === 'ugs-temporary-chat' && action.type === 'expand-visual') {
+        if (typeof action.raw === 'string' && action.raw.length > 0 && action.raw.length <= 65536) {
+          const theme: TemporaryChatVisualTheme = action.theme === 'dark' ? 'dark' : 'paper';
+          const uiState = action.uiState && typeof action.uiState === 'object' && !Array.isArray(action.uiState)
+            ? (action.uiState as TemporaryChatVisualUiState) : undefined;
+          setExpandedVisual({ raw: action.raw, uiState, theme });
+        }
+        return;
+      }
       if (action?.scope === 'ugs-temporary-chat' && action.type === 'paste-images') {
         if (!tauriAvailable() || !Number.isSafeInteger(action.id) || !Array.isArray(action.files) || !action.files.length ||
           !action.files.every((file: unknown) => file instanceof File && (!file.type || file.type.startsWith('image/')))) return;
@@ -126,7 +138,17 @@ export default function TemporaryChatFrame({ source, title, hidden = false, file
     };
   }, []);
 
-  return <iframe ref={frame} title={title} srcDoc={document} onLoad={syncSendShortcut}
-    sandbox={TEMPORARY_CHAT_SANDBOX} allow={TEMPORARY_CHAT_PERMISSIONS} referrerPolicy="no-referrer"
-    hidden={hidden} />;
+  return <>
+    <iframe ref={frame} title={title} srcDoc={document} onLoad={syncSendShortcut}
+      sandbox={TEMPORARY_CHAT_SANDBOX} allow={TEMPORARY_CHAT_PERMISSIONS} referrerPolicy="no-referrer"
+      hidden={hidden} />
+    <TemporaryChatVisualModal
+      payload={expandedVisual}
+      onClose={() => setExpandedVisual(null)}
+      onToggleTheme={(next) => {
+        controllerRef.current?.setVisualTheme(next);
+        setExpandedVisual((current) => current ? { ...current, theme: next } : null);
+      }}
+    />
+  </>;
 }

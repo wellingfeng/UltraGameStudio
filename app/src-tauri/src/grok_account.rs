@@ -402,15 +402,28 @@ pub(super) fn require_account() -> Result<PathBuf, String> {
     Ok(binary)
 }
 
-/// 随手聊只读参数。与编程渠道的 readonly 映射一致：`plan` 不允许改文件。
+/// 随手聊权限：只禁修改，放开本地只读检索与联网查询。
+/// `dontAsk` 下未预批准的写操作直接拒绝；deny 优先级最高，再显式封掉内置自动批准的 mkdir/touch 与写盘工具。
 /// grok ≥ 1.0.13 的 `-p` 会吞掉下一个参数，提示词只走 `--prompt-file`。
 pub(super) fn readonly_chat_args(model: Option<&str>, cwd: Option<&Path>, prompt_file: &Path) -> Vec<String> {
     let mut args = vec![
         "--output-format".into(),
         "streaming-messages-json".into(),
+        "--include-partial-messages".into(),
         "--permission-mode".into(),
-        "plan".into(),
+        "dontAsk".into(),
+        "--no-subagents".into(),
     ];
+    for allow in ["Read", "Grep", "WebSearch", "WebFetch"] {
+        args.extend(["--allow".into(), allow.into()]);
+    }
+    for deny in ["Edit", "Write", "MCPTool(*)", "Bash(mkdir*)", "Bash(touch*)"] {
+        args.extend(["--deny".into(), deny.into()]);
+    }
+    args.extend([
+        "--disallowed-tools".into(),
+        "write,search_replace,StrReplace,EditNotebook,Delete".into(),
+    ]);
     if let Some(model) = model
         .map(str::trim)
         .filter(|model| crate::cli_runtime::should_pass_model("grok", model))
@@ -431,45 +444,89 @@ pub(super) fn configure_readonly_chat(cmd: &mut Command) {
         &std::collections::HashMap::new(),
         crate::GROK_CLI_CHAT_PROXY_ORIGIN,
     );
+    cmd.env("GROK_WEB_FETCH", "1");
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ReadonlyChatPiece {
-    /// 流式增量。已经出现过后，同轮的完整文本不再重复发出。
+    /// 流式文本增量。
     Delta(String),
-    /// `assistant` 或成功 `result` 里的完整文本，仅在没有增量时作为回答。
+    /// `assistant` 完整消息里的一段文本；仅在未出现增量流时按轮拼接。
+    Message(String),
+    /// `result` 的最终完整文本；仅在从未收到正文时兜底。
     Complete(String),
+    /// 工具调用 id 与展示文案，按 id 去重避免重复刷状态。
+    Status(String, String),
     Error(String),
 }
 
-/// `streaming-messages-json` 与 Claude 的 stream-json 同形：增量、完整消息、终态结果。
-pub(super) fn parse_readonly_chat_line(value: &Value) -> Option<ReadonlyChatPiece> {
+fn tool_status_label(block: &Value) -> String {
+    let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    if name.contains("web_search") || name == "websearch" || name.contains("google_search") || name == "search_web" {
+        if let Some(query) = block.pointer("/input/query").and_then(Value::as_str).map(str::trim).filter(|q| !q.is_empty()) {
+            return format!("正在联网搜索「{}」…", query.chars().take(32).collect::<String>());
+        }
+        return "正在联网搜索…".into();
+    }
+    if name.contains("web_fetch") || name.contains("read_url") || name == "webfetch" || name == "fetch" {
+        return "正在读取网页…".into();
+    }
+    if name.contains("read") || name.contains("view") {
+        return "正在读取文件…".into();
+    }
+    if name.contains("grep") || name.contains("list") || name.contains("search") {
+        return "正在检索本地目录…".into();
+    }
+    if name.contains("terminal") || name.contains("bash") || name.contains("shell") || name.contains("command") {
+        return "正在执行只读命令…".into();
+    }
+    "正在执行只读工具…".into()
+}
+
+/// Grok `streaming-messages-json` 可能只发整轮 `assistant` 消息（多轮工具调用时第一轮开场白也是 `assistant`），
+/// 也可能在 `--include-partial-messages` 下额外发 `stream_event` 增量；两种形态在这里统一拆成片段列表。
+pub(super) fn parse_readonly_chat_line(value: &Value) -> Vec<ReadonlyChatPiece> {
     match value.get("type").and_then(Value::as_str) {
         Some("stream_event") => {
-            let event = value.get("event")?;
+            let Some(event) = value.get("event") else { return Vec::new() };
             if event.get("type").and_then(Value::as_str) != Some("content_block_delta") {
-                return None;
+                return Vec::new();
             }
-            let delta = event.get("delta")?;
+            let Some(delta) = event.get("delta") else { return Vec::new() };
             if delta.get("type").and_then(Value::as_str) != Some("text_delta") {
-                return None;
+                return Vec::new();
             }
             delta
                 .get("text")
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
-                .map(|text| ReadonlyChatPiece::Delta(text.to_owned()))
+                .map(|text| vec![ReadonlyChatPiece::Delta(text.to_owned())])
+                .unwrap_or_default()
         }
         Some("assistant") => {
+            let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) else {
+                return Vec::new();
+            };
+            let mut pieces = Vec::new();
             let mut text = String::new();
-            for block in value.pointer("/message/content").and_then(Value::as_array)? {
+            for block in blocks {
                 if block.get("type").and_then(Value::as_str) == Some("text") {
                     if let Some(part) = block.get("text").and_then(Value::as_str) {
                         text.push_str(part);
                     }
                 }
             }
-            (!text.is_empty()).then_some(ReadonlyChatPiece::Complete(text))
+            if !text.is_empty() {
+                pieces.push(ReadonlyChatPiece::Message(text));
+            }
+            for block in blocks {
+                let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "tool_use" | "server_tool_use") {
+                    let id = block.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                    pieces.push(ReadonlyChatPiece::Status(id, tool_status_label(block)));
+                }
+            }
+            pieces
         }
         Some("result") => {
             let failed = value.get("is_error").and_then(Value::as_bool).unwrap_or(false)
@@ -485,16 +542,17 @@ pub(super) fn parse_readonly_chat_line(value: &Value) -> Option<ReadonlyChatPiec
                     .filter(|text| !text.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| "Grok 账号调用失败".into());
-                return Some(ReadonlyChatPiece::Error(detail));
+                return vec![ReadonlyChatPiece::Error(detail)];
             }
             value
                 .get("result")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
-                .map(|text| ReadonlyChatPiece::Complete(text.to_owned()))
+                .map(|text| vec![ReadonlyChatPiece::Complete(text.to_owned())])
+                .unwrap_or_default()
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -665,24 +723,24 @@ mod tests {
     }
 
     #[test]
-    fn readonly_chat_uses_plan_mode_and_prompt_file() {
+    fn readonly_chat_allows_reads_and_web_but_blocks_writes() {
         let prompt = Path::new(r"C:\temp\ugs-grok-chat\prompt.txt");
         let args = readonly_chat_args(Some("grok-4.7"), Some(Path::new(r"E:\UltraGameStudio")), prompt);
-        assert_eq!(
-            args,
-            vec![
-                "--output-format",
-                "streaming-messages-json",
-                "--permission-mode",
-                "plan",
-                "--model",
-                "grok-4.7",
-                "--cwd",
-                r"E:\UltraGameStudio",
-                "--prompt-file",
-                r"C:\temp\ugs-grok-chat\prompt.txt",
-            ]
-        );
+        let idx = args.iter().position(|arg| arg == "--permission-mode").unwrap();
+        assert_eq!(args[idx + 1], "dontAsk");
+        assert!(!args.iter().any(|arg| arg == "plan" || arg == "--mode"));
+        assert!(args.iter().any(|arg| arg == "--no-subagents"));
+        assert!(args.iter().any(|arg| arg == "--include-partial-messages"));
+        let allows: Vec<_> = args.iter().enumerate().filter(|(_, a)| a.as_str() == "--allow").map(|(i, _)| args[i + 1].as_str()).collect();
+        assert!(allows.contains(&"Read") && allows.contains(&"WebSearch") && allows.contains(&"WebFetch"));
+        let denies: Vec<_> = args.iter().enumerate().filter(|(_, a)| a.as_str() == "--deny").map(|(i, _)| args[i + 1].as_str()).collect();
+        for expected in ["Edit", "Write", "Bash(mkdir*)", "Bash(touch*)"] {
+            assert!(denies.contains(&expected), "{expected} missing in {denies:?}");
+        }
+        for forbidden in ["Bash", "Bash(*)", "command(*)"] {
+            assert!(!denies.contains(&forbidden), "{forbidden} must not be denied");
+        }
+        assert!(args.iter().any(|arg| arg == "--disallowed-tools"));
         assert!(!args.iter().any(|arg| arg == "-p" || arg == "--single"));
         let bare = readonly_chat_args(Some("opus"), None, prompt);
         assert!(!bare.iter().any(|arg| arg == "--model"));
@@ -690,6 +748,12 @@ mod tests {
             "--prompt-file".into(),
             prompt.to_string_lossy().into_owned(),
         ]));
+
+        let mut cmd = Command::new("grok");
+        configure_readonly_chat(&mut cmd);
+        assert!(cmd.get_envs().any(|(key, value)| {
+            key == "GROK_WEB_FETCH" && value == Some(std::ffi::OsStr::new("1"))
+        }));
     }
 
     #[test]
@@ -698,16 +762,37 @@ mod tests {
             "type": "stream_event",
             "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "你好" } }
         });
-        assert_eq!(parse_readonly_chat_line(&delta), Some(ReadonlyChatPiece::Delta("你好".into())));
+        assert_eq!(parse_readonly_chat_line(&delta), vec![ReadonlyChatPiece::Delta("你好".into())]);
         let assistant = serde_json::json!({
             "type": "assistant",
-            "message": { "content": [{ "type": "text", "text": "完整回答" }] }
+            "message": { "content": [
+                { "type": "text", "text": "先查一下" },
+                { "type": "server_tool_use", "id": "ws1", "name": "web_search", "input": {"query": "Unreal 主干"} },
+                { "type": "tool_use", "id": "t2", "name": "web_fetch", "input": {"url": "https://example.com"} }
+            ] }
         });
-        assert_eq!(parse_readonly_chat_line(&assistant), Some(ReadonlyChatPiece::Complete("完整回答".into())));
+        assert_eq!(
+            parse_readonly_chat_line(&assistant),
+            vec![
+                ReadonlyChatPiece::Message("先查一下".into()),
+                ReadonlyChatPiece::Status("ws1".into(), "正在联网搜索「Unreal 主干」…".into()),
+                ReadonlyChatPiece::Status("t2".into(), "正在读取网页…".into()),
+            ]
+        );
+        let final_assistant = serde_json::json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "text", "text": "最终回答" }] }
+        });
+        assert_eq!(parse_readonly_chat_line(&final_assistant), vec![ReadonlyChatPiece::Message("最终回答".into())]);
         let result = serde_json::json!({ "type": "result", "result": "GROK_RESULT" });
-        assert_eq!(parse_readonly_chat_line(&result), Some(ReadonlyChatPiece::Complete("GROK_RESULT".into())));
+        assert_eq!(parse_readonly_chat_line(&result), vec![ReadonlyChatPiece::Complete("GROK_RESULT".into())]);
         let failed = serde_json::json!({ "type": "result", "is_error": true, "result": "未登录" });
-        assert_eq!(parse_readonly_chat_line(&failed), Some(ReadonlyChatPiece::Error("未登录".into())));
-        assert_eq!(parse_readonly_chat_line(&serde_json::json!({"type":"system"})), None);
+        assert_eq!(parse_readonly_chat_line(&failed), vec![ReadonlyChatPiece::Error("未登录".into())]);
+        assert!(parse_readonly_chat_line(&serde_json::json!({"type":"system"})).is_empty());
+        let content_start_without_full_input = serde_json::json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "t9", "name": "web_fetch", "input": {} } }
+        });
+        assert!(parse_readonly_chat_line(&content_start_without_full_input).is_empty());
     }
 }

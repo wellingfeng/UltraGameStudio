@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ preview: vi.fn(), thumbnail: vi.fn(), invoke: vi.fn() }));
 vi.mock('@/lib/tauri', async (importOriginal) => ({ ...await importOriginal<typeof import('@/lib/tauri')>(), tauriAvailable: () => false, previewLocalFile: mocks.preview, readImageThumbnail: mocks.thumbnail, previewOfficeDocument: vi.fn() }));
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({ ...await importOriginal<typeof import('@tauri-apps/api/core')>(), invoke: mocks.invoke, convertFileSrc: (path: string) => path }));
+import { previewOfficeDocument } from '@/lib/tauri';
 import { encodeToolPatch } from '@/components/ai/lib/toolEvent';
 import { browserSource, currentSource, fileSource, observeCurrentSource, registerVisibleSource, sessionSource } from './context';
 import { useStore } from '@/store/useStore';
@@ -98,5 +99,29 @@ describe('temporary chat source snapshots', () => {
     const second = await source.load();
     expect(second?.text).toBe(first?.text);
     expect(mocks.preview).toHaveBeenCalledTimes(2);
+  });
+  it('extracts spreadsheet cells by tab-separated rows and reports row truncation', async () => {
+    mocks.preview.mockResolvedValue({ path: 'E:/data.xlsx', kind: 'office', streamPath: 'E:/data.xlsx', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    vi.mocked(previewOfficeDocument).mockResolvedValue({
+      kind: 'spreadsheet', pageCount: 1, pageTitles: ['画质档'], truncated: false,
+      pages: [{
+        index: 1, title: '画质档', totalRows: 800, shownRows: 200,
+        html: '<h2>画质档</h2><table class="preview-grid"><thead><tr><th></th><th>A</th><th>B</th></tr></thead><tbody><tr><th>1</th><td>低</td><td>10</td></tr><tr><th>2</th><td></td><td>20</td></tr></tbody></table><p class="preview-empty">仅显示前 200 行（非空行共 800 行）。</p>',
+      }],
+    });
+    const result = await fileSource({ path: 'data.xlsx', basename: 'data.xlsx' }).load();
+    expect(previewOfficeDocument).toHaveBeenCalledWith('E:/data.xlsx', { maxPages: 100, maxRows: 200 });
+    expect(result?.text).toContain('画质档\n低\t10\n\t20');
+    expect(result?.note).toBe('表格或文档过大，仅引用部分内容');
+  });
+  it('extracts csv files routed as office previews', async () => {
+    mocks.preview.mockResolvedValue({ path: 'E:/data.csv', kind: 'office', streamPath: 'E:/data.csv', mime: 'text/csv' });
+    vi.mocked(previewOfficeDocument).mockResolvedValue({
+      kind: 'spreadsheet', pageCount: 1, pageTitles: ['data'], truncated: false,
+      pages: [{ index: 1, title: 'data', totalRows: 2, shownRows: 2, html: '<h2>data</h2><table class="preview-grid"><tbody><tr><td>a</td><td>b</td></tr></tbody></table>' }],
+    });
+    const result = await fileSource({ path: 'data.csv', basename: 'data.csv' }).load();
+    expect(result?.text).toContain('data\na\tb');
+    expect(result?.note).toBeUndefined();
   });
 });

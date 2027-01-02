@@ -206,9 +206,19 @@ import {
   isUnsupportedStylePreset,
   resolveFontFamilyId,
   resolveFontSizePx,
+  resolveStreamAsciiCaret,
+  resolveStreamAsciiIntensity,
+  resolveExecutionStepFx,
+  resolveStreamTextFx,
   resolveStylePresetId,
+  type ExecutionStepFxPreset,
+  type StreamAsciiCaretStyle,
+  type StreamAsciiIntensity,
+  type StreamTextFxPreset,
   type StylePresetDefinition,
 } from '@/lib/appearance';
+import { StreamTextFxPreview } from '@/components/ai/StreamTextFxOverlay';
+import { ExecutionStepFxPreview } from '@/components/ai/ExecutionStepBadge';
 import {
   DEFAULT_SHORTCUT_SETTINGS,
   SHORTCUT_ACTION_IDS,
@@ -1891,8 +1901,7 @@ function CliUpdatePanel({ locale }: { locale: Locale }) {
   const checking = snapshot.status === 'loading';
   const loaded = snapshot.statuses.length > 0 || snapshot.status === 'ready' || snapshot.status === 'error';
   const updatableStatuses = statuses.filter((status) =>
-    status.updateAvailable &&
-    !!status.installedVersion &&
+    (status.updateAvailable || (!status.installedVersion && !!status.executablePath)) &&
     !snapshot.queuedAdapters.includes(status.adapter) &&
     !snapshot.updatingAdapters.includes(status.adapter),
   );
@@ -1929,7 +1938,12 @@ function CliUpdatePanel({ locale }: { locale: Locale }) {
             const isUpdating = snapshot.updatingAdapters.includes(status.adapter);
             const updateError = snapshot.updateMessages[status.adapter];
             const canInstall = status.installable === true && !status.installedVersion;
-            const actionable = status.updateAvailable || canInstall;
+            // An executable can exist yet fail to answer `--version` (e.g. a
+            // bun shim whose target binary is missing after an interrupted
+            // update). Keep the button enabled as a repair path so the owning
+            // package manager can reinstall instead of showing a dead row.
+            const repairable = !status.installedVersion && !canInstall && !!status.executablePath;
+            const actionable = status.updateAvailable || canInstall || repairable;
             const current = status.installedVersion
               ? status.installedVersion
               : canInstall
@@ -1994,6 +2008,8 @@ function CliUpdatePanel({ locale }: { locale: Locale }) {
                       : t(locale, 'settings.cliUpdate.updating')
                     : canInstall
                       ? t(locale, 'settings.cliUpdate.installButton')
+                      : repairable
+                        ? t(locale, 'settings.cliUpdate.repairButton')
                       : t(locale, 'settings.cliUpdate.updateButton')}
                 </button>
               </div>
@@ -14411,10 +14427,64 @@ function AppearanceSettings({ locale }: { locale: Locale }) {
   const setStylePresetId = useStore((s) => s.setStylePresetId);
   const setFontFamilyId = useStore((s) => s.setFontFamilyId);
   const setFontSizePx = useStore((s) => s.setFontSizePx);
+  const setStreamAsciiIntensity = useStore((s) => s.setStreamAsciiIntensity);
+  const setStreamAsciiCaret = useStore((s) => s.setStreamAsciiCaret);
+  const setStreamTextFx = useStore((s) => s.setStreamTextFx);
+  const setExecutionStepFx = useStore((s) => s.setExecutionStepFx);
   const activePresetId = resolveStylePresetId(appearance.stylePresetId);
   const activePreset = STYLE_PRESETS[activePresetId];
   const activeFontFamilyId = resolveFontFamilyId(appearance.fontFamilyId);
   const activeFontSizePx = resolveFontSizePx(appearance.fontSizePx);
+  const activeAsciiIntensity = resolveStreamAsciiIntensity(
+    appearance.streamAsciiIntensity,
+  );
+  const activeAsciiCaret = resolveStreamAsciiCaret(appearance.streamAsciiCaret);
+  const activeStreamTextFx = resolveStreamTextFx(appearance.streamTextFx);
+  const activeExecutionStepFx = resolveExecutionStepFx(appearance.executionStepFx);
+  const asciiIntensityOptions = useMemo(
+    () => [
+      { id: 'off' as StreamAsciiIntensity, label: t(locale, 'settings.streamAsciiOff') },
+      { id: 'subtle' as StreamAsciiIntensity, label: t(locale, 'settings.streamAsciiSubtle') },
+      { id: 'telemetry' as StreamAsciiIntensity, label: t(locale, 'settings.streamAsciiTelemetry') },
+      { id: 'cyber' as StreamAsciiIntensity, label: t(locale, 'settings.streamAsciiCyber') },
+    ],
+    [locale],
+  );
+  const asciiCaretOptions = useMemo(
+    () => [
+      { id: 'phosphor' as StreamAsciiCaretStyle, label: t(locale, 'settings.streamCaretPhosphor') },
+      { id: 'braille' as StreamAsciiCaretStyle, label: t(locale, 'settings.streamCaretBraille') },
+      { id: 'radar' as StreamAsciiCaretStyle, label: t(locale, 'settings.streamCaretRadar') },
+      { id: 'blocks' as StreamAsciiCaretStyle, label: t(locale, 'settings.streamCaretBlocks') },
+    ],
+    [locale],
+  );
+  const streamTextFxOptions = useMemo(
+    () => [
+      { id: 'pixel-assemble' as StreamTextFxPreset, label: t(locale, 'settings.streamTextFxPixelAssemble') },
+      { id: 'phosphor-sparks' as StreamTextFxPreset, label: t(locale, 'settings.streamTextFxPhosphorSparks') },
+      { id: 'bayer-dither' as StreamTextFxPreset, label: t(locale, 'settings.streamTextFxBayerDither') },
+      { id: 'glyph-resolve' as StreamTextFxPreset, label: t(locale, 'settings.streamTextFxGlyphResolve') },
+      { id: 'voxel-drop' as StreamTextFxPreset, label: t(locale, 'settings.streamTextFxVoxelDrop') },
+      { id: 'scanline-sweep' as StreamTextFxPreset, label: t(locale, 'settings.streamTextFxScanlineSweep') },
+      { id: 'ember-trail' as StreamTextFxPreset, label: t(locale, 'settings.streamTextFxEmberTrail') },
+      { id: 'ugs-signature' as StreamTextFxPreset, label: t(locale, 'settings.streamTextFxUgsSignature') },
+      { id: 'off' as StreamTextFxPreset, label: t(locale, 'settings.streamTextFxOff') },
+    ],
+    [locale],
+  );
+  const executionStepFxOptions = useMemo(
+    () => [
+      { id: 'pixel-digits' as ExecutionStepFxPreset, label: t(locale, 'settings.executionStepFxPixelDigits') },
+      { id: 'odometer-dna' as ExecutionStepFxPreset, label: t(locale, 'settings.executionStepFxOdometerDna') },
+      { id: 'matrix-flip' as ExecutionStepFxPreset, label: t(locale, 'settings.executionStepFxMatrixFlip') },
+      { id: 'tape-ruler' as ExecutionStepFxPreset, label: t(locale, 'settings.executionStepFxTapeRuler') },
+      { id: 'spark-bars' as ExecutionStepFxPreset, label: t(locale, 'settings.executionStepFxSparkBars') },
+      { id: 'holo-pill' as ExecutionStepFxPreset, label: t(locale, 'settings.executionStepFxHoloPill') },
+      { id: 'off' as ExecutionStepFxPreset, label: t(locale, 'settings.executionStepFxOff') },
+    ],
+    [locale],
+  );
   const fontFamilyOptions = useMemo(
     () =>
       FONT_FAMILY_LIST.map((font) => ({
@@ -14473,6 +14543,121 @@ function AppearanceSettings({ locale }: { locale: Locale }) {
           </div>
         </div>
       </SettingRow>
+
+      <SettingRow
+        title={t(locale, 'settings.appearanceStreamAsciiLabel')}
+        description={t(locale, 'settings.appearanceStreamAsciiDescription')}
+      >
+        <div className="flex w-full flex-col gap-2 sm:max-w-[28rem] sm:flex-row sm:items-center sm:justify-end">
+          <div className="min-w-0 flex-1 sm:max-w-[14rem]">
+            <SelectControl
+              value={activeAsciiIntensity}
+              options={asciiIntensityOptions}
+              onChange={(val) => setStreamAsciiIntensity(val as StreamAsciiIntensity)}
+              icon={<Terminal size={14} strokeWidth={2.1} />}
+            />
+          </div>
+          <div className="min-w-0 flex-1 sm:max-w-[13rem]">
+            <SelectControl
+              value={activeAsciiCaret}
+              options={asciiCaretOptions}
+              onChange={(val) => setStreamAsciiCaret(val as StreamAsciiCaretStyle)}
+            />
+          </div>
+        </div>
+      </SettingRow>
+
+      <section className="rounded-lg border border-border bg-bg-alt p-4" data-ugs-settings-text-fx="true">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 max-w-xl space-y-1">
+            <div className="text-sm font-medium text-fg">
+              {t(locale, 'settings.appearanceStreamTextFxLabel')}
+            </div>
+            <p className="text-xs leading-relaxed text-fg-faint">
+              {t(locale, 'settings.appearanceStreamTextFxDescription')}
+            </p>
+          </div>
+          <div className="w-full sm:w-[15rem]">
+            <SelectControl
+              value={activeStreamTextFx}
+              options={streamTextFxOptions}
+              onChange={(val) => setStreamTextFx(val as StreamTextFxPreset)}
+              icon={<Sparkles size={14} strokeWidth={2.1} />}
+            />
+          </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {streamTextFxOptions.map((opt) => {
+            const selected = opt.id === activeStreamTextFx;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setStreamTextFx(opt.id)}
+                data-ugs-text-fx-option={opt.id}
+                aria-pressed={selected}
+                className={cn(
+                  'rounded-md border px-2.5 py-1 text-xs transition-colors',
+                  selected
+                    ? 'border-accent bg-accent/18 font-medium text-fg shadow-[0_0_0_1px_color-mix(in_oklab,var(--ugs-color-accent)_30%,transparent)]'
+                    : 'border-border-soft bg-panel text-fg-dim hover:border-accent/45 hover:text-fg',
+                )}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <StreamTextFxPreview preset={activeStreamTextFx} locale={locale} />
+      </section>
+
+      <section className="rounded-lg border border-border bg-bg-alt p-4" data-ugs-settings-exec-step-fx="true">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 max-w-xl space-y-1">
+            <div className="text-sm font-medium text-fg">
+              {t(locale, 'settings.appearanceExecutionStepFxLabel')}
+            </div>
+            <p className="text-xs leading-relaxed text-fg-faint">
+              {t(locale, 'settings.appearanceExecutionStepFxDescription')}
+            </p>
+          </div>
+          <div className="w-full sm:w-[18.5rem]">
+            <SelectControl
+              value={activeExecutionStepFx}
+              options={executionStepFxOptions}
+              onChange={(val) => setExecutionStepFx(val as ExecutionStepFxPreset)}
+              icon={<Activity size={14} strokeWidth={2.1} />}
+            />
+          </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {executionStepFxOptions.map((opt) => {
+            const selected = opt.id === activeExecutionStepFx;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setExecutionStepFx(opt.id)}
+                data-ugs-exec-step-fx-option={opt.id}
+                aria-pressed={selected}
+                className={cn(
+                  'rounded-md border px-2.5 py-1 text-xs transition-colors',
+                  selected
+                    ? 'border-accent bg-accent/18 font-medium text-fg shadow-[0_0_0_1px_color-mix(in_oklab,var(--ugs-color-accent)_30%,transparent)]'
+                    : 'border-border-soft bg-panel text-fg-dim hover:border-accent/45 hover:text-fg',
+                )}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <ExecutionStepFxPreview preset={activeExecutionStepFx} locale={locale} />
+      </section>
 
       <section className="rounded-lg border border-border bg-bg-alt p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">

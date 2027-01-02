@@ -11,4 +11,10 @@
 .temporary-chat-title button:hover{background:#2b2b2e;color:#f1f1f1}
 .temporary-chat-window iframe{display:block;flex:1;width:100%;min-height:0;border:0;background:#131314}
 .temporary-chat-window iframe[hidden]{display:none}
+.temporary-chat-visual-overlay{position:fixed;inset:0;z-index:1300;background:rgba(8,10,15,.72);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:24px}
+.temporary-chat-visual-dialog{width:min(1020px,94vw);max-height:90vh;overflow:auto;display:flex;flex-direction:column;gap:10px}
+.temporary-chat-visual-dialog-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;color:#cbd5e1;font-size:12px}
+.temporary-chat-visual-dialog-close{display:inline-flex;align-items:center;gap:5px;border:1px solid #3c4252;background:#1b1f27;color:#eef2f8;border-radius:99px;padding:5px 13px;font-size:12px;font-weight:600;cursor:pointer}
+.temporary-chat-visual-dialog-close:hover{border-color:#3b9eff;color:#fff;background:#242a35}
+.temporary-chat-visual-dialog-body .visual-card{margin:0;box-shadow:0 28px 70px rgba(0,0,0,.46)}
 /* Moon End */

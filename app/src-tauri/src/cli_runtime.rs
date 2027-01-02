@@ -302,6 +302,14 @@ fn common_path_dirs() -> Vec<PathBuf> {
         }
     }
 
+    if let Some(grok_home) = std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| home_dir().map(|home| home.join(".grok")))
+    {
+        push_path_dir(&mut out, &mut seen, grok_home.join("bin"));
+    }
+
     if let Some(home) = home_dir() {
         #[cfg(windows)]
         {

@@ -511,8 +511,9 @@ import {
   activeAiEditChannels,
   aiEditRegistered,
   abortAllPendingRuns,
+  notifySessionMessages,
 } from './channelRegistry';
-export { aiEditRegistered } from './channelRegistry';
+export { aiEditRegistered, subscribeSessionMessages } from './channelRegistry';
 // [M3] Pure run-snapshot <-> session-meta mappers extracted to ./runSnapshot
 // (no cycle). Imported for internal use and re-exported so existing import
 // sites (historyActions, workflowEditorSlice, tests) keep resolving them here.
@@ -5987,8 +5988,52 @@ export const useStore = create<StoreState>((set, get) => ({
     }));
   },
 
-  setSessionRunSelection: (selection) => {
+  setSessionRunSelection: (selection, target) => {
     set((state) => {
+      const isTargetActive =
+        !target ||
+        ((target.workspaceId ?? null) === (state.activeWorkspaceId ?? null) &&
+          (target.sessionId ?? null) === (state.activeSessionId ?? null));
+      if (!isTargetActive && target?.sessionId) {
+        const key = workflowSessionKeyId(target);
+        const existingEntry = state.composerBySession[key];
+        const previous =
+          existingEntry?.gatewaySelection ??
+          getExplicitActiveGatewaySelection() ??
+          workflowDefaultGatewaySelection(state.workflow);
+        const fastModeModels = Object.prototype.hasOwnProperty.call(
+          selection,
+          'fastModeModels',
+        )
+          ? selection.fastModeModels
+          : previous.fastModeModels;
+        const normalized = normalizeGatewaySelection({
+          ...selection,
+          fastModeModels,
+        });
+        const wsPath = target.workspaceId
+          ? state.workspaces.find((w) => w.id === target.workspaceId)?.path ?? ''
+          : '';
+        const targetComposer = existingEntry?.composer
+          ? normalizeComposerSettings(existingEntry.composer)
+          : normalizeComposerSettings({
+              ...state.composer,
+              ...(wsPath ? { workspace: wsPath } : {}),
+            });
+        const composerBySession = {
+          ...state.composerBySession,
+          [key]: {
+            composer: targetComposer,
+            gatewaySelection: normalized,
+          },
+        };
+        saveComposerSoon({
+          composer: state.composer,
+          composerBySession,
+          workspaceHistory: state.workspaceHistory,
+        });
+        return { composerBySession };
+      }
       if (isWorkflowReadOnly(state)) return state;
       const previous = workflowDefaultGatewaySelection(state.workflow);
       const fastModeModels = Object.prototype.hasOwnProperty.call(selection, 'fastModeModels')
@@ -6079,7 +6124,7 @@ export const useStore = create<StoreState>((set, get) => ({
 
   stopWorkflow: () => stopWorkflowRun(),
 
-  stopChat: () => stopActiveChat(),
+  stopChat: (target) => stopActiveChat(target),
 
   // [dynamic-only refactor] 蓝图创建动作已停用（newWorkflow/newCaptainWorkflow）。
   // GUI 不再提供可视化蓝图入口；保留空实现以满足 StoreState 契约与类型。
@@ -6229,10 +6274,29 @@ export const useStore = create<StoreState>((set, get) => ({
     const systemPrompt = options.finalize
       ? gddModeFinalizePromptSystem()
       : gddModePromptSystem();
-    void get().sendPrompt(`${systemPrompt}\n\n用户需求：\n${userPrompt}`);
+    const state = get();
+    const target = options.sessionKey;
+    const isTargetExternal = Boolean(
+      target?.workspaceId &&
+        target?.sessionId &&
+        ((target.workspaceId ?? null) !== (state.activeWorkspaceId ?? null) ||
+          (target.sessionId ?? null) !== (state.activeSessionId ?? null)),
+    );
+    void get().sendPrompt(
+      `${systemPrompt}\n\n用户需求：\n${userPrompt}`,
+      isTargetExternal
+        ? {
+            externalSession: {
+              workspaceId: target!.workspaceId!,
+              sessionId: target!.sessionId!,
+              messages: options.baseMessages ?? [],
+            },
+          }
+        : undefined,
+    );
   },
 
-  generateComfyPrompt: (text) => {
+  generateComfyPrompt: (text, options) => {
     const prompt = stripComfyCommand(text);
     if (!prompt) return;
     // Route through the normal coding-model turn, but front-load the ComfyUI
@@ -6254,7 +6318,26 @@ export const useStore = create<StoreState>((set, get) => ({
       } catch {
         /* server unreachable — fall back to the base instruction */
       }
-      void get().sendPrompt(`${systemPrompt}\n\n用户需求：\n${prompt}`);
+      const state = get();
+      const target = options?.sessionKey;
+      const isTargetExternal = Boolean(
+        target?.workspaceId &&
+          target?.sessionId &&
+          ((target.workspaceId ?? null) !== (state.activeWorkspaceId ?? null) ||
+            (target.sessionId ?? null) !== (state.activeSessionId ?? null)),
+      );
+      void get().sendPrompt(
+        `${systemPrompt}\n\n用户需求：\n${prompt}`,
+        isTargetExternal
+          ? {
+              externalSession: {
+                workspaceId: target!.workspaceId!,
+                sessionId: target!.sessionId!,
+                messages: options?.baseMessages ?? [],
+              },
+            }
+          : undefined,
+      );
     })();
   },
 
@@ -6262,32 +6345,88 @@ export const useStore = create<StoreState>((set, get) => ({
     startWorldModelGenerationTurn(text);
   },
 
-  generateUiPrompt: (text) => {
+  generateUiPrompt: (text, options) => {
     const prompt = stripUiModeCommand(text);
     if (!prompt) return;
-    const settingsProfile = settingsProfileForState(get());
+    const state = get();
+    const settingsProfile = settingsProfileForState(state);
+    const target = options?.sessionKey;
+    const isTargetExternal = Boolean(
+      target?.workspaceId &&
+        target?.sessionId &&
+        ((target.workspaceId ?? null) !== (state.activeWorkspaceId ?? null) ||
+          (target.sessionId ?? null) !== (state.activeSessionId ?? null)),
+    );
     // Route through the normal coding-model turn, but front-load a game-UI
     // design instruction tied to the project's default UI channel so the model
     // produces interface specs / deliverables instead of editing the workflow
     // blueprint. Reuses all channel/persistence logic.
     void get().sendPrompt(
       `${uiDesignPromptSystem(settingsProfile)}\n\n用户需求：\n${prompt}`,
+      isTargetExternal
+        ? {
+            externalSession: {
+              workspaceId: target!.workspaceId!,
+              sessionId: target!.sessionId!,
+              messages: options?.baseMessages ?? [],
+            },
+          }
+        : undefined,
     );
   },
 
-  generateBlueprintPrompt: (text) => {
+  generateBlueprintPrompt: (text, options) => {
     const prompt = stripBlueprintModeCommand(text);
     if (!prompt) return;
-    const modeArgs = get().composer.blueprintModeArgs;
+    const state = get();
+    const target = options?.sessionKey;
+    const isTargetExternal = Boolean(
+      target?.workspaceId &&
+        target?.sessionId &&
+        ((target.workspaceId ?? null) !== (state.activeWorkspaceId ?? null) ||
+          (target.sessionId ?? null) !== (state.activeSessionId ?? null)),
+    );
+    const modeArgs = isTargetExternal
+      ? (state.composerBySession[workflowSessionKeyId(target!)]?.composer
+          ?.blueprintModeArgs ?? state.composer.blueprintModeArgs)
+      : state.composer.blueprintModeArgs;
     void get().sendPrompt(
       `${blueprintModePromptSystem(modeArgs)}\n\n用户需求：\n${prompt}`,
+      isTargetExternal
+        ? {
+            externalSession: {
+              workspaceId: target!.workspaceId!,
+              sessionId: target!.sessionId!,
+              messages: options?.baseMessages ?? [],
+            },
+          }
+        : undefined,
     );
   },
 
-  generateMetaHumanPrompt: (text) => {
+  generateMetaHumanPrompt: (text, options) => {
     const prompt = stripMetaHumanModeCommand(text);
     if (!prompt) return;
-    void get().sendPrompt(`${metaHumanModePromptSystem()}\n\n用户需求：\n${prompt}`);
+    const state = get();
+    const target = options?.sessionKey;
+    const isTargetExternal = Boolean(
+      target?.workspaceId &&
+        target?.sessionId &&
+        ((target.workspaceId ?? null) !== (state.activeWorkspaceId ?? null) ||
+          (target.sessionId ?? null) !== (state.activeSessionId ?? null)),
+    );
+    void get().sendPrompt(
+      `${metaHumanModePromptSystem()}\n\n用户需求：\n${prompt}`,
+      isTargetExternal
+        ? {
+            externalSession: {
+              workspaceId: target!.workspaceId!,
+              sessionId: target!.sessionId!,
+              messages: options?.baseMessages ?? [],
+            },
+          }
+        : undefined,
+    );
   },
 
   searchMeshLibraryPrompt: (text) => {
@@ -6309,10 +6448,44 @@ export const useStore = create<StoreState>((set, get) => ({
       ...(options?.appAction ? { appAction: options.appAction } : {}),
       ...(options?.localOnly ? { localOnly: true } : {}),
     };
+    const target = options?.target;
+    const current = useStore.getState();
+    const isTargetExternal = Boolean(
+      target?.workspaceId &&
+        target?.sessionId &&
+        ((target.workspaceId ?? null) !== (current.activeWorkspaceId ?? null) ||
+          (target.sessionId ?? null) !== (current.activeSessionId ?? null)),
+    );
+    if (isTargetExternal && target?.workspaceId && target?.sessionId) {
+      const wsId = target.workspaceId;
+      const sid = target.sessionId;
+      const liveSource = getAiEditViewSource(wsId, sid);
+      if (liveSource) {
+        liveSource.messages = [...liveSource.messages, msg];
+        notifySessionMessages(wsId, sid, liveSource.messages);
+      }
+      void (async () => {
+        try {
+          const existing = await historyStore.getSession(wsId, sid).catch(() => null);
+          if (existing) {
+            await historyStore.appendMessage(wsId, sid, msg);
+            if (!liveSource) {
+              notifySessionMessages(wsId, sid, [...(existing.messages ?? []), msg]);
+            }
+          }
+        } catch {
+          /* ignore background append failure */
+        }
+      })();
+      return msg.id;
+    }
+    let committed: Message[] = [];
     set((state) => {
       const messages = [...state.messages, msg];
+      committed = messages;
       return { messages, ...(role === 'user' ? activeMessageSummaryPatch(state, messages) : {}) };
     });
+    notifySessionMessages(current.activeWorkspaceId, current.activeSessionId, committed);
     void persistMessage(msg);
     return msg.id;
   },
@@ -6368,20 +6541,57 @@ export const useStore = create<StoreState>((set, get) => ({
       releaseWrite();
     }
     const ids = new Set(created.map((m) => m.id));
-    useStore.setState((current) =>
-      current.activeWorkspaceId === wsId && current.activeSessionId === sid
-        ? {
-            messages: [
-              ...current.messages.filter((m) => !ids.has(m.id)),
-              ...created,
-            ],
-          }
-        : current,
-    );
+    let nextActiveMessages: Message[] | null = null;
+    useStore.setState((current) => {
+      if (current.activeWorkspaceId === wsId && current.activeSessionId === sid) {
+        nextActiveMessages = [
+          ...current.messages.filter((m) => !ids.has(m.id)),
+          ...created,
+        ];
+        return { messages: nextActiveMessages };
+      }
+      return current;
+    });
+    if (nextActiveMessages) {
+      notifySessionMessages(wsId, sid, nextActiveMessages);
+    } else {
+      const refreshed = await historyStore.getSession(wsId, sid).catch(() => null);
+      if (refreshed?.messages) {
+        notifySessionMessages(wsId, sid, refreshed.messages);
+      }
+    }
   },
 
-  deleteMessage: (messageId) => {
+  deleteMessage: (messageId, target) => {
     const current = useStore.getState();
+    const isTargetExternal = Boolean(
+      target?.workspaceId &&
+        target?.sessionId &&
+        ((target.workspaceId ?? null) !== (current.activeWorkspaceId ?? null) ||
+          (target.sessionId ?? null) !== (current.activeSessionId ?? null)),
+    );
+    if (isTargetExternal && target?.workspaceId && target?.sessionId) {
+      const wsId = target.workspaceId;
+      const sid = target.sessionId;
+      void (async () => {
+        const live = getAiEditViewSource(wsId, sid);
+        const record = await historyStore.getSession(wsId, sid).catch(() => null);
+        const base = live?.messages ?? record?.messages ?? [];
+        const deleteIds = deletionIdsForAssistantTurn(base, messageId, {
+          workspaceId: wsId,
+          sessionId: sid,
+        });
+        if (deleteIds.size === 0) return;
+        const remaining = removeMessagesById(base, deleteIds);
+        if (remaining.length === base.length) return;
+        pruneAiEditSourcesForDeletion(wsId, sid, deleteIds);
+        notifySessionMessages(wsId, sid, remaining);
+        await historyStore
+          .updateSession(wsId, sid, { messages: remaining })
+          .catch(() => undefined);
+      })();
+      return;
+    }
     const sessionKey = activeWorkflowSessionKey(current);
     const deleteIds = deletionIdsForAssistantTurn(
       current.messages,
@@ -6412,6 +6622,7 @@ export const useStore = create<StoreState>((set, get) => ({
       sessionKey.sessionId,
       deleteIds,
     );
+    notifySessionMessages(sessionKey.workspaceId, sessionKey.sessionId, nextMessages);
     void persistCurrentConversation(
       nextMessages,
       persistWorkflow ? nextWorkflow ?? undefined : undefined,
@@ -6566,12 +6777,27 @@ export const useStore = create<StoreState>((set, get) => ({
       const workspace = state.workspaces.find((w) => w.id === target.workspaceId);
       if (!workspace && target.workspaceId !== SCHEDULED_TASK_SCOPE) return false;
       const key = { workspaceId: target.workspaceId, sessionId: target.sessionId };
-      const stored = state.composerBySession[workflowSessionKeyId(key)]?.composer;
-      const composer = normalizeComposerSettings({ ...(stored ?? state.composer), workspace: workspace?.path ?? stored?.workspace ?? '' });
-      state = { ...state, activeWorkspaceId: target.workspaceId, activeSessionId: target.sessionId,
-        composer, workflow: withSessionGatewayDefaults(chatWorkflow(target.workspaceId === SCHEDULED_TASK_SCOPE ? '定时任务' : '消息平台会话', state.locale),
-          state.composerBySession[workflowSessionKeyId(key)]?.gatewaySelection ?? getExplicitActiveGatewaySelection()),
-        messages: target.messages, mode: 'design' };
+      const storedEntry = state.composerBySession[workflowSessionKeyId(key)];
+      const stored = storedEntry?.composer;
+      const composer = normalizeComposerSettings({
+        ...(stored ?? state.composer),
+        workspace: stored?.workspace || workspace?.path || '',
+      });
+      const existingSession = sessionForKey(state, key);
+      const fallbackTitle = target.workspaceId === SCHEDULED_TASK_SCOPE ? '定时任务' : '消息平台会话';
+      const title = existingSession?.title?.trim() || fallbackTitle;
+      state = {
+        ...state,
+        activeWorkspaceId: target.workspaceId,
+        activeSessionId: target.sessionId,
+        composer,
+        workflow: withSessionGatewayDefaults(
+          chatWorkflow(title, state.locale),
+          storedEntry?.gatewaySelection ?? getExplicitActiveGatewaySelection(),
+        ),
+        messages: target.messages,
+        mode: 'design',
+      };
     }
     if (isWorkflowReadOnly(state)) return false;
     const revisionPosition = options?.reviseMessageId
@@ -6676,12 +6902,18 @@ export const useStore = create<StoreState>((set, get) => ({
     let nativeSkillTools: NativeCliSkillToolsOptions | undefined;
     preemptReviewBackground('memory'); // Preempt dispatched work; retain undispatched completed turns.
     addAiEditChannel(ch);
+    notifySessionMessages(ch.workspaceId, ch.sessionId, ch.messages);
     if (aiEditViewActive(ch)) {
       set({
         messages: ch.messages,
         sessions: promptUpdate.sessions,
         sessionTree: promptUpdate.sessionTree,
         workflow: ch.workflow,
+      });
+    } else if (options?.externalSession) {
+      set({
+        sessions: promptUpdate.sessions,
+        sessionTree: promptUpdate.sessionTree,
       });
     }
     updateAiEditSessionSummary(ch);
@@ -8922,7 +9154,7 @@ ${previousReply.slice(0, 4000)}
   // to "answered" but nothing downstream ever ran. Instead, fold the answer
   // into a brand-new chat turn using the same protocol text a live loop would
   // have fed back, so a slow reply still resumes the task.
-  answerInteraction: (messageId, answer) => {
+  answerInteraction: (messageId, answer, target) => {
     const mark = (m: Message): Message =>
       m.id === messageId && m.interactionStatus === 'pending'
         ? {
@@ -8937,9 +9169,16 @@ ${previousReply.slice(0, 4000)}
     const aiCh = resolver?.aiEditKey
       ? getAiEditChannelByKey(resolver.aiEditKey)
       : null;
+    const currentState = useStore.getState();
+    const isTargetExternal = Boolean(
+      target?.workspaceId &&
+        target?.sessionId &&
+        ((target.workspaceId ?? null) !== (currentState.activeWorkspaceId ?? null) ||
+          (target.sessionId ?? null) !== (currentState.activeSessionId ?? null)),
+    );
     // Captured before mark() flips the status — only used on the orphan path.
-    const orphanReq = !resolver
-      ? useStore.getState().messages.find((m) => m.id === messageId)?.interaction
+    const orphanReq = !resolver && !isTargetExternal
+      ? currentState.messages.find((m) => m.id === messageId)?.interaction
       : undefined;
     // Keep the run channel's shadow in sync so a later commit doesn't overwrite
     // the answered status with stale messages.
@@ -8949,6 +9188,35 @@ ${previousReply.slice(0, 4000)}
     } else if (aiCh) {
       aiCh.messages = aiCh.messages.map(mark);
       aiEditCommitMessages(aiCh, true);
+    } else if (isTargetExternal && target?.workspaceId && target?.sessionId) {
+      const wsId = target.workspaceId;
+      const sid = target.sessionId;
+      void (async () => {
+        const live = getAiEditViewSource(wsId, sid);
+        const record = await historyStore.getSession(wsId, sid).catch(() => null);
+        const base = live?.messages ?? record?.messages ?? [];
+        const targetOrphanReq = !resolver
+          ? base.find((m) => m.id === messageId)?.interaction
+          : undefined;
+        const updated = base.map(mark);
+        if (live) live.messages = updated;
+        notifySessionMessages(wsId, sid, updated);
+        await historyStore
+          .updateSession(wsId, sid, { messages: updated })
+          .catch(() => undefined);
+        if (targetOrphanReq) {
+          get().sendPrompt(formatAnswerForPrompt(targetOrphanReq, answer), {
+            externalSession: { workspaceId: wsId, sessionId: sid, messages: updated },
+          });
+        }
+      })();
+      if (resolver) {
+        pendingInteractionResolvers.delete(messageId);
+        syncWaitingInputSessions();
+        dismissWaitingInputNotificationIfSettled(resolver.sessionKey);
+        resolver.resolve(answer);
+      }
+      return;
     } else {
       set((s) => ({ messages: s.messages.map(mark) }));
       void persistCurrentMessages();
@@ -8967,7 +9235,7 @@ ${previousReply.slice(0, 4000)}
 
   // Skip a pending interaction (the widget's "跳过"): mark it cancelled and
   // resolve the waiting loop with null (no answer).
-  dismissInteraction: (messageId) => {
+  dismissInteraction: (messageId, target) => {
     const mark = (m: Message): Message =>
       m.id === messageId && m.interactionStatus === 'pending'
         ? { ...m, interactionStatus: 'cancelled', interactionDraft: undefined }
@@ -8977,12 +9245,33 @@ ${previousReply.slice(0, 4000)}
     const aiCh = resolver?.aiEditKey
       ? getAiEditChannelByKey(resolver.aiEditKey)
       : null;
+    const currentState = useStore.getState();
+    const isTargetExternal = Boolean(
+      target?.workspaceId &&
+        target?.sessionId &&
+        ((target.workspaceId ?? null) !== (currentState.activeWorkspaceId ?? null) ||
+          (target.sessionId ?? null) !== (currentState.activeSessionId ?? null)),
+    );
     if (ch) {
       ch.messages = ch.messages.map(mark);
       channelCommitMessages(ch, true);
     } else if (aiCh) {
       aiCh.messages = aiCh.messages.map(mark);
       aiEditCommitMessages(aiCh, true);
+    } else if (isTargetExternal && target?.workspaceId && target?.sessionId) {
+      const wsId = target.workspaceId;
+      const sid = target.sessionId;
+      void (async () => {
+        const live = getAiEditViewSource(wsId, sid);
+        const record = await historyStore.getSession(wsId, sid).catch(() => null);
+        const base = live?.messages ?? record?.messages ?? [];
+        const updated = base.map(mark);
+        if (live) live.messages = updated;
+        notifySessionMessages(wsId, sid, updated);
+        await historyStore
+          .updateSession(wsId, sid, { messages: updated })
+          .catch(() => undefined);
+      })();
     } else {
       set((s) => ({ messages: s.messages.map(mark) }));
       void persistCurrentMessages();
@@ -8999,7 +9288,7 @@ ${previousReply.slice(0, 4000)}
   // what the user already typed/selected. Mirrors answerInteraction's routing
   // (run channel / AI-edit channel / plain chat) so the draft lands on the
   // same message copy the widget reads from.
-  setInteractionDraft: (messageId, draft) => {
+  setInteractionDraft: (messageId, draft, target) => {
     const normalized =
       draft.values?.length || draft.text
         ? {
@@ -9016,20 +9305,73 @@ ${previousReply.slice(0, 4000)}
     const aiCh = resolver?.aiEditKey
       ? getAiEditChannelByKey(resolver.aiEditKey)
       : null;
+    const currentState = useStore.getState();
+    const isTargetExternal = Boolean(
+      target?.workspaceId &&
+        target?.sessionId &&
+        ((target.workspaceId ?? null) !== (currentState.activeWorkspaceId ?? null) ||
+          (target.sessionId ?? null) !== (currentState.activeSessionId ?? null)),
+    );
     if (ch) {
       ch.messages = ch.messages.map(mark);
       channelCommitMessages(ch, true);
     } else if (aiCh) {
       aiCh.messages = aiCh.messages.map(mark);
       aiEditCommitMessages(aiCh, true);
+    } else if (isTargetExternal && target?.workspaceId && target?.sessionId) {
+      const wsId = target.workspaceId;
+      const sid = target.sessionId;
+      void (async () => {
+        const live = getAiEditViewSource(wsId, sid);
+        const record = await historyStore.getSession(wsId, sid).catch(() => null);
+        const base = live?.messages ?? record?.messages ?? [];
+        const updated = base.map(mark);
+        if (live) live.messages = updated;
+        notifySessionMessages(wsId, sid, updated);
+        await historyStore
+          .updateSession(wsId, sid, { messages: updated })
+          .catch(() => undefined);
+      })();
     } else {
       set((s) => ({ messages: s.messages.map(mark) }));
       void persistCurrentMessages();
     }
   },
 
-  setComposer: (patch) =>
+  setComposer: (patch, target) =>
     set((state) => {
+      const isTargetActive =
+        !target ||
+        ((target.workspaceId ?? null) === (state.activeWorkspaceId ?? null) &&
+          (target.sessionId ?? null) === (state.activeSessionId ?? null));
+      if (!isTargetActive && target?.sessionId) {
+        const key = workflowSessionKeyId(target);
+        const existingEntry = state.composerBySession[key];
+        const wsPath = target.workspaceId
+          ? state.workspaces.find((w) => w.id === target.workspaceId)?.path ?? ''
+          : '';
+        const baseComposer = existingEntry?.composer
+          ? normalizeComposerSettings(existingEntry.composer)
+          : normalizeComposerSettings({
+              ...state.composer,
+              ...(wsPath ? { workspace: wsPath } : {}),
+            });
+        const composer = normalizeComposerSettings({ ...baseComposer, ...patch });
+        const gatewaySelection =
+          existingEntry?.gatewaySelection ??
+          getExplicitActiveGatewaySelection() ??
+          workflowDefaultGatewaySelection(state.workflow, composer.model);
+        const composerBySession = {
+          ...state.composerBySession,
+          [key]: { composer, gatewaySelection },
+        };
+        saveComposerSoon({
+          composer: state.composer,
+          composerBySession,
+          workspaceHistory: state.workspaceHistory,
+        });
+        return { composerBySession };
+      }
       const composer = normalizeComposerSettings({ ...state.composer, ...patch });
       const snapshot: SessionComposerSettings = {
         composer,
@@ -9051,9 +9393,30 @@ ${previousReply.slice(0, 4000)}
       return { composer, composerBySession };
     }),
 
-  ensureSessionStartupWorkspace: () => ensureSessionStartupWorkspaceSlice(),
+  ensureSessionStartupWorkspace: (target, baseMessages) =>
+    ensureSessionStartupWorkspaceSlice(target, baseMessages),
 
-  setComposerDraft: (text) => {
+  setComposerDraft: (text, target) => {
+    const isTargetExternal = Boolean(
+      target?.sessionId &&
+        ((target.workspaceId ?? null) !== (get().activeWorkspaceId ?? null) ||
+          (target.sessionId ?? null) !== (get().activeSessionId ?? null)),
+    );
+    if (isTargetExternal && target) {
+      const targetKey = workflowSessionKeyId(target);
+      set((state) => {
+        if (state.composerDrafts[targetKey] === text) return state;
+        return {
+          composerDrafts: { ...state.composerDrafts, [targetKey]: text },
+        };
+      });
+      scheduleComposerDraftPersist(
+        target.workspaceId ?? null,
+        target.sessionId ?? null,
+        text,
+      );
+      return;
+    }
     set((state) => {
       const currentKey = workflowSessionKeyId(activeWorkflowSessionKey(state));
       const composerDrafts =
@@ -9949,10 +10312,10 @@ function findPendingPlaceholderAssistantIndex(
   return -1;
 }
 
-function stopActiveChat(): void {
-  cancelMemoryReviews();
+function stopActiveChat(target?: WorkflowSessionKey): void {
+  if (!target) cancelMemoryReviews();
   const state = useStore.getState();
-  const key = activeWorkflowSessionKey(state);
+  const key = target ?? activeWorkflowSessionKey(state);
   const channels = getAiEditChatChannels(key.workspaceId, key.sessionId);
   if (channels.length === 0) return;
 
@@ -11124,6 +11487,7 @@ export function aiEditCommitMessages(ch: AiEditChannel | null, persist: boolean)
   rememberAiEditSnapshot(ch);
   // Prime once on structural/control commits; delta replacements inherit it.
   indexMessages(messages);
+  notifySessionMessages(ch.workspaceId, ch.sessionId, messages);
   if (aiEditViewActive(ch)) {
     useStore.setState({ messages });
   }
@@ -11143,6 +11507,7 @@ function aiEditCommitWorkflow(ch: AiEditChannel | null, persist: boolean): void 
     ch.messages = messages;
   }
   rememberAiEditSnapshot(ch);
+  notifySessionMessages(ch.workspaceId, ch.sessionId, messages);
   if (aiEditViewActive(ch)) {
     useStore.setState({
       messages,

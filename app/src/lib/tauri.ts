@@ -221,6 +221,9 @@ export interface LocalFilePreview {
 export interface OfficePreviewPage {
   index: number;
   html: string;
+  title?: string;
+  totalRows?: number;
+  shownRows?: number;
 }
 
 export interface OfficePreview {
@@ -228,6 +231,7 @@ export interface OfficePreview {
   pageCount: number;
   pages: OfficePreviewPage[];
   truncated: boolean;
+  pageTitles?: string[];
 }
 
 export interface ImageThumbnail {
@@ -1995,11 +1999,11 @@ export async function renderPresentationPreview(path: string): Promise<string> {
   return invoke<string>('render_presentation_preview', { path });
 }
 
-/** Paged read of a PPTX/XLSX. Only the leading `maxPages` slides/sheets are
- *  parsed, so preview cost stays flat regardless of document length. */
+/** Paged read of a PPTX or spreadsheet. Pass `pageIndex` (1-based) to read only
+ *  one slide/sheet; otherwise the leading `maxPages` pages are returned. */
 export async function previewOfficeDocument(
   path: string,
-  opts?: { cwd?: string; maxPages?: number },
+  opts?: { cwd?: string; maxPages?: number; pageIndex?: number; maxRows?: number },
 ): Promise<OfficePreview> {
   if (!tauriAvailable()) {
     throw new Error('NO_BACKEND');
@@ -2009,6 +2013,8 @@ export async function previewOfficeDocument(
     path,
     cwd: opts?.cwd ?? null,
     maxPages: opts?.maxPages ?? null,
+    pageIndex: opts?.pageIndex ?? null,
+    maxRows: opts?.maxRows ?? null,
   });
 }
 
@@ -2637,8 +2643,9 @@ export async function checkCliUpdates(): Promise<CliVersionStatus[]> {
 
 /**
  * Trigger a one-click update for a given adapter (`claude-code` | `codex` |
- * `gemini`): `claude update` / `codex update` natively, or
- * `npm install -g @google/gemini-cli@latest` for gemini (no native updater).
+ * `gemini`): native `claude update` / `codex update`, or a package-manager
+ * global reinstall when the shim is owned by bun/npm (gemini always, and
+ * claude/codex installed under ~/.bun/bin or the npm global prefix).
  * Resolves with the combined stdout/stderr log on success. Desktop-only.
  */
 export async function updateCli(adapter: string, onStarted?: () => void): Promise<string> {

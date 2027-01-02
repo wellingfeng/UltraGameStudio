@@ -1,7 +1,29 @@
 import { describe, expect, it, vi } from 'vitest';
 import { loadTemporaryChatSettings, saveTemporaryChatSettings } from '@/lib/temporaryChatSettings';
 import { TemporaryChat, handleChatAction, type ChatEvent, type ChatPort, type ChatRequest } from './chat';
-import { ChatSessions } from './sessions';
+import { allChatSessionGroups, ChatSessions, type ChatSession } from './sessions';
+
+const mocks = vi.hoisted(() => ({ invoke: vi.fn(async () => null) }));
+vi.mock('@tauri-apps/api/core', async (importOriginal) => ({ ...await importOriginal<typeof import('@tauri-apps/api/core')>(), invoke: mocks.invoke }));
+
+function isolateTemporaryChatHistory() {
+  const groups = allChatSessionGroups().map(group => ({ group, sessions: group.sessions }));
+  for (const item of groups) item.group.sessions = [];
+  const storagePrefix = 'ultragamestudio.temporaryChat.sessions.v1:';
+  const saved: [string, string][] = [];
+  for (let i = localStorage.length - 1; i >= 0; i--) {
+    const key = localStorage.key(i);
+    if (key?.startsWith(storagePrefix)) {
+      const value = localStorage.getItem(key);
+      if (value !== null) saved.push([key, value]);
+      localStorage.removeItem(key);
+    }
+  }
+  return () => {
+    for (const item of groups) item.group.sessions = item.sessions as ChatSession[];
+    for (const [key, value] of saved) localStorage.setItem(key, value);
+  };
+}
 
 function fixture() {
   const requests: ChatRequest[] = [];
@@ -363,6 +385,91 @@ describe('isolated temporary chat', () => {
       expect(sent[0]).toEqual({ role: 'user', content: '问3' });
       expect(sent[1]).toEqual({ role: 'assistant', content: '答3' });
       expect(sent.at(-1)).toEqual({ role: 'user', content: '问13' });
+    } finally {
+      f.chat.dispose();
+    }
+  });
+  it('derives up to 3 input recommendations from temporary chat history and excludes current session turns', async () => {
+    const restore = isolateTemporaryChatHistory();
+    const key = `recommend-${crypto.randomUUID()}`;
+    const now = Date.now();
+    localStorage.setItem(`ultragamestudio.temporaryChat.sessions.v1:${encodeURIComponent(key)}`, JSON.stringify({
+      selectedId: 's1',
+      sessions: [
+        { id: 's1', title: '当前', updatedAt: now, turns: [{ user: '反馈最新进度', assistant: '进度如下', status: 'done' }] },
+        { id: 's2', title: '历史', updatedAt: now, turns: [
+          { user: '你用易于理解的方式解释给我听', assistant: '好', status: 'done' },
+          { user: '你用易于理解的方式解释给我听', assistant: '好', status: 'done' },
+          { user: '你用易于理解的方式解释给我听', assistant: '好', status: 'done' },
+          { user: '找到原因了吗', assistant: '找到了', status: 'done' },
+          { user: '找到原因了吗', assistant: '找到了', status: 'done' },
+        ] },
+      ],
+    }));
+    const port: ChatPort = { models: async () => [], start: async () => {}, cancel: async () => {} };
+    const chat = new TemporaryChat(() => {}, port, { key, label: '测试', load: async () => undefined });
+    try {
+      await vi.waitFor(() => expect(chat.state.recommendations).toEqual([
+        '你用易于理解的方式解释给我听',
+        '找到原因了吗',
+      ]));
+      expect(chat.state.recommendations).not.toContain('反馈最新进度');
+      chat.selectSession(chat.state.sessions.find(s => s.id !== chat.state.sessionId)!.id);
+      await vi.waitFor(() => expect(chat.state.recommendations).toEqual(['反馈最新进度']));
+    } finally {
+      chat.dispose();
+      localStorage.removeItem(`ultragamestudio.temporaryChat.sessions.v1:${encodeURIComponent(key)}`);
+      restore();
+    }
+  });
+  it('keeps recommendations empty on cold start without history data', async () => {
+    const restore = isolateTemporaryChatHistory();
+    const port: ChatPort = { models: async () => [], start: async () => {}, cancel: async () => {} };
+    const chat = new TemporaryChat(() => {}, port);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(chat.state.recommendations).toEqual([]);
+    } finally {
+      chat.dispose();
+      restore();
+    }
+  });
+  it('toggles interactive visuals and card theme via bridge actions and omits flag when enabled by default', async () => {
+    const key = 'ultragamestudio.temporaryChat.v1';
+    const previous = localStorage.getItem(key);
+    const f = fixture();
+    try {
+      await f.chat.refresh();
+      expect(f.chat.state.interactiveVisuals).toBe(true);
+      expect(f.chat.state.visualTheme).toBe('paper');
+      f.chat.send('默认带图解');
+      expect(f.requests[0]).not.toHaveProperty('interactiveVisuals');
+      f.callbacks[0]({ type: 'done' });
+
+      handleChatAction(f.chat, { scope: 'ugs-temporary-chat', type: 'set-interactive-visuals', enabled: false });
+      handleChatAction(f.chat, { scope: 'ugs-temporary-chat', type: 'set-visual-theme', theme: 'dark' });
+      expect(f.chat.state.interactiveVisuals).toBe(false);
+      expect(f.chat.state.visualTheme).toBe('dark');
+      f.chat.send('关闭图解后发送');
+      expect(f.requests[1].interactiveVisuals).toBe(false);
+      f.callbacks[1]({ type: 'done' });
+    } finally {
+      f.chat.dispose();
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+  it('opens only http(s) source links externally', () => {
+    const f = fixture();
+    mocks.invoke.mockClear();
+    try {
+      handleChatAction(f.chat, { scope: 'ugs-temporary-chat', type: 'open-url', url: 'https://github.com/foo/bar' });
+      handleChatAction(f.chat, { scope: 'ugs-temporary-chat', type: 'open-url', url: 'http://example.com/a' });
+      handleChatAction(f.chat, { scope: 'ugs-temporary-chat', type: 'open-url', url: 'javascript:alert(1)' });
+      handleChatAction(f.chat, { scope: 'ugs-temporary-chat', type: 'open-url', url: 'file:///C:/Windows/win.ini' });
+      expect(mocks.invoke).toHaveBeenCalledTimes(2);
+      expect(mocks.invoke).toHaveBeenNthCalledWith(1, 'open_external', { url: 'https://github.com/foo/bar' });
+      expect(mocks.invoke).toHaveBeenNthCalledWith(2, 'open_external', { url: 'http://example.com/a' });
     } finally {
       f.chat.dispose();
     }

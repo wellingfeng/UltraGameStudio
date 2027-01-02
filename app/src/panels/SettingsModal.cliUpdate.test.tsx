@@ -12,6 +12,7 @@ const native = vi.hoisted(() => ({
   jobs: new Map<string, { start: () => void; resolve: (detail: string) => void; reject: (error: string) => void }>(),
   holdCheck: false,
   extraStatuses: [] as CliVersionStatus[],
+  overrideStatuses: null as CliVersionStatus[] | null,
   requests: [] as string[],
   releaseCheck: undefined as (() => void) | undefined,
 }));
@@ -20,7 +21,7 @@ vi.mock('@/lib/tauri', async (original) => ({
   isTauri: () => true,
   tauriAvailable: () => false,
   checkCliUpdates: async () => {
-    const statuses = ['claude-code', 'codex'].map((adapter) => ({
+    const statuses = native.overrideStatuses ?? ['claude-code', 'codex'].map((adapter) => ({
       adapter,
       label: adapter === 'codex' ? 'Codex' : 'Claude Code',
       installedVersion: '1.0',
@@ -149,6 +150,58 @@ describe('settings CLI update queue', () => {
       container.remove();
       native.holdCheck = false;
       native.extraStatuses = [];
+      window.localStorage.clear();
+    }
+  });
+
+  it('offers a repair update when the executable exists but --version fails', async () => {
+    native.holdCheck = false;
+    native.jobs.clear();
+    native.requests = [];
+    native.overrideStatuses = [
+      {
+        adapter: 'claude-code',
+        label: 'Claude Code',
+        executablePath: 'C:\\Users\\me\\.bun\\bin\\claude.exe',
+        installedVersion: null,
+        latestVersion: '2.1.358',
+        updateAvailable: false,
+        checkedAtMs: Date.now(),
+        error: '无法读取当前版本：bin executable does not exist on disk（退出码 255）。',
+      },
+      {
+        adapter: 'codex',
+        label: 'Codex',
+        executablePath: 'C:\\Users\\me\\.bun\\bin\\codex.exe',
+        installedVersion: '0.180.0',
+        latestVersion: '0.180.0',
+        updateAvailable: false,
+        checkedAtMs: Date.now(),
+      },
+    ];
+    await act(async () => { await refreshCliUpdateStatus(); });
+    useStore.setState({ locale: 'zh-CN', workflow: defaultBlueprint('Fixture'), composer: defaultComposer });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    let root = createRoot(container);
+    const render = async () => act(async () => { root.render(<SettingsModal onClose={vi.fn()} />); });
+    const row = (name: string) => Array.from(container.querySelectorAll('div.flex.flex-wrap'))
+      .find((element) => element.textContent?.includes(name) && element.querySelector('button'))!;
+    try {
+      await render();
+      expect(row('Claude Code').textContent).toContain('无法读取当前版本');
+      const repair = row('Claude Code').querySelector('button')!;
+      expect(repair.disabled).toBe(false);
+      expect(repair.textContent).toContain('修复');
+      expect(row('Codex').querySelector('button')!.disabled).toBe(true);
+      await act(async () => { repair.click(); native.jobs.get('claude-code')!.start(); });
+      expect(native.requests).toEqual(['claude-code']);
+      expect(row('Claude Code').textContent).toContain('更新中…');
+      await act(async () => { native.jobs.get('claude-code')!.reject('测试结束'); await Promise.resolve(); });
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      native.overrideStatuses = null;
       window.localStorage.clear();
     }
   });

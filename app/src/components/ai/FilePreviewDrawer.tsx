@@ -47,6 +47,7 @@ import { useResizableWidth } from '@/lib/useResizableWidth';
 import {
   displayFileRefPath,
   isImageFileRef,
+  isSpreadsheetPath,
   parentDirectoryPath,
   type FileRef,
 } from './lib/filePath';
@@ -742,6 +743,7 @@ export default function FilePreviewDrawer({
   const openMainPreview = useFilePreviewTabs((state) => state.open);
   const { setSurface } = useMainSurface();
   const [state, setState] = useState<PreviewState>({ status: 'idle' });
+  const [imageLoadFailed, setImageLoadFailed] = useState(false);
   const [diffState, setDiffState] = useState<DiffState>({ status: 'idle' });
   const [isExpanded, setIsExpanded] = useState(false);
   const [nestedPreview, setNestedPreview] = useState<NestedPreviewState | null>(null);
@@ -897,6 +899,15 @@ export default function FilePreviewDrawer({
     file?.kind === 'image' ? file.base64 : null,
     file?.kind === 'image' ? file.mime : null,
   );
+  const imageSrc = file?.kind === 'image'
+    ? (file.streamPath ? convertFileSrc(file.streamPath) : imageUrl)
+    : null;
+  useEffect(() => {
+    setImageLoadFailed(false);
+  }, [imageSrc, directImageSource]);
+  const previewUnavailable = !customContent && (
+    state.status === 'error' || file?.kind === 'binary' || imageLoadFailed
+  );
   const docDir = file?.path ? parentDirectoryPath(file.path) : cwd;
   const linkedPreviewFile = useMemo<typeof previewLocalFile>(() => {
     if (!docDir || !cwd || docDir === cwd) return previewFile;
@@ -1024,7 +1035,7 @@ export default function FilePreviewDrawer({
           </div>
         )}
 
-        {!lightbox && !customContent && directImageSource && (
+        {!lightbox && !customContent && directImageSource && !previewUnavailable && (
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
               <ImageIcon size={12} />
@@ -1033,31 +1044,69 @@ export default function FilePreviewDrawer({
             <ImagePreviewPane
               src={directImageSource}
               alt={refData?.basename ?? '图片预览'}
+              onLoadError={() => setImageLoadFailed(true)}
             />
           </div>
         )}
 
-        {!customContent && state.status === 'error' && (
+        {!customContent && (state.status === 'error' || imageLoadFailed) && (
           <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-            <div className="max-w-md rounded-md border border-status-error/40 bg-status-error/10 p-4 text-sm leading-relaxed text-fg-dim">
+            <div className="w-full max-w-md rounded-md border border-border bg-panel-2 p-4 text-sm leading-relaxed text-fg-dim">
               <div className="mb-2 flex items-center gap-2 font-medium text-status-error">
                 <FileWarning size={16} />
-                无法预览
+                {imageLoadFailed ? '图片加载失败，无法预览' : '无法预览'}
               </div>
-              <div className="mb-3">{state.message}</div>
-              {refData && (
-                <CopyButton
-                  value={displayFileRefPath(refData, cwd)}
-                  title="复制路径"
-                  label="复制路径"
-                  className="text-xs"
-                />
+              {state.status === 'error' ? (
+                <div className="mb-3">{state.message}</div>
+              ) : (
+                <div className="mb-3">当前环境无法加载或解码这张图片，可改用系统默认程序打开。</div>
               )}
+              {refData && (
+                <div className="mb-3">
+                  <CopyButton
+                    value={displayFileRefPath(refData, cwd)}
+                    title="复制路径"
+                    label="复制路径"
+                    className="text-xs"
+                  />
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {externalPath && canOpenExternally && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={revealInFolder}
+                      className={cn(headerButtonClass, 'w-auto gap-1.5 px-2.5 text-xs')}
+                    >
+                      <FolderOpen size={13} />
+                      在文件夹中显示
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openInSystem}
+                      className={cn(headerButtonClass, 'w-auto gap-1.5 px-2.5 text-xs')}
+                    >
+                      <ExternalLink size={13} />
+                      用系统默认程序打开
+                    </button>
+                  </>
+                )}
+                {lightbox && (
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className={cn(headerButtonClass, 'w-auto px-2.5 text-xs')}
+                  >
+                    关闭
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}
 
-        {!customContent && file?.truncated && (lightbox ? (
+        {!previewUnavailable && file?.truncated && (lightbox ? (
           <div className="pointer-events-none absolute left-3 top-3 z-20 rounded-full bg-black/55 px-2.5 py-1 text-[11px] text-amber-200 backdrop-blur-md">
             文件较大，已截断显示 · {formatBytes(file.sizeBytes)}
           </div>
@@ -1067,15 +1116,16 @@ export default function FilePreviewDrawer({
           </div>
         ))}
 
-        {!lightbox && file?.kind === 'image' && file.mime && (file.streamPath || imageUrl) && (
+        {!previewUnavailable && !lightbox && file?.kind === 'image' && file.mime && (file.streamPath || imageUrl) && (
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
               <ImageIcon size={12} />
               {file.mime} · {formatBytes(file.sizeBytes)}
             </div>
             <ImagePreviewPane
-              src={file.streamPath ? convertFileSrc(file.streamPath) : (imageUrl ?? '')}
+              src={imageSrc ?? ''}
               alt={file.fileName}
+              onLoadError={() => setImageLoadFailed(true)}
             />
           </div>
         )}
@@ -1214,7 +1264,7 @@ export default function FilePreviewDrawer({
               <div className="flex shrink-0 items-center gap-2 border-b border-border-soft px-3 py-1.5 font-mono text-[10px] text-fg-faint">
                 <FileText size={12} />
                 {file.mime} · {formatBytes(file.sizeBytes)}
-                {file.pageCount ? ` · ${file.pageCount} 页` : ''}
+                {file.pageCount && !isSpreadsheetPath(file.path) ? ` · ${file.pageCount} 页` : ''}
               </div>
             )}
             <OfficePreviewPane
@@ -1229,12 +1279,43 @@ export default function FilePreviewDrawer({
 
         {!isModelPreview && file?.kind === 'binary' && (
           <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-            <div className="max-w-md rounded-md border border-border bg-panel-2 p-4 text-sm leading-relaxed text-fg-dim">
+            <div className="w-full max-w-md rounded-md border border-border bg-panel-2 p-4 text-sm leading-relaxed text-fg-dim">
               <div className="mb-2 flex items-center gap-2 font-medium text-fg">
                 <FileWarning size={16} />
-                二进制文件
+                二进制文件，不支持预览
               </div>
-              系统未提供此文件的缩略图。可用右上角按钮打开默认程序。大小 {formatBytes(file.sizeBytes)}。
+              <div className="mb-3">系统未提供此文件的缩略图，应用内无法预览。大小 {formatBytes(file.sizeBytes)}。</div>
+              <div className="flex flex-wrap items-center gap-2">
+                {externalPath && canOpenExternally && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={revealInFolder}
+                      className={cn(headerButtonClass, 'w-auto gap-1.5 px-2.5 text-xs')}
+                    >
+                      <FolderOpen size={13} />
+                      在文件夹中显示
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openInSystem}
+                      className={cn(headerButtonClass, 'w-auto gap-1.5 px-2.5 text-xs')}
+                    >
+                      <ExternalLink size={13} />
+                      用系统默认程序打开
+                    </button>
+                  </>
+                )}
+                {lightbox && (
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className={cn(headerButtonClass, 'w-auto px-2.5 text-xs')}
+                  >
+                    关闭
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -1268,7 +1349,7 @@ export default function FilePreviewDrawer({
               {path || customContent?.meta}
             </div>
           </div>
-          {refData && !customContent && (
+          {refData && !customContent && !previewUnavailable && (
             <button
               type="button"
               onClick={() => switchMode('lightbox')}
@@ -1279,7 +1360,7 @@ export default function FilePreviewDrawer({
               <Scan size={14} />
             </button>
           )}
-          {refData && !customContent && (
+          {refData && !customContent && !previewUnavailable && (
             <button
               type="button"
               onClick={() => switchMode('sidebar')}
@@ -1291,7 +1372,7 @@ export default function FilePreviewDrawer({
               <PanelRight size={14} />
             </button>
           )}
-          {!main && (!overlayContainerRef || expandToMain) && refData && !customContent && (
+          {!main && (!overlayContainerRef || expandToMain) && refData && !customContent && !previewUnavailable && (
             <button
               type="button"
               onClick={() => switchMode('main')}
@@ -1345,7 +1426,7 @@ export default function FilePreviewDrawer({
             <X size={15} />
           </button>
         </header>}
-        {!browser && !lightbox && refData && !customContent && !directImageSource && !isModelPreview && active && (
+        {!browser && !lightbox && refData && !customContent && !directImageSource && !isModelPreview && !previewUnavailable && active && (
           <PreviewFloatingTools label="针对当前文件随手聊" source={() => fileSource(refData, cwd)} onOpen={main ? onOpenChat : undefined}
             className="ugs-file-preview-floating-tools" />
         )}
@@ -1388,12 +1469,13 @@ export default function FilePreviewDrawer({
           ref={lightboxDialogRef}
           role="dialog"
           aria-modal="true"
-          aria-label={lightboxIsImage ? '图片查看' : '放大预览'}
+          aria-label={previewUnavailable ? '无法预览' : lightboxIsImage ? '图片查看' : '放大预览'}
           data-preview-label={`${label}${lineSuffix}`}
           data-preview-path={path}
           className="relative flex h-[82%] w-[89%] flex-col"
           onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
         >
+          {!previewUnavailable && (
           <div
             data-preview-mode-toolbar="true"
             className="absolute right-3 top-3 z-30 flex items-center gap-0.5 rounded-full bg-black/55 p-1 text-white/85 opacity-90 shadow-lg backdrop-blur-md transition-opacity hover:opacity-100"
@@ -1461,27 +1543,29 @@ export default function FilePreviewDrawer({
               <X size={16} />
             </button>
           </div>
-          {lightboxIsImage ? (
+          )}
+          {!previewUnavailable && lightboxIsImage ? (
             lightboxSrc ? (
               <ImagePreviewPane
                 src={lightboxSrc}
                 alt={label}
                 presentation="lightbox"
                 onDismiss={onClose}
+                onLoadError={() => setImageLoadFailed(true)}
               />
-            ) : state.status === 'error' ? (
-              <div className="flex flex-1 items-center justify-center p-6">
-                <div role="status" className="max-w-md rounded-lg border border-white/15 bg-black/60 px-4 py-3 text-sm text-white shadow-xl backdrop-blur-md">
-                  <div className="mb-1 font-medium">图片加载失败</div>
-                  <div className="text-xs text-white/75">{state.message}</div>
-                </div>
-              </div>
             ) : (
               <div className="flex flex-1 items-center justify-center text-white/85">
                 <Loader2 size={24} className="animate-spin" />
                 <span className="sr-only">读取中</span>
               </div>
             )
+          ) : previewUnavailable ? (
+            <div
+              data-lightbox-card="true"
+              className="relative flex max-h-[80%] w-full max-w-lg flex-none flex-col overflow-hidden rounded-lg border border-border bg-bg shadow-2xl"
+            >
+              {bodyContent}
+            </div>
           ) : (
             <div
               data-lightbox-card="true"

@@ -1111,6 +1111,164 @@ describe('FilePreviewDrawer', () => {
     await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
     expect(sidebarClose).not.toHaveBeenCalled();
   });
+
+  it('drops lightbox preview-mode toolbar and buttons when image preview fails to load', async () => {
+    vi.mocked(previewLocalFile).mockRejectedValue(
+      new Error('读取文件信息失败：系统找不到指定的路径。 (os error 3)'),
+    );
+    vi.mocked(openLocalPath).mockResolvedValue(true);
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(createElement(FilePreviewDrawer, {
+        refData: { path: 'assets/main.obb.png', basename: 'main.obb.png', previewKind: 'image' },
+        cwd: 'F:\\Project\\moon_game_5.8\\Client\\Game',
+        variant: 'lightbox',
+        onClose,
+      }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const lightbox = document.querySelector('[data-file-lightbox="true"]')!;
+    expect(lightbox).not.toBeNull();
+    expect(lightbox.querySelector('[data-preview-mode-toolbar]')).toBeNull();
+    expect(lightbox.querySelector('button[aria-label="放大预览模式"]')).toBeNull();
+    expect(lightbox.querySelector('button[aria-label="右侧预览"]')).toBeNull();
+    expect(lightbox.querySelector('button[aria-label="在主区域预览"]')).toBeNull();
+    expect(document.querySelector('[role="dialog"]')?.getAttribute('aria-label')).toBe('无法预览');
+    expect(lightbox.querySelector('.ai-image-preview-viewport')).toBeNull();
+
+    const card = lightbox.querySelector('[data-lightbox-card="true"]')!;
+    expect(card.textContent).toContain('无法预览');
+    expect(card.textContent).toContain('os error 3');
+    expect(card.textContent).not.toContain('预览模式');
+
+    const buttons = Array.from(card.querySelectorAll('button'));
+    const openBtn = buttons.find((b) => b.textContent?.includes('用系统默认程序打开'))!;
+    await act(async () => { openBtn.click(); });
+    expect(openLocalPath).toHaveBeenCalledWith(
+      'F:\\Project\\moon_game_5.8\\Client\\Game\\assets\\main.obb.png',
+    );
+
+    const closeBtn = buttons.find((b) => b.textContent === '关闭')!;
+    await act(async () => { closeBtn.click(); });
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('hides preview mode switch buttons when a loaded image fails to decode', async () => {
+    vi.mocked(previewLocalFile).mockResolvedValue({
+      path: 'E:/Game/broken.jpg',
+      fileName: 'broken.jpg',
+      kind: 'image',
+      mime: 'image/jpeg',
+      sizeBytes: 120,
+      truncated: false,
+      text: null,
+      base64: null,
+      streamPath: 'E:\\Game\\broken.jpg',
+    } as Awaited<ReturnType<typeof previewLocalFile>>);
+
+    await act(async () => {
+      root.render(createElement(FilePreviewDrawer, {
+        refData: { path: 'E:/Game/broken.jpg', basename: 'broken.jpg' },
+        variant: 'embedded',
+        onClose: vi.fn(),
+      }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector('header button[aria-label="放大预览模式"]')).not.toBeNull();
+    expect(container.querySelector('header button[aria-label="右侧预览"]')).not.toBeNull();
+    expect(container.querySelector('header button[aria-label="在主区域预览"]')).not.toBeNull();
+    const img = container.querySelector<HTMLImageElement>('img.ai-file-preview-image')!;
+    expect(img).not.toBeNull();
+
+    await act(async () => {
+      img.dispatchEvent(new Event('error', { bubbles: false }));
+    });
+
+    expect(container.querySelector('header button[aria-label="放大预览模式"]')).toBeNull();
+    expect(container.querySelector('header button[aria-label="右侧预览"]')).toBeNull();
+    expect(container.querySelector('header button[aria-label="在主区域预览"]')).toBeNull();
+    expect(container.querySelector('img.ai-file-preview-image')).toBeNull();
+    expect(container.textContent).toContain('图片加载失败，无法预览');
+  });
+
+  it('drops lightbox preview-mode toolbar when a loaded image fails to decode', async () => {
+    vi.mocked(previewLocalFile).mockResolvedValue({
+      path: 'E:/Game/broken-lightbox.jpg',
+      fileName: 'broken-lightbox.jpg',
+      kind: 'image',
+      mime: 'image/jpeg',
+      sizeBytes: 120,
+      truncated: false,
+      text: null,
+      base64: null,
+      streamPath: 'E:\\Game\\broken-lightbox.jpg',
+    } as Awaited<ReturnType<typeof previewLocalFile>>);
+
+    await act(async () => {
+      root.render(createElement(FilePreviewDrawer, {
+        refData: { path: 'E:/Game/broken-lightbox.jpg', basename: 'broken-lightbox.jpg' },
+        variant: 'overlay',
+        onClose: vi.fn(),
+      }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const lightbox = document.querySelector('[data-file-lightbox="true"]')!;
+    expect(lightbox).not.toBeNull();
+    expect(lightbox.querySelector('[data-preview-mode-toolbar]')).not.toBeNull();
+    const img = lightbox.querySelector<HTMLImageElement>('img.ai-file-preview-image')!;
+    expect(img).not.toBeNull();
+
+    await act(async () => {
+      img.dispatchEvent(new Event('error', { bubbles: false }));
+    });
+
+    expect(lightbox.querySelector('[data-preview-mode-toolbar]')).toBeNull();
+    expect(lightbox.querySelector('button[aria-label="放大预览模式"]')).toBeNull();
+    expect(lightbox.querySelector('img.ai-file-preview-image')).toBeNull();
+    expect(lightbox.textContent).toContain('图片加载失败，无法预览');
+  });
+
+  it('hides preview mode switch buttons for unsupported binary files', async () => {
+    vi.mocked(previewLocalFile).mockResolvedValue({
+      path: 'E:/Game/tool.bin',
+      fileName: 'tool.bin',
+      kind: 'binary',
+      mime: null,
+      sizeBytes: 2048,
+      truncated: false,
+      text: null,
+      base64: null,
+    });
+
+    await act(async () => {
+      root.render(createElement(FilePreviewDrawer, {
+        refData: { path: 'E:/Game/tool.bin', basename: 'tool.bin' },
+        variant: 'overlay',
+        onClose: vi.fn(),
+      }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector('header button[aria-label="放大预览模式"]')).toBeNull();
+    expect(container.querySelector('header button[aria-label="右侧预览"]')).toBeNull();
+    expect(container.querySelector('header button[aria-label="在主区域预览"]')).toBeNull();
+    expect(container.textContent).toContain('不支持预览');
+    const openBtn = Array.from(container.querySelectorAll('button'))
+      .find((b) => b.textContent?.includes('用系统默认程序打开'));
+    expect(openBtn).toBeDefined();
+  });
 });
 
 describe('rewriteLocalAssetsInHtml', () => {

@@ -45,6 +45,42 @@ export const FONT_SIZE_LIMITS = {
   min: 12,
   max: 20,
 } as const;
+export const DEFAULT_STREAM_ASCII_INTENSITY = 'telemetry' as const;
+export const STREAM_ASCII_INTENSITIES = [
+  'off',
+  'subtle',
+  'telemetry',
+  'cyber',
+] as const;
+export const DEFAULT_STREAM_ASCII_CARET = 'phosphor' as const;
+export const STREAM_ASCII_CARETS = [
+  'phosphor',
+  'braille',
+  'radar',
+  'blocks',
+] as const;
+export const DEFAULT_STREAM_TEXT_FX = 'pixel-assemble' as const;
+export const STREAM_TEXT_FX_PRESETS = [
+  'off',
+  'pixel-assemble',
+  'phosphor-sparks',
+  'bayer-dither',
+  'glyph-resolve',
+  'voxel-drop',
+  'scanline-sweep',
+  'ember-trail',
+  'ugs-signature',
+] as const;
+export const DEFAULT_EXECUTION_STEP_FX = 'pixel-digits' as const;
+export const EXECUTION_STEP_FX_PRESETS = [
+  'off',
+  'pixel-digits',
+  'odometer-dna',
+  'matrix-flip',
+  'tape-ruler',
+  'spark-bars',
+  'holo-pill',
+] as const;
 
 export type BuiltinStylePresetId = (typeof BUILTIN_STYLE_PRESETS)[number];
 export type BuiltinStreamSchemeId = (typeof BUILTIN_STREAM_SCHEMES)[number];
@@ -58,12 +94,20 @@ export type BuiltinFontFamilyId = (typeof BUILTIN_FONT_FAMILIES)[number];
 export type FontFamilyId =
   | BuiltinFontFamilyId
   | (string & { readonly __fontFamilyIdBrand?: never });
+export type StreamAsciiIntensity = (typeof STREAM_ASCII_INTENSITIES)[number];
+export type StreamAsciiCaretStyle = (typeof STREAM_ASCII_CARETS)[number];
+export type StreamTextFxPreset = (typeof STREAM_TEXT_FX_PRESETS)[number];
+export type ExecutionStepFxPreset = (typeof EXECUTION_STEP_FX_PRESETS)[number];
 
 export interface AppearanceSettings {
   stylePresetId: StylePresetId;
   streamSchemeId: StreamSchemeId;
   fontFamilyId: FontFamilyId;
   fontSizePx: number;
+  streamAsciiIntensity: StreamAsciiIntensity;
+  streamAsciiCaret: StreamAsciiCaretStyle;
+  streamTextFx: StreamTextFxPreset;
+  executionStepFx: ExecutionStepFxPreset;
 }
 
 export interface StylePresetDefinition {
@@ -393,7 +437,47 @@ export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   streamSchemeId: DEFAULT_STREAM_SCHEME_ID,
   fontFamilyId: DEFAULT_FONT_FAMILY_ID,
   fontSizePx: DEFAULT_FONT_SIZE_PX,
+  streamAsciiIntensity: DEFAULT_STREAM_ASCII_INTENSITY,
+  streamAsciiCaret: DEFAULT_STREAM_ASCII_CARET,
+  streamTextFx: DEFAULT_STREAM_TEXT_FX,
+  executionStepFx: DEFAULT_EXECUTION_STEP_FX,
 };
+
+export function resolveStreamAsciiIntensity(
+  value: unknown,
+): StreamAsciiIntensity {
+  return typeof value === 'string' &&
+    STREAM_ASCII_INTENSITIES.includes(value as StreamAsciiIntensity)
+    ? (value as StreamAsciiIntensity)
+    : DEFAULT_STREAM_ASCII_INTENSITY;
+}
+
+export function resolveStreamAsciiCaret(
+  value: unknown,
+): StreamAsciiCaretStyle {
+  return typeof value === 'string' &&
+    STREAM_ASCII_CARETS.includes(value as StreamAsciiCaretStyle)
+    ? (value as StreamAsciiCaretStyle)
+    : DEFAULT_STREAM_ASCII_CARET;
+}
+
+export function resolveStreamTextFx(
+  value: unknown,
+): StreamTextFxPreset {
+  return typeof value === 'string' &&
+    STREAM_TEXT_FX_PRESETS.includes(value as StreamTextFxPreset)
+    ? (value as StreamTextFxPreset)
+    : DEFAULT_STREAM_TEXT_FX;
+}
+
+export function resolveExecutionStepFx(
+  value: unknown,
+): ExecutionStepFxPreset {
+  return typeof value === 'string' &&
+    EXECUTION_STEP_FX_PRESETS.includes(value as ExecutionStepFxPreset)
+    ? (value as ExecutionStepFxPreset)
+    : DEFAULT_EXECUTION_STEP_FX;
+}
 
 export function isBuiltinStylePresetId(
   value: string | null | undefined,
@@ -473,6 +557,18 @@ export function normalizeAppearanceSettings(
   const streamSchemeId = (value as { streamSchemeId?: unknown }).streamSchemeId;
   const fontFamilyId = (value as { fontFamilyId?: unknown }).fontFamilyId;
   const fontSizePx = (value as { fontSizePx?: unknown }).fontSizePx;
+  const streamAsciiIntensity = (
+    value as { streamAsciiIntensity?: unknown }
+  ).streamAsciiIntensity;
+  const streamAsciiCaret = (
+    value as { streamAsciiCaret?: unknown }
+  ).streamAsciiCaret;
+  const streamTextFx = (
+    value as { streamTextFx?: unknown }
+  ).streamTextFx;
+  const executionStepFx = (
+    value as { executionStepFx?: unknown }
+  ).executionStepFx;
   const rawStylePresetId =
     typeof stylePresetId === 'string' && stylePresetId.trim()
       ? (stylePresetId as StylePresetId)
@@ -491,6 +587,10 @@ export function normalizeAppearanceSettings(
         ? resolveFontFamilyId(fontFamilyId)
         : DEFAULT_FONT_FAMILY_ID,
     fontSizePx: resolveFontSizePx(fontSizePx),
+    streamAsciiIntensity: resolveStreamAsciiIntensity(streamAsciiIntensity),
+    streamAsciiCaret: resolveStreamAsciiCaret(streamAsciiCaret),
+    streamTextFx: resolveStreamTextFx(streamTextFx),
+    executionStepFx: resolveExecutionStepFx(executionStepFx),
   };
 }
 
@@ -514,6 +614,12 @@ export function applyAppearance(settings: AppearanceSettings): void {
   const streamSchemeId = streamSchemeForStylePresetId(stylePresetId);
   const fontFamilyId = resolveFontFamilyId(normalized.fontFamilyId);
   const fontSizePx = resolveFontSizePx(normalized.fontSizePx);
+  const streamAsciiIntensity = resolveStreamAsciiIntensity(
+    normalized.streamAsciiIntensity,
+  );
+  const streamAsciiCaret = resolveStreamAsciiCaret(normalized.streamAsciiCaret);
+  const streamTextFx = resolveStreamTextFx(normalized.streamTextFx);
+  const executionStepFx = resolveExecutionStepFx(normalized.executionStepFx);
   const fontFamily = FONT_FAMILIES[fontFamilyId];
   const root = document.documentElement;
 
@@ -521,6 +627,10 @@ export function applyAppearance(settings: AppearanceSettings): void {
   root.dataset.ugsStreamScheme = streamSchemeId;
   root.dataset.ugsFontFamily = fontFamilyId;
   root.dataset.ugsFontSize = String(fontSizePx);
+  root.dataset.ugsStreamAscii = streamAsciiIntensity;
+  root.dataset.ugsStreamCaret = streamAsciiCaret;
+  root.dataset.ugsStreamTextFx = streamTextFx;
+  root.dataset.ugsExecutionStepFx = executionStepFx;
   root.style.setProperty('--ugs-font-family', fontFamily.cssFamily);
   // Streamed answers and reasoning are the product's main reading surface, so the
   // family setting has to reach them explicitly. It used to only write

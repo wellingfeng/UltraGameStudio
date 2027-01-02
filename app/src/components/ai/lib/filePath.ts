@@ -152,6 +152,19 @@ export function isDocumentFileRef(ref: Pick<FileRef, 'path'>): boolean {
   return DOCUMENT_EXT.has(base.slice(dot + 1).toLowerCase());
 }
 
+const SPREADSHEET_EXT = new Set([
+  'xlsx', 'xlsm', 'xltx', 'xltm', 'xls', 'xlt', 'xla', 'xlam', 'xlsb', 'ods', 'et',
+  'csv', 'tsv', 'tab',
+]);
+
+/** True when the reference points at a spreadsheet previewed as a grid. */
+export function isSpreadsheetPath(path: string): boolean {
+  const base = basenameOf(path).replace(/[\\/]+$/, '');
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot === base.length - 1) return false;
+  return SPREADSHEET_EXT.has(base.slice(dot + 1).toLowerCase());
+}
+
 const DOCUMENT_EXT = new Set([
   'pdf',
   'docx',
@@ -160,8 +173,7 @@ const DOCUMENT_EXT = new Set([
   'odt',
   'pptx',
   'ppt',
-  'xlsx',
-  'xls',
+  ...SPREADSHEET_EXT,
 ]);
 
 /** True when the reference points at an image we can show as an inline thumbnail. */
@@ -223,6 +235,7 @@ const KNOWN_EXT = new Set([
   'drawio', 'dio', 'prompt', 'prompty',
   // office / document previews
   'pdf', 'docx', 'doc', 'rtf', 'odt', 'pptx', 'ppt', 'xlsx', 'xls',
+  'xlsm', 'xltx', 'xltm', 'xlt', 'xla', 'xlam', 'xlsb', 'ods', 'et', 'tab',
   // templates / build files
   'ejs', 'hbs', 'handlebars', 'mustache', 'njk', 'jinja', 'jinja2', 'twig',
   'liquid', 'erb', 'haml', 'pug', 'jade', 'cshtml', 'razor', 'cmake', 'mak',

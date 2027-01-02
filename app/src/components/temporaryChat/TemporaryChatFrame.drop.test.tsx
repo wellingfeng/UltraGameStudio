@@ -91,3 +91,21 @@ it('项目树文件拖入随手聊时插入路径，并自动把目录加入会�
   await vi.waitFor(() => expect(useStore.getState().composer.workspaceFolders).toContain('E:\\Drops'));
   expect(native.invoke).toHaveBeenCalledWith('local_path_is_directory', { path: 'E:\\Drops\\a.txt' });
 });
+
+it('收到 expand-visual 消息时在主窗口打开横向图解弹层，并支持 Esc 关闭', async () => {
+  const iframe = await renderFrame();
+  const raw = JSON.stringify({
+    type: 'relay',
+    title: '横向展开测试',
+    stages: [{ head: '输入' }, { head: '输出' }],
+  });
+  await act(async () => window.dispatchEvent(new MessageEvent('message', {
+    source: iframe.contentWindow,
+    data: { scope: 'ugs-temporary-chat', type: 'expand-visual', raw, theme: 'paper' },
+  })));
+  const overlay = document.body.querySelector('.temporary-chat-visual-overlay')!;
+  expect(overlay).not.toBeNull();
+  expect(overlay.querySelector('.visual-card.is-landscape .vc-title')?.textContent).toBe('横向展开测试');
+  await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+  expect(document.body.querySelector('.temporary-chat-visual-overlay')).toBeNull();
+});

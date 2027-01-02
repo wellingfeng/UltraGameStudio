@@ -4,6 +4,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import MessageContent from './MessageContent';
 import { encodeToolPatch } from './lib/toolEvent';
 import { useStore } from '@/store/useStore';
+import {
+  DEFAULT_APPEARANCE_SETTINGS,
+  EXECUTION_STEP_FX_PRESETS,
+} from '@/lib/appearance';
 
 // File existence is a desktop filesystem boundary, not part of grouping.
 vi.mock('@/lib/tauri', async (importOriginal) => ({
@@ -24,7 +28,10 @@ function isHidden(node: Element | null): boolean {
 
 describe('execution process aggregation', () => {
   beforeEach(() => {
-    useStore.setState({ locale: 'zh-CN' });
+    useStore.setState({
+      locale: 'zh-CN',
+      appearance: { ...DEFAULT_APPEARANCE_SETTINGS },
+    });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -264,5 +271,51 @@ describe('execution process aggregation', () => {
     expect(isHidden(groups[0].querySelector('.ai-tool-card'))).toBe(true);
     expect(container.querySelector('.ai-answer-sep')?.textContent).toBe('The final answer.');
     expect(isHidden(container.querySelector('.ai-answer-sep'))).toBe(false);
+  });
+
+  it('defaults to pixel-digits and renders all 6 animated presets plus off without mutating summary text', async () => {
+    const sampleText = '<think>Plan</think>'
+      + encodeToolPatch({ id: 't1', name: 'Read', subject: 'src/a.ts', status: 'done' })
+      + encodeToolPatch({ id: 't2', name: 'Edit', subject: 'src/b.ts', status: 'done' })
+      + encodeToolPatch({ id: 't3', name: 'Bash', subject: 'vitest', status: 'running' });
+
+    await renderMessage({ text: sampleText, streaming: true });
+    const defaultToggle = container.querySelector('.ai-execution-process__toggle');
+    expect(defaultToggle?.getAttribute('data-ugs-exec-step-fx')).toBe('pixel-digits');
+    expect(defaultToggle?.querySelector('.ai-exec-pixel-num')).not.toBeNull();
+    expect(defaultToggle?.querySelector('.ai-exec-pixel-sparks')).not.toBeNull();
+    expect(defaultToggle?.querySelector('.ai-execution-process__summary')?.textContent).toBe('4 步 · 1 进行中');
+
+    for (const preset of EXECUTION_STEP_FX_PRESETS) {
+      await act(async () => {
+        useStore.setState({
+          appearance: { ...DEFAULT_APPEARANCE_SETTINGS, executionStepFx: preset },
+        });
+      });
+      await renderMessage({ text: sampleText, streaming: true });
+      const toggle = container.querySelector('.ai-execution-process__toggle');
+      expect(toggle?.getAttribute('data-ugs-exec-step-fx')).toBe(preset);
+      expect(toggle?.querySelector('.ai-execution-process__summary')?.textContent).toBe('4 步 · 1 进行中');
+      if (preset === 'off') {
+        expect(toggle?.querySelector('.ai-exec-fx__visual')).toBeNull();
+      } else {
+        expect(toggle?.querySelector('.ai-exec-fx__visual')?.getAttribute('aria-hidden')).toBe('true');
+      }
+      if (preset === 'odometer-dna') {
+        expect(toggle?.querySelectorAll('.ai-exec-dna-cell').length).toBe(4);
+      }
+      if (preset === 'holo-pill') {
+        expect(toggle?.querySelector('.ai-exec-holo-action')?.textContent).toContain('Bash');
+      }
+      if (preset === 'tape-ruler') {
+        expect(toggle?.querySelector('.ai-exec-tape-track')).not.toBeNull();
+      }
+      if (preset === 'spark-bars') {
+        expect(toggle?.querySelector('.ai-exec-spark-bars')?.textContent?.length).toBe(4);
+      }
+      if (preset === 'matrix-flip') {
+        expect(toggle?.querySelector('.ai-exec-matrix-num')?.textContent).toBe('4');
+      }
+    }
   });
 });

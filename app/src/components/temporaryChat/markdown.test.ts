@@ -97,6 +97,51 @@ E = mc^2
     expect(host.textContent).toContain('<img src=x onerror=alert(1)>');
   });
 
+  it('supports custom fenced renderers with closed state and safe #visual: linked chips', () => {
+    const calls: Array<{ lang: string; closed: boolean; code: string }> = [];
+    const host = document.createElement('div');
+    host.append(renderTemporaryChatMarkdown(
+      document,
+      [
+        '先看 [切到 Q0](#visual:state=Q0&tone=orange) 和普通 [链接](https://example.com) 及非法 [坏链](#visual:bad=<script>).',
+        '',
+        '```ugs-visual',
+        '{"type":"relay"}',
+        '```',
+        '',
+        '```ugs-visual',
+        '{"type":"probe"',
+      ].join('\n'),
+      renderMath,
+      (lang, code, closed) => {
+        calls.push({ lang, closed, code });
+        if (lang === 'ugs-visual' && closed) {
+          const box = document.createElement('div');
+          box.className = 'custom-visual';
+          box.textContent = code;
+          return box;
+        }
+        return null;
+      },
+    ));
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual({ lang: 'ugs-visual', closed: true, code: '{"type":"relay"}' });
+    expect(calls[1]).toEqual({ lang: 'ugs-visual', closed: false, code: '{"type":"probe"' });
+    expect(host.querySelector('.custom-visual')?.textContent).toBe('{"type":"relay"}');
+    expect(host.querySelector('pre code[data-language="ugs-visual"]')?.textContent).toBe('{"type":"probe"');
+    const chip = host.querySelector<HTMLButtonElement>('button.term-chip')!;
+    expect(chip).not.toBeNull();
+    expect(chip.classList.contains('is-orange')).toBe(true);
+    expect(chip.getAttribute('data-visual-link')).toBe('state=Q0&tone=orange');
+    expect(host.querySelectorAll('button.term-chip')).toHaveLength(1);
+    expect(host.querySelector('script')).toBeNull();
+    const ext = host.querySelector<HTMLAnchorElement>('a.link[data-url="https://example.com"]');
+    expect(ext?.textContent).toBe('链接');
+    expect(ext?.getAttribute('href')).toBeNull();
+    const bad = host.querySelectorAll('a.link');
+    expect(bad).toHaveLength(1);
+  });
+
   it('is injected as runnable code in the iframe document', () => {
     const source = temporaryChatDocument();
     const script = source.slice(source.indexOf('<script nonce'), source.lastIndexOf('</script>'));

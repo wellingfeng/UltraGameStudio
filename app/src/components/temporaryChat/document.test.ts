@@ -347,3 +347,133 @@ it('运行态持续展示工具进度并隐藏复制按钮，且增量更新时�
   expect(doc.querySelector('.turn-progress')).toBeNull();
   expect(doc.querySelectorAll('.turn')[1].querySelector('[aria-label="复制回答 2"]')).not.toBeNull();
 });
+
+it('输入推荐块冷启动隐藏、最多展示 3 条，点击填入输入框并在输入时收起', () => {
+  const { doc, publish } = mount();
+  const input = doc.querySelector('textarea')!;
+  const box = doc.querySelector<HTMLElement>('.prompt-suggestions')!;
+  const base = { models: [{ providerId: 'p', model: 'm', label: '模型' }], selected: 0, busy: false, status: '', error: '', storageError: '',
+    sessions: [], sessionId: 's1', turns: [] as unknown[] };
+
+  publish({ ...base, recommendations: [] });
+  expect(box.hidden).toBe(true);
+  expect(box.children).toHaveLength(0);
+
+  publish({ ...base, recommendations: ['推荐一', '推荐二', '推荐三', '推荐四'] });
+  expect(box.hidden).toBe(false);
+  const buttons = doc.querySelectorAll<HTMLButtonElement>('.prompt-suggestion');
+  expect(buttons).toHaveLength(3);
+  expect(buttons[0].textContent).toBe('推荐一');
+  expect(buttons[0].querySelector('svg')).not.toBeNull();
+  expect(box.previousElementSibling?.classList.contains('storage-error')).toBe(true);
+  expect(box.nextElementSibling?.classList.contains('composer')).toBe(true);
+
+  buttons[1].click();
+  expect(input.value).toBe('推荐二');
+  expect(input.selectionStart).toBe('推荐二'.length);
+  expect(box.hidden).toBe(true);
+
+  input.value = '';
+  input.dispatchEvent(new input.ownerDocument.defaultView!.Event('input'));
+  expect(box.hidden).toBe(false);
+  expect(doc.querySelectorAll('.prompt-suggestion')).toHaveLength(3);
+
+  input.value = '手打内容';
+  input.dispatchEvent(new input.ownerDocument.defaultView!.Event('input'));
+  expect(box.hidden).toBe(true);
+
+  publish({ ...base, sessionId: 's2', recommendations: ['另一条推荐'] });
+  expect(box.hidden).toBe(false);
+  expect(doc.querySelector('.prompt-suggestion-text')?.textContent).toBe('另一条推荐');
+});
+
+it('渲染 ugs-visual 交互图卡：支持流式骨架、状态保活、正文词条联动、置顶停靠、主题切换与展开', () => {
+  const { doc, post, publish } = mount();
+  const base = {
+    models: [{ providerId: 'p', model: 'm', label: '模型' }],
+    selected: 0,
+    busy: true,
+    status: '正在回复…',
+    error: '',
+    storageError: '',
+    sessions: [{ id: 's1', title: '图解', updatedAt: 1 }],
+    sessionId: 's1',
+    interactiveVisuals: true,
+    visualTheme: 'paper',
+  };
+  const visualJson = JSON.stringify({
+    type: 'relay',
+    id: 'demo',
+    kicker: 'DEMO / FLOW',
+    title: '共享表面演示',
+    defaultState: 'Q1',
+    states: [
+      { id: 'Q0', label: 'Q0', caption: '纯漫反射', stages: [{ head: '阶段一', inspect: 'Q0 第一步' }, { head: '阶段二', inspect: 'Q0 第二步' }] },
+      { id: 'Q1', label: 'Q1', caption: '合并路径', stages: [{ head: '阶段一', inspect: 'Q1 第一步' }, { head: '阶段二', inspect: 'Q1 第二步' }] },
+    ],
+  });
+
+  // 1) Streaming unclosed fence shows skeleton
+  publish({ ...base, turns: [{ user: '画个图', assistant: '结论。\n\n```ugs-visual\n{"type":"relay","title":"共享表面演示"', status: 'running' }] });
+  expect(doc.querySelector('.visual-card[data-visual-skeleton="true"]')).not.toBeNull();
+
+  // 2) Closed fence during streaming renders interactive card; clicking Q0 persists after status -> done
+  const fullReply = `结论。\n\n\`\`\`ugs-visual\n${visualJson}\n\`\`\`\n\n- 切到 [Q1 阶段二](#visual:state=Q1&stage=1)`;
+  publish({ ...base, turns: [{ user: '画个图', assistant: fullReply, status: 'running' }] });
+  const q0Btn = Array.from(doc.querySelectorAll<HTMLButtonElement>('.visual-card .vc-pill')).find((b) => b.textContent === 'Q0')!;
+  q0Btn.click();
+  expect(doc.querySelector('.visual-card .vc-caption')?.textContent).toBe('纯漫反射');
+
+  publish({ ...base, busy: false, status: '可以继续追问', turns: [{ user: '画个图', assistant: fullReply, status: 'done' }] });
+  expect(doc.querySelector('.visual-card .vc-caption')?.textContent).toBe('纯漫反射');
+
+  // 3) Linked prose chip switches state & stage
+  doc.querySelector<HTMLButtonElement>('button.term-chip')!.click();
+  expect(doc.querySelector('.visual-card .vc-caption')?.textContent).toBe('合并路径');
+  expect(doc.querySelector('.visual-card .vc-inspector')?.textContent).toContain('Q1 第二步');
+
+  // 4) Pin to top dock & sync pill switching
+  doc.querySelector<HTMLButtonElement>('[aria-label="置顶图卡"]')!.click();
+  const dock = doc.querySelector<HTMLElement>('.pinned-visual-dock')!;
+  expect(dock.hidden).toBe(false);
+  Array.from(dock.querySelectorAll<HTMLButtonElement>('.vc-pill')).find((b) => b.textContent === 'Q0')!.click();
+  expect(doc.querySelector('.visual-card .vc-caption')?.textContent).toBe('纯漫反射');
+  Array.from(dock.querySelectorAll<HTMLButtonElement>('button')).find((b) => b.textContent === '取消置顶')!.click();
+  expect(dock.hidden).toBe(true);
+
+  // 5) Theme switch & visual mode toggle post actions
+  Array.from(doc.querySelectorAll<HTMLButtonElement>('.visual-card .vc-icon-btn')).find((b) => b.textContent === '暗色')!.click();
+  expect(doc.documentElement.getAttribute('data-visual-theme')).toBe('dark');
+  expect(post).toHaveBeenCalledWith({ scope: 'ugs-temporary-chat', type: 'set-visual-theme', theme: 'dark' }, '*');
+
+  doc.querySelector<HTMLButtonElement>('#visual-toggle')!.click();
+  expect(post).toHaveBeenCalledWith({ scope: 'ugs-temporary-chat', type: 'set-interactive-visuals', enabled: false }, '*');
+
+  // 6) In-frame modal fallback when hostExpand is false
+  doc.querySelector<HTMLButtonElement>('[aria-label="横向展开图卡"]')!.click();
+  const modal = doc.querySelector<HTMLElement>('.visual-modal')!;
+  expect(modal.hidden).toBe(false);
+  expect(modal.querySelector('.visual-card.is-landscape')).not.toBeNull();
+  doc.querySelector<HTMLButtonElement>('.visual-modal-close')!.click();
+  expect(modal.hidden).toBe(true);
+});
+
+it('点击来源链接投递 open-url 并忽略非 http 链接', () => {
+  const { doc, post } = mount();
+  const main = doc.querySelector('main')!;
+  const ok = doc.createElement('a');
+  ok.className = 'link';
+  ok.setAttribute('data-url', 'https://github.com/octocat/Hello-World');
+  ok.textContent = 'GitHub';
+  main.append(ok);
+  const bad = doc.createElement('a');
+  bad.className = 'link';
+  bad.setAttribute('data-url', 'javascript:alert(1)');
+  main.append(bad);
+
+  post.mockClear();
+  bad.click();
+  expect(post).not.toHaveBeenCalled();
+  ok.click();
+  expect(post).toHaveBeenCalledWith({ scope: 'ugs-temporary-chat', type: 'open-url', url: 'https://github.com/octocat/Hello-World' }, '*');
+});

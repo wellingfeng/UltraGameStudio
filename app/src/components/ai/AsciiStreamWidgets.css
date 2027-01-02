@@ -1,0 +1,575 @@
+/* ==========================================================================
+   UGS ASCII Stream Widgets (P0 - P2)
+   Liquid Frontier, Solid Prose:
+   - Inline glyphs live in CSS ::after generated content -> 0 DOM text nodes,
+     0 textContent/clipboard copy pollution, 0 React frame re-renders!
+   - Zero animation on settled messages.
+   - Adapts seamlessly to all 14 UGS light/dark theme tokens.
+   ========================================================================== */
+
+.ai-ascii-caret,
+.ai-ascii-reasoning-wave,
+.ai-ascii-reasoning-rail,
+.ai-ascii-tool-glyph,
+.ai-ascii-tool-meter,
+.ai-ascii-oscilloscope,
+.ai-ascii-ttft,
+.ai-ascii-ttft-inline,
+.ai-ascii-phase-divider,
+.ai-ascii-frontier-cluster,
+.ai-ascii-frontier-tail,
+.ai-ascii-printhead,
+.ai-ascii-crystallizer__body {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* --- Keyframes (12fps stepped ASCII glyph cycles) ----------------------- */
+@keyframes ugs-caret-phosphor {
+  0%, 100% { content: '█'; opacity: 1; }
+  25% { content: '▓'; opacity: 0.92; }
+  45% { content: '▒'; opacity: 0.78; }
+  62% { content: '░'; opacity: 0.56; }
+  78% { content: '▒'; opacity: 0.82; }
+  90% { content: '▓'; opacity: 0.95; }
+}
+
+@keyframes ugs-caret-braille {
+  0% { content: '⠋'; }
+  10% { content: '⠙'; }
+  20% { content: '⠹'; }
+  30% { content: '⠸'; }
+  40% { content: '⠼'; }
+  50% { content: '⠴'; }
+  60% { content: '⠦'; }
+  70% { content: '⠧'; }
+  80% { content: '⠇'; }
+  90% { content: '⠏'; }
+}
+
+@keyframes ugs-caret-radar {
+  0%, 100% { content: '█▓▒'; }
+  18% { content: '▓▒░'; }
+  36% { content: '▒░·'; }
+  54% { content: '░· '; }
+  72% { content: '▒░·'; }
+  88% { content: '▓▒░'; }
+}
+
+@keyframes ugs-caret-blocks {
+  0%, 100% { content: '▁'; }
+  12% { content: '▂'; }
+  24% { content: '▄'; }
+  36% { content: '▆'; }
+  50% { content: '█'; }
+  64% { content: '▇'; }
+  76% { content: '▅'; }
+  88% { content: '▃'; }
+}
+
+@keyframes ugs-frontier-telemetry {
+  0%, 100% { content: '░▒'; opacity: 0.78; }
+  20% { content: '▒▓'; opacity: 0.95; }
+  40% { content: '▓▒'; opacity: 0.86; }
+  60% { content: '▒░'; opacity: 0.72; }
+  80% { content: '░·'; opacity: 0.58; }
+}
+
+@keyframes ugs-frontier-cyber {
+  0%, 100% { content: '░▒▓'; opacity: 0.88; }
+  25% { content: '▒▓█'; opacity: 1; }
+  50% { content: '▓█▓'; opacity: 0.94; }
+  75% { content: '▒▓▒'; opacity: 0.82; }
+}
+
+@keyframes ugs-reasoning-wave {
+  0% { content: '⡇⣇⣧⣷⣿⣾⣼⣸'; }
+  12.5% { content: '⣇⣧⣷⣿⣾⣼⣸⡇'; }
+  25% { content: '⣧⣷⣿⣾⣼⣸⡇⣇'; }
+  37.5% { content: '⣷⣿⣾⣼⣸⡇⣇⣧'; }
+  50% { content: '⣿⣾⣼⣸⡇⣇⣧⣷'; }
+  62.5% { content: '⣾⣼⣸⡇⣇⣧⣷⣿'; }
+  75% { content: '⣼⣸⡇⣇⣧⣷⣿⣾'; }
+  87.5% { content: '⣸⡇⣇⣧⣷⣿⣾⣼'; }
+}
+
+@keyframes ugs-reasoning-rail {
+  0% { content: '⡇\A⣇\A⣧'; }
+  25% { content: '⣧\A⣷\A⣿'; }
+  50% { content: '⣿\A⣾\A⣼'; }
+  75% { content: '⣼\A⣸\A⡇'; }
+}
+
+@keyframes ugs-tool-radar {
+  0% { content: '◐'; }
+  25% { content: '◓'; }
+  50% { content: '◑'; }
+  75% { content: '◒'; }
+}
+
+@keyframes ugs-tool-bars {
+  0% { content: '▁'; }
+  16% { content: '▃'; }
+  32% { content: '▅'; }
+  50% { content: '▇'; }
+  66% { content: '▆'; }
+  82% { content: '▄'; }
+}
+
+@keyframes ugs-tool-pulse {
+  0%, 100% { content: '░'; }
+  25% { content: '▒'; }
+  50% { content: '▓'; }
+  75% { content: '█'; }
+}
+
+@keyframes ugs-meter-scan {
+  0% { content: '·:░▒▓▒░:·'; }
+  20% { content: ':░▒▓█▓▒░:'; }
+  40% { content: '░▒▓█▒░:··'; }
+  60% { content: '·::░▒▓▒░·'; }
+  80% { content: '··:░▒▓█▓▒'; }
+}
+
+@keyframes ugs-meter-wave {
+  0% { content: '▁▃▆█▅▂▄'; }
+  20% { content: '▂▅█▆▃▁▅'; }
+  40% { content: '▄▇▆▃▁▃▆'; }
+  60% { content: '▆▅▂▁▄▇▅'; }
+  80% { content: '▃▁▃▆█▅▂'; }
+}
+
+@keyframes ugs-meter-orbit {
+  0% { content: '◇─◈─◇'; }
+  25% { content: '◈──◇─'; }
+  50% { content: '─◇─◈─'; }
+  75% { content: '─◈──◇'; }
+}
+
+@keyframes ugs-phase-beam {
+  0% { transform: translateX(-110%); opacity: 0.95; }
+  70% { opacity: 0.9; }
+  100% { transform: translateX(250%); opacity: 0; }
+}
+
+@keyframes ugs-phase-settle {
+  0%, 60% { opacity: 1; }
+  100% { opacity: 0.28; }
+}
+
+/* --- P0: 4-style ASCII Caret -------------------------------------------- */
+.ai-caret.ai-ascii-caret {
+  display: inline-block;
+  width: auto;
+  height: auto;
+  background: transparent;
+  animation: none;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 0.92em;
+  line-height: 1;
+  font-weight: 700;
+  color: var(--stream-caret, var(--ugs-color-accent));
+  vertical-align: baseline;
+  margin-left: 2px;
+  text-shadow: 0 0 8px color-mix(in oklab, var(--stream-caret, var(--ugs-color-accent)) 55%, transparent);
+}
+
+.ai-caret.ai-ascii-caret[data-ugs-ascii-caret='phosphor']::after {
+  content: '█';
+  animation: ugs-caret-phosphor 0.68s steps(1) infinite;
+}
+
+.ai-caret.ai-ascii-caret[data-ugs-ascii-caret='braille']::after {
+  content: '⠋';
+  animation: ugs-caret-braille 0.8s steps(1) infinite;
+}
+
+.ai-caret.ai-ascii-caret[data-ugs-ascii-caret='radar']::after {
+  content: '█▓▒';
+  animation: ugs-caret-radar 0.6s steps(1) infinite;
+}
+
+.ai-caret.ai-ascii-caret[data-ugs-ascii-caret='blocks']::after {
+  content: '▆';
+  animation: ugs-caret-blocks 0.72s steps(1) infinite;
+}
+
+.ai-caret.ai-ascii-caret--cyber {
+  text-shadow:
+    0 0 10px color-mix(in oklab, var(--stream-caret, var(--ugs-color-accent)) 85%, transparent),
+    0 0 2px var(--ugs-color-accent-2);
+}
+
+/* Deduplicate fallback trailing caret when inline frontier caret or crystallizer is active */
+.ai-answer-sep:has(.ai-ascii-caret--inline, .ai-ascii-crystallizer) > .ai-caret--trailing {
+  display: none;
+}
+
+/* --- P0: Reasoning Wave & Left Breathing Rail --------------------------- */
+.ai-ascii-reasoning-wave {
+  margin-left: auto;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--ugs-color-accent-2, var(--stream-reasoning-accent));
+  opacity: 0.9;
+  flex-shrink: 0;
+}
+
+.ai-ascii-reasoning-wave::after {
+  content: '⡇⣇⣧⣷⣿⣾⣼⣸';
+  animation: ugs-reasoning-wave 0.72s steps(1) infinite;
+}
+
+.ai-reasoning__content-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.ai-ascii-reasoning-rail {
+  flex-shrink: 0;
+  width: 12px;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10.5px;
+  line-height: 1.35;
+  white-space: pre;
+  text-align: center;
+  color: var(--ugs-color-accent-2, var(--stream-reasoning-accent));
+  opacity: 0.65;
+  padding-top: 2px;
+}
+
+.ai-ascii-reasoning-rail::after {
+  content: '⡇\A⣇\A⣧';
+  animation: ugs-reasoning-rail 0.64s steps(1) infinite;
+}
+
+/* --- P0: Tool Semantic Glyph & Telemetry Meter -------------------------- */
+.ai-ascii-tool-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11px;
+  line-height: 1;
+  font-weight: 700;
+  color: var(--ugs-status-running, var(--ugs-color-accent));
+  flex-shrink: 0;
+}
+
+.ai-ascii-tool-glyph[data-ugs-tool-ascii-glyph='radar']::after {
+  content: '◐';
+  animation: ugs-tool-radar 0.48s steps(1) infinite;
+}
+
+.ai-ascii-tool-glyph[data-ugs-tool-ascii-glyph='bars']::after {
+  content: '▅';
+  animation: ugs-tool-bars 0.56s steps(1) infinite;
+}
+
+.ai-ascii-tool-glyph[data-ugs-tool-ascii-glyph='braille']::after {
+  content: '⠋';
+  animation: ugs-caret-braille 0.75s steps(1) infinite;
+}
+
+.ai-ascii-tool-glyph[data-ugs-tool-ascii-glyph='pulse']::after {
+  content: '▓';
+  animation: ugs-tool-pulse 0.56s steps(1) infinite;
+}
+
+.ai-ascii-tool-meter {
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--ugs-color-accent-2, var(--ugs-status-running));
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+.ai-ascii-tool-meter[data-ugs-tool-ascii-meter='scan']::after {
+  content: '·:░▒▓▒░:·';
+  animation: ugs-meter-scan 0.55s steps(1) infinite;
+}
+
+.ai-ascii-tool-meter[data-ugs-tool-ascii-meter='wave']::after {
+  content: '▁▃▆█▅▂▄';
+  animation: ugs-meter-wave 0.52s steps(1) infinite;
+}
+
+.ai-ascii-tool-meter[data-ugs-tool-ascii-meter='orbit']::after {
+  content: '◇─◈─◇';
+  animation: ugs-meter-orbit 0.6s steps(1) infinite;
+}
+
+/* --- P0: ChatTaskProgress Oscilloscope ---------------------------------- */
+.ai-ascii-oscilloscope {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ai-ascii-oscilloscope__canvas {
+  display: block;
+  width: 72px;
+  height: 16px;
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--ugs-color-bg) 68%, transparent);
+  border: 1px solid color-mix(in oklab, var(--ugs-color-border-soft) 80%, transparent);
+}
+
+.ai-ascii-oscilloscope__glyph {
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11.5px;
+  line-height: 1;
+  font-weight: 700;
+  color: var(--ugs-color-accent-2, var(--ugs-status-running));
+}
+
+.ai-ascii-oscilloscope__glyph::after {
+  content: '⠋';
+  animation: ugs-caret-braille 0.78s steps(1) infinite;
+}
+
+/* --- P1: TTFT Signal Lock Banner ---------------------------------------- */
+.ai-ascii-ttft {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 5px 11px 5px 7px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in oklab, var(--ugs-color-accent) 32%, var(--ugs-color-border-soft));
+  background: color-mix(in oklab, var(--ugs-color-panel) 88%, var(--ugs-color-bg));
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--ugs-color-text-muted);
+}
+
+.ai-ascii-ttft--cyber {
+  box-shadow: 0 0 18px color-mix(in oklab, var(--ugs-color-accent) 18%, transparent);
+}
+
+.ai-ascii-ttft__canvas {
+  display: block;
+  width: 108px;
+  height: 22px;
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--ugs-color-bg) 75%, transparent);
+  flex-shrink: 0;
+}
+
+.ai-ascii-ttft__glyph {
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-weight: 700;
+  color: var(--ugs-color-accent-2, var(--ugs-color-accent));
+  flex-shrink: 0;
+}
+
+.ai-ascii-ttft__glyph::after {
+  content: '⠋';
+  animation: ugs-caret-braille 0.78s steps(1) infinite;
+}
+
+.ai-ascii-ttft__label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ai-ascii-ttft-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* --- P1: Phase Scan-Lock Hairline (compact, left-aligned, text-free) ---- */
+.ai-ascii-phase-divider {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 4px;
+  max-width: 240px;
+  margin: -2px 0 0;
+  animation: ugs-phase-settle 0.9s ease forwards;
+}
+
+.ai-ascii-phase-divider--cyber {
+  max-width: 300px;
+}
+
+.ai-ascii-phase-divider__dot {
+  width: 3px;
+  height: 3px;
+  flex-shrink: 0;
+  background: var(--ugs-color-accent-2, var(--ugs-color-accent));
+  box-shadow: 0 0 6px color-mix(in oklab, var(--ugs-color-accent-2, var(--ugs-color-accent)) 65%, transparent);
+}
+
+.ai-ascii-phase-divider__track {
+  position: relative;
+  flex: 1;
+  height: 1px;
+  overflow: hidden;
+  background: linear-gradient(
+    90deg,
+    color-mix(in oklab, var(--ugs-color-accent-2, var(--ugs-color-accent)) 62%, transparent) 0%,
+    color-mix(in oklab, var(--ugs-color-accent) 26%, transparent) 48%,
+    transparent 100%
+  );
+}
+
+.ai-ascii-phase-divider__beam {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 42%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--ugs-color-accent-2, var(--ugs-color-accent)) 55%,
+    transparent
+  );
+  animation: ugs-phase-beam 0.68s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* --- P1: Token Liquid Frontier Tail ------------------------------------- */
+.ai-ascii-frontier-cluster {
+  display: inline;
+  white-space: nowrap;
+}
+
+.ai-ascii-frontier-tail {
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 0.88em;
+  letter-spacing: 0.02em;
+  margin-left: 2px;
+  color: var(--ugs-color-accent-2, var(--ugs-color-accent));
+}
+
+.ai-ascii-frontier-tail::after {
+  content: '░▒';
+  animation: ugs-frontier-telemetry 0.42s steps(1) infinite;
+}
+
+.ai-ascii-frontier-tail--cyber::after {
+  content: '░▒▓';
+  animation: ugs-frontier-cyber 0.36s steps(1) infinite;
+}
+
+/* --- P2: Code Block Streaming Printhead --------------------------------- */
+.ai-ascii-printhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 10px;
+  border-top: 1px solid color-mix(in oklab, var(--ugs-color-accent) 28%, var(--code-border));
+  background: color-mix(in oklab, var(--ugs-color-accent) 7%, var(--code-header-bg));
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--ugs-color-text-muted);
+}
+
+.ai-ascii-printhead__wave {
+  color: var(--ugs-color-accent-2, var(--ugs-color-accent));
+}
+
+.ai-ascii-printhead__wave::after {
+  content: '·:░▒▓▒░:·';
+  animation: ugs-meter-scan 0.55s steps(1) infinite;
+}
+
+.ai-ascii-printhead__right {
+  color: var(--ugs-color-text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- P2: Complex Block ASCII Wireframe Placeholder ---------------------- */
+.ai-ascii-crystallizer__body {
+  position: relative;
+  height: 124px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: radial-gradient(
+    ellipse 80% 70% at 50% 50%,
+    color-mix(in oklab, var(--ugs-color-accent) 9%, var(--code-bg)),
+    var(--code-bg)
+  );
+}
+
+.ai-ascii-crystallizer.is-compact .ai-ascii-crystallizer__body {
+  height: 84px;
+}
+
+.ai-ascii-crystallizer__canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.ai-ascii-crystallizer__static {
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11.5px;
+  color: var(--ugs-color-text-faint);
+}
+
+.ai-ascii-crystallizer__badge {
+  position: absolute;
+  bottom: 8px;
+  right: 10px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in oklab, var(--ugs-color-accent) 32%, var(--code-border));
+  background: color-mix(in oklab, var(--code-bg) 82%, transparent);
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--ugs-color-accent-2, var(--ugs-color-accent));
+  backdrop-filter: blur(4px);
+}
+
+/* Cyber mode subtle boost */
+.ai-ascii-cyber {
+  text-shadow: 0 0 8px color-mix(in oklab, var(--ugs-color-accent-2, var(--ugs-color-accent)) 55%, transparent);
+}
+
+/* --- Streaming Text Particle & Pixel Reveal Overlay --------------------- */
+.ai-stream-markdown {
+  position: relative;
+}
+
+.ai-stream-text-fx-canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-caret.ai-ascii-caret::after,
+  .ai-ascii-reasoning-wave::after,
+  .ai-ascii-reasoning-rail::after,
+  .ai-ascii-tool-glyph::after,
+  .ai-ascii-tool-meter::after,
+  .ai-ascii-oscilloscope__glyph::after,
+  .ai-ascii-ttft__glyph::after,
+  .ai-ascii-phase-divider,
+  .ai-ascii-phase-divider__beam,
+  .ai-ascii-frontier-tail::after,
+  .ai-ascii-printhead__wave::after {
+    animation: none;
+  }
+
+  .ai-stream-text-fx-canvas {
+    display: none;
+  }
+}

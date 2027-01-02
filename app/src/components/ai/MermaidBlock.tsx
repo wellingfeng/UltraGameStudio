@@ -15,6 +15,8 @@ import RawCodeBlock from './RawCodeBlock';
 import { useStore } from '@/store/useStore';
 import { t } from '@/lib/i18n';
 import { sanitizeMermaid } from './lib/sanitizeMermaid';
+import { AsciiBlockCrystallizer } from './AsciiStreamWidgets';
+import { useStreamAsciiConfig } from './lib/asciiStream';
 
 type MermaidRenderResult = {
   svg: string;
@@ -33,6 +35,7 @@ let mermaidReady = false;
 export default function MermaidBlock({ code }: { code: string }) {
   const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const locale = useStore((s) => s.locale);
+  const asciiCfg = useStreamAsciiConfig();
   const [svg, setSvg] = useState('');
   const [error, setError] = useState('');
   const [expanded, setExpanded] = useState(false);
@@ -112,15 +115,24 @@ export default function MermaidBlock({ code }: { code: string }) {
             <CopyButton value={code} label={t(locale, 'chat.copy')} className="px-1 py-0.5" />
           </div>
         </div>
-        <div
-          className="ai-mermaid__body overflow-auto p-3"
-          aria-label={t(locale, 'mermaid.diagram')}
-          dangerouslySetInnerHTML={
-            svg
-              ? { __html: svg }
-              : { __html: `<span class="ai-mermaid__status">${t(locale, 'mermaid.rendering')}</span>` }
-          }
-        />
+        {svg ? (
+          <div
+            className="ai-mermaid__body overflow-auto p-3"
+            aria-label={t(locale, 'mermaid.diagram')}
+            dangerouslySetInnerHTML={{ __html: svg }}
+          />
+        ) : asciiCfg.richEnabled ? (
+          <div className="p-2" aria-label={t(locale, 'mermaid.diagram')}>
+            <AsciiBlockCrystallizer kind="mermaid" code={code} locale={locale} compact />
+          </div>
+        ) : (
+          <div
+            className="ai-mermaid__body overflow-auto p-3"
+            aria-label={t(locale, 'mermaid.diagram')}
+          >
+            <span className="ai-mermaid__status">{t(locale, 'mermaid.rendering')}</span>
+          </div>
+        )}
       </div>
       {expanded && svg && (
         <MermaidOverlay svg={svg} locale={locale} onClose={() => setExpanded(false)} />

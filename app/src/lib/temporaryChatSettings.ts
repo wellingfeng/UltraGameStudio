@@ -11,10 +11,13 @@ import {
 } from './thinkingLevels';
 
 export type TemporaryChatModelSelection = { providerId: string; model: string };
+export type TemporaryChatVisualTheme = 'paper' | 'dark';
 export type TemporaryChatSettings = {
   defaultModel: TemporaryChatModelSelection | null;
   thinkingLevel?: string;
   replyPreferences: string;
+  interactiveVisuals?: boolean;
+  visualTheme?: TemporaryChatVisualTheme;
 };
 export type ChatModel = TemporaryChatModelSelection & {
   label: string;
@@ -35,10 +38,18 @@ const REL_PATH = 'settings/temporaryChat.v1.json';
 const STORAGE_KEY = 'ultragamestudio.temporaryChat.v1';
 const DEFAULT_REPLY_PREFERENCES = [
   '假设我是初学者。用通俗、自然的语言回答，术语第一次出现时简单解释，避免网络黑话。',
-  '讲清背景、原因和结果。解释步骤、调用关系或因果链时，优先用简短的文字流程图，例如「用户操作 → 系统处理 → 返回结果」。',
+  '讲清背景、原因和结果。解释步骤、管线、参数阈值、档位对比或数据结构时，优先配合交互式图解（ugs-visual）直观说明。',
   '先解释思路，只有我明确要求或确实需要时，才给最少量的代码。',
 ].join('\n');
 export const TEMPORARY_CHAT_SETTINGS_CHANGED = 'ugs:temporary-chat-settings-changed';
+
+export function isTemporaryChatVisualsEnabled(settings: Pick<TemporaryChatSettings, 'interactiveVisuals'>): boolean {
+  return settings.interactiveVisuals !== false;
+}
+
+export function temporaryChatVisualTheme(settings: Pick<TemporaryChatSettings, 'visualTheme'>): TemporaryChatVisualTheme {
+  return settings.visualTheme === 'dark' ? 'dark' : 'paper';
+}
 
 /**
  * 将后端返回的可执行模型列表与普通会话的统一渠道目录对齐，
@@ -105,7 +116,10 @@ export function loadTemporaryChatSettings(): TemporaryChatSettings {
       ? { providerId: selection.providerId, model: selection.model } : null;
     const thinkingLevel = typeof settings?.thinkingLevel === 'string' ? settings.thinkingLevel : undefined;
     const replyPreferences = typeof settings?.replyPreferences === 'string' ? settings.replyPreferences : defaults.replyPreferences;
-    return { defaultModel, thinkingLevel, replyPreferences };
+    const result: TemporaryChatSettings = { defaultModel, thinkingLevel, replyPreferences };
+    if (typeof settings?.interactiveVisuals === 'boolean') result.interactiveVisuals = settings.interactiveVisuals;
+    if (settings?.visualTheme === 'paper' || settings?.visualTheme === 'dark') result.visualTheme = settings.visualTheme;
+    return result;
   } catch {
     return defaults;
   }

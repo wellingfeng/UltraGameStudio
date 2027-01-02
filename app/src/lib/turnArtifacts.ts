@@ -11,7 +11,7 @@ export interface TurnArtifact {
 }
 
 const parser = unified().use(remarkParse);
-const DELIVERABLE = /\.(?:docx?|pdf|rtf|odt|xlsx?|pptx?|html?|md|markdown|txt|csv|tsv|json|png|jpe?g|webp|gif|svg|apng|jfif|avif|bmp|ico|mp4|webm|mov|m4v|mp3|wav|ogg|flac|aac|m4a|zip|glb|gltf|obj|stl|fbx|bvh|asf|amc|ply|usdz|blend)$/i;
+const DELIVERABLE = /\.(?:docx?|pdf|rtf|odt|xlsx?|xlsm|xltx|xltm|xlt|xlsb|ods|et|pptx?|html?|md|markdown|txt|csv|tsv|tab|json|png|jpe?g|webp|gif|svg|apng|jfif|avif|bmp|ico|mp4|webm|mov|m4v|mp3|wav|ogg|flac|aac|m4a|zip|glb|gltf|obj|stl|fbx|bvh|asf|amc|ply|usdz|blend)$/i;
 interface MarkdownNode {
   type: string;
   value?: string;

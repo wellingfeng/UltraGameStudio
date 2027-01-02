@@ -10,6 +10,7 @@ import {
 } from 'react';
 import {
   AlarmClock,
+  Bot as BotGlyph,
   Check,
   ChevronDown,
   ChevronRight,
@@ -60,6 +61,7 @@ import {
   uniqueWorkspaceHistory,
   workspacePathKey,
 } from '@/lib/workspaceHistory';
+import { beginPointerSplitDrag } from '@/lib/splitDrag';
 import { historyStore } from '@/store/history/store';
 import { searchSessionIdsIndexed } from '@/lib/sessionIndex';
 import type { SessionReader } from '@/lib/sessionSearch';
@@ -114,6 +116,12 @@ import ScheduledTaskDialog from './ScheduledTaskDialog';
 import { useMainSurface } from '@/components/MainSurface';
 import { scheduleText, scheduledTaskCountText } from '@/lib/scheduledTaskI18n';
 import { collectScheduledSessions } from '@/lib/scheduledTaskSessions';
+import {
+  getBotsSnapshot,
+  needsYouCount,
+  selectBot,
+  subscribeBots,
+} from '@/lib/bots/store';
 
 /**
  * CONTRACT: default export, no props. Left session rail.
@@ -592,6 +600,8 @@ export default function Sidebar({
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const { surface, setSurface } = useMainSurface();
+  const botsSnapshot = useSyncExternalStore(subscribeBots, getBotsSnapshot);
+  const totalNeedsYou = botsSnapshot.bots.reduce((count, bot) => count + needsYouCount(bot), 0);
   const [projectSettingsWorkspace, setProjectSettingsWorkspace] =
     useState<WorkspaceSummary | null>(null);
   const [projectScanCache, setProjectScanCache] = useState<
@@ -1815,7 +1825,20 @@ export default function Sidebar({
             ) : (
               <button
                 type="button"
+                data-session-id={session.id}
                 aria-current={active ? 'true' : undefined}
+                onPointerDown={(event) => {
+                  beginPointerSplitDrag(
+                    event,
+                    {
+                      kind: 'session',
+                      sessionId: session.id,
+                      workspaceId: workspaceId ?? undefined,
+                      title: session.title,
+                    },
+                    { label: session.title },
+                  );
+                }}
                 onClick={() => {
                   setSurface('chat');
                   selectSession(session.id, workspaceId ?? undefined);
@@ -2092,6 +2115,15 @@ export default function Sidebar({
           <MessageCircle size={16} className="shrink-0 text-fg-faint transition-colors group-hover:text-fg-dim" />
           <span>消息平台</span>
         </button>
+        <button type="button" onClick={() => setSurface('bots')} aria-current={surface === 'bots' ? 'page' : undefined} className={`${sidebarPrimaryButtonClassName} ${surface === 'bots' ? 'bg-panel-2 text-fg' : ''}`}>
+          <BotGlyph size={16} className="shrink-0 text-fg-faint transition-colors group-hover:text-fg-dim" />
+          <span className="min-w-0 flex-1 truncate">Bots</span>
+          {botsSnapshot.enabled && totalNeedsYou > 0 && (
+            <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-medium text-white" aria-label={`${totalNeedsYou} 项需要你`}>
+              {totalNeedsYou}
+            </span>
+          )}
+        </button>
         <button type="button" onClick={() => setSurface('scheduled-tasks')} aria-current={surface === 'scheduled-tasks' ? 'page' : undefined} className={`${sidebarPrimaryButtonClassName} ${surface === 'scheduled-tasks' ? 'bg-panel-2 text-fg' : ''}`}>
           <AlarmClock size={16} className="shrink-0 text-fg-faint transition-colors group-hover:text-fg-dim" aria-hidden="true" />
           <span className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-0.5">
@@ -2119,6 +2151,53 @@ export default function Sidebar({
           </button>
         )}
       </nav>
+
+      {/* Bots quick list */}
+      {botsSnapshot.enabled && botsSnapshot.bots.length > 0 && (
+        <div className="mb-1 px-2">
+          <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-fg-faint">
+            <button type="button" className="hover:text-fg-dim" onClick={() => setSurface('bots')}>
+              Bots · {botsSnapshot.bots.length}
+            </button>
+            <button
+              type="button"
+              className="rounded p-0.5 hover:bg-panel-2 hover:text-fg-dim"
+              onClick={() => setSurface('bots')}
+              aria-label="打开 Bots"
+              title="打开 Bots"
+            >
+              <Plus size={12} />
+            </button>
+          </div>
+          <div className="max-h-[152px] space-y-0.5 overflow-y-auto">
+            {[...botsSnapshot.bots]
+              .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.createdAt - a.createdAt)
+              .slice(0, 6)
+              .map((bot) => {
+                const count = needsYouCount(bot);
+                return (
+                  <button
+                    key={bot.id}
+                    type="button"
+                    onClick={() => {
+                      selectBot(bot.id);
+                      setSurface('bots');
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-fg-dim hover:bg-panel-2/50 hover:text-fg"
+                  >
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-panel-2 text-[9px] font-semibold text-fg-dim">
+                      {bot.mascot || bot.name.slice(0, 2)}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">{bot.name}</span>
+                    {count > 0 && (
+                      <span className="rounded-full bg-accent px-1.5 text-[10px] font-medium text-white">{count}</span>
+                    )}
+                  </button>
+                );
+              })}
+          </div>
+        </div>
+      )}
 
       {/* Session history */}
       <div className="flex min-h-0 flex-1 flex-col px-2 pb-3">

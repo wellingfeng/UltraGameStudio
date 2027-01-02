@@ -4,6 +4,7 @@ import AIDock from '@/panels/AIDock';
 import MessagePlatformsPanel from '@/panels/MessagePlatformsPanel';
 import ScheduledTasksPanel from '@/panels/ScheduledTasksPanel';
 import ArtifactsPanel from '@/panels/DownloadsModal';
+import BotsPanel from '@/panels/BotsPanel';
 import { useStore } from '@/store/useStore';
 import { useFilePreviewTabs } from '@/store/filePreviewTabs';
 import { sessionSource } from '@/components/temporaryChat/context';
@@ -101,5 +102,6 @@ export default function WorkspaceMainSurface() {
     {surface === 'message-platforms' && <MessagePlatformsPanel onClose={returnToChat} />}
     {surface === 'scheduled-tasks' && <ScheduledTasksPanel locale={locale} onClose={returnToChat} />}
     {surface === 'artifacts' && assetCenterEnabled && <ArtifactsPanel locale={locale} onClose={returnToChat} />}
+    {surface === 'bots' && <BotsPanel onClose={returnToChat} />}
   </>;
 }

@@ -19,6 +19,8 @@ export function normalizePreviewPath(path: string): string {
 export interface BrowserPreviewTab {
   id: string;
   expanded: boolean;
+  /** Hosted as a split pane surface instead of a classic side/bottom browser panel. */
+  embedded?: boolean;
   url?: string;
   title?: string;
   file?: FileRef;
@@ -56,6 +58,7 @@ interface FilePreviewTabsState extends FilePreviewTabsSnapshot {
   open: (tab: Omit<FilePreviewTab, 'id'>) => void;
   openBrowser: () => void;
   openAgentBrowser: (id: string, url: string, expanded?: boolean) => void;
+  ensureEmbeddedBrowser: (id: string, url?: string) => void;
   reattachBrowser: (tab: { url?: string; title?: string; file?: FileRef }) => void;
   openBrowserFiles: (id: string, paths: string[], newTabIfOccupied?: boolean) => void;
   setBrowserLocation: (id: string, url: string, clearFile?: boolean) => void;
@@ -84,7 +87,7 @@ export function previewTabStripIds(state: Pick<FilePreviewTabsSnapshot, 'tabs' |
 }): string[] {
   const visible = new Set([
     ...state.tabs.map((tab) => tab.id),
-    ...state.browserTabs.filter((tab) => tab.expanded).map((tab) => tab.id),
+    ...state.browserTabs.filter((tab) => tab.expanded && !tab.embedded).map((tab) => tab.id),
   ]);
   return syncPreviewTabOrder(state.tabs, state.browserTabs, state.tabOrder).filter((id) => visible.has(id));
 }
@@ -158,7 +161,7 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
     const id = newBrowserId();
     return {
       ...withTabOrder(state, {
-        browserTabs: [...state.browserTabs.map((tab) => tab.expanded ? tab : { ...tab, expanded: true }),
+        browserTabs: [...state.browserTabs.map((tab) => tab.expanded || tab.embedded ? tab : { ...tab, expanded: true }),
           { id, expanded: true }],
       }),
       activeId: id,
@@ -169,10 +172,10 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
     const nextTabs = exists
       ? state.browserTabs.map((tab) => {
         if (tab.id === id) return { ...tab, expanded, url, title: '', file: undefined };
-        return !expanded && !tab.expanded ? { ...tab, expanded: true } : tab;
+        return !expanded && !tab.expanded && !tab.embedded ? { ...tab, expanded: true } : tab;
       })
       : [
-        ...state.browserTabs.map((tab) => (!expanded && !tab.expanded ? { ...tab, expanded: true } : tab)),
+        ...state.browserTabs.map((tab) => (!expanded && !tab.expanded && !tab.embedded ? { ...tab, expanded: true } : tab)),
         { id, expanded, url },
       ];
     const activeExpandedBrowser = nextTabs.some((tab) => tab.expanded && tab.id === state.activeId);
@@ -181,12 +184,27 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
       activeId: expanded ? id : activeExpandedBrowser ? null : state.activeId,
     };
   }),
+  ensureEmbeddedBrowser: (id, url) => set((state) => {
+    const existing = state.browserTabs.find((tab) => tab.id === id);
+    if (existing) {
+      if (!existing.embedded) return state;
+      if (url && !existing.url && !existing.file) {
+        return { browserTabs: state.browserTabs.map((tab) => tab.id === id ? { ...tab, url } : tab) };
+      }
+      return state;
+    }
+    return {
+      ...withTabOrder(state, {
+        browserTabs: [...state.browserTabs, { id, expanded: false, embedded: true, url: url || undefined }],
+      }),
+    };
+  }),
   reattachBrowser: (tab) => set((state) => {
     const id = newBrowserId();
     return {
       ...withTabOrder(state, {
         browserTabs: [
-          ...state.browserTabs.map((item) => item.expanded ? item : { ...item, expanded: true }),
+          ...state.browserTabs.map((item) => item.expanded || item.embedded ? item : { ...item, expanded: true }),
           { id, expanded: true, url: tab.url, title: tab.title, file: tab.file },
         ],
       }),
@@ -200,6 +218,14 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
       return basename ? [{ path, basename }] : [];
     });
     if (!target || files.length === 0) return state;
+    if (target.embedded) {
+      // An embedded split browser owns exactly one surface tab; drop/pick a file
+      // replaces its current preview instead of creating orphan tabs.
+      return {
+        browserTabs: state.browserTabs.map((tab) => tab.id === id
+          ? { ...tab, file: files[0], url: undefined, title: undefined } : tab),
+      };
+    }
 
     const reuse = !newTabIfOccupied || (!target.url && !target.file);
     const added = files.slice(reuse ? 1 : 0).map((file) => ({ id: newBrowserId(), expanded: true, file }));
@@ -207,7 +233,7 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
       ...withTabOrder(state, {
         browserTabs: [...state.browserTabs.map((tab) => {
           if (reuse && tab.id === id) tab = { ...tab, file: files[0], url: undefined, title: undefined };
-          return added.length > 0 && !tab.expanded ? { ...tab, expanded: true } : tab;
+          return added.length > 0 && !tab.expanded && !tab.embedded ? { ...tab, expanded: true } : tab;
         }), ...added],
       }),
       activeId: added.at(-1)?.id ?? (target.expanded ? id : state.activeId),
@@ -228,7 +254,7 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
   closeBrowser: (id) => set((state) => {
     if (!state.browserTabs.some((item) => item.id === id)) return state;
     const browserTabs = state.browserTabs.filter((item) => item.id !== id);
-    const next = [...browserTabs].reverse().find((item) => item.expanded);
+    const next = [...browserTabs].reverse().find((item) => item.expanded && !item.embedded);
     return {
       ...withTabOrder(state, { browserTabs }),
       chatOpen: state.chatOpen && Boolean(state.tabs.length || next),
@@ -236,11 +262,12 @@ export const useFilePreviewTabs = create<FilePreviewTabsState>((set) => ({
     };
   }),
   setBrowserExpanded: (id, expanded) => set((state) => {
-    if (!state.browserTabs.some((item) => item.id === id)) return state;
+    const target = state.browserTabs.find((item) => item.id === id);
+    if (!target || target.embedded) return state;
     return {
       ...withTabOrder(state, {
         browserTabs: state.browserTabs.map((tab) => tab.id === id ? { ...tab, expanded }
-          : !expanded && !tab.expanded ? { ...tab, expanded: true } : tab),
+          : !expanded && !tab.expanded && !tab.embedded ? { ...tab, expanded: true } : tab),
       }),
       activeId: expanded ? id : state.activeId === id ? null : state.activeId,
     };

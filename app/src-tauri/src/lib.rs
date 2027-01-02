@@ -38,6 +38,7 @@ mod native_notifications;
 mod performance;
 mod presentation_preview;
 mod preview_file_index;
+mod spreadsheet_preview;
 mod preview_window;
 mod project_run;
 mod memory_transactions;
@@ -1124,6 +1125,12 @@ struct LocalFilePreview {
 struct OfficePreviewPage {
     index: u32,
     html: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_rows: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shown_rows: Option<u32>,
 }
 
 #[derive(serde::Serialize)]
@@ -1133,6 +1140,8 @@ struct OfficePreview {
     page_count: u32,
     pages: Vec<OfficePreviewPage>,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_titles: Option<Vec<String>>,
 }
 
 /// Downscaled raster returned by `read_image_thumbnail`. Chat chips render many
@@ -1149,7 +1158,6 @@ struct ImageThumbnail {
 
 const OFFICE_PREVIEW_DEFAULT_PAGES: usize = 5;
 const OFFICE_PREVIEW_MAX_PAGES: usize = 50;
-const OFFICE_PREVIEW_MAX_ROWS: usize = 200;
 const PREVIEW_THUMBNAIL_MAX_EDGE: u32 = 512;
 const PREVIEW_THUMBNAIL_QUALITY: u8 = 78;
 
@@ -4654,6 +4662,35 @@ fn path_segments_equal(a: &[&str], b: &[&str]) -> bool {
         })
 }
 
+/// Relative paths written from the repository/client root (e.g. `Config/Raw/a.xlsx`)
+/// when `cwd` is a nested directory such as `Client/Game`.
+fn preview_ancestor_relative_fallback(path: &str, cwd: Option<&str>) -> Option<PathBuf> {
+    let trimmed = path.trim().trim_matches('"');
+    let trimmed = strip_p4_revision(trimmed).trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return None;
+    }
+    if trimmed.as_bytes().get(1).is_some_and(|b| *b == b':') {
+        return None;
+    }
+    let cwd = cwd?.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    let root = PathBuf::from(cwd);
+    if !root.is_dir() {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    for ancestor in root.ancestors().skip(1).take_while(|a| a.parent().is_some()).take(6) {
+        let candidate = ancestor.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn preview_depot_path_fallback(path: &str, cwd: Option<&str>) -> Option<PathBuf> {
     let trimmed = path.trim();
     if !trimmed.starts_with("//") || trimmed.starts_with("///") {
@@ -4699,7 +4736,32 @@ fn preview_depot_path_fallback(path: &str, cwd: Option<&str>) -> Option<PathBuf>
         for segment in &depot_segments[start..] {
             candidate.push(segment);
         }
-        if candidate.exists() {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    // Depot stream root (e.g. //MoonGame/development) often maps above `cwd`
+    // (e.g. cwd = Client/Game while depot root maps to the client root).
+    let ancestors: Vec<&Path> = root
+        .ancestors()
+        .skip(1)
+        .take_while(|a| a.parent().is_some())
+        .take(6)
+        .collect();
+    let mut combos: Vec<(usize, usize)> = Vec::new();
+    for (root_idx, _) in ancestors.iter().enumerate() {
+        for start in 0..depot_segments.len() {
+            combos.push((start, root_idx));
+        }
+    }
+    combos.sort_unstable();
+    for (start, root_idx) in combos {
+        let mut candidate = ancestors[root_idx].to_path_buf();
+        for segment in &depot_segments[start..] {
+            candidate.push(segment);
+        }
+        if candidate.is_file() {
             return Some(candidate);
         }
     }
@@ -11565,7 +11627,15 @@ fn document_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
         "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
         "ppt" => Some("application/vnd.ms-powerpoint"),
         "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        "xls" => Some("application/vnd.ms-excel"),
+        "xltx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.template"),
+        "xlsm" => Some("application/vnd.ms-excel.sheet.macroEnabled.12"),
+        "xltm" => Some("application/vnd.ms-excel.template.macroEnabled.12"),
+        "xls" | "xlt" | "xla" | "et" => Some("application/vnd.ms-excel"),
+        "xlsb" => Some("application/vnd.ms-excel.sheet.binary.macroEnabled.12"),
+        "xlam" => Some("application/vnd.ms-excel.addin.macroEnabled.12"),
+        "ods" => Some("application/vnd.oasis.opendocument.spreadsheet"),
+        "csv" => Some("text/csv"),
+        "tsv" | "tab" => Some("text/tab-separated-values"),
         _ => None,
     }
 }
@@ -11767,6 +11837,17 @@ fn skip_preview_search_dir(path: &Path) -> bool {
 
 fn preview_bare_name_fallback(path: &str, cwd: Option<&str>) -> Option<PathBuf> {
     preview_file_index::resolve_for_preview(path, cwd)
+}
+
+fn resolve_preview_file_path(path: &str, cwd: Option<&str>) -> Option<PathBuf> {
+    let direct = preview_path(path, cwd).ok()?;
+    if direct.is_file() {
+        return Some(direct);
+    }
+    preview_ancestor_relative_fallback(path, cwd)
+        .or_else(|| preview_depot_path_fallback(path, cwd))
+        .or_else(|| preview_workspace_app_fallback(path, cwd))
+        .or_else(|| preview_bare_name_fallback(path, cwd))
 }
 
 fn probably_binary(bytes: &[u8]) -> bool {
@@ -12283,7 +12364,7 @@ fn unescape_ooxml_text(value: &str) -> String {
     out
 }
 
-fn escape_html_text(value: &str) -> String {
+pub(crate) fn escape_html_text(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -12496,70 +12577,44 @@ fn pptx_slide_images(
     (images, skipped)
 }
 
-fn xlsx_cell_text(inner: &str, opener: &str, shared: &[String]) -> String {
-    // Inline strings keep their text in `<is><t>`.
-    if let Some(text) = collect_element_inner(inner, "t").into_iter().next() {
-        return unescape_ooxml_text(text);
-    }
-    let Some(value) = collect_element_inner(inner, "v").into_iter().next() else {
-        return String::new();
-    };
-    if opener.contains("t=\"s\"") || opener.contains("t='s'") {
-        let index = value.trim().parse::<usize>().unwrap_or(usize::MAX);
-        return shared.get(index).cloned().unwrap_or_default();
-    }
-    value.to_string()
-}
-
-fn xlsx_page_html(sheet_xml: &str, shared: &[String], index: u32, max_rows: usize) -> String {
-    let rows = collect_elements(sheet_xml, "row");
-    let total_rows = rows.len();
-    let mut html = format!("<h2>工作表 {index}</h2><table><tbody>");
-    for (row_index, (_, row_inner)) in rows.iter().take(max_rows).enumerate() {
-        html.push_str("<tr><th class=\"preview-row-number\">");
-        html.push_str(&(row_index + 1).to_string());
-        html.push_str("</th>");
-        for (opener, cell_inner) in collect_elements(row_inner, "c") {
-            let text = xlsx_cell_text(cell_inner, opener, shared);
-            html.push_str("<td>");
-            html.push_str(&escape_html_text(&text));
-            html.push_str("</td>");
-        }
-        html.push_str("</tr>");
-    }
-    html.push_str("</tbody></table>");
-    if total_rows > max_rows {
-        html.push_str(&format!(
-            "<p class=\"preview-empty\">仅显示前 {max_rows} 行，共 {total_rows} 行。</p>"
-        ));
-    }
-    html
-}
-
 fn preview_office_document_blocking(
     path: String,
     cwd: Option<String>,
     max_pages: Option<usize>,
+    page_index: Option<u32>,
+    max_rows: Option<usize>,
 ) -> Result<OfficePreview, String> {
     let path = normalize_preview_separators(&path);
-    let resolved = preview_path(&path, cwd.as_deref())?;
+    let resolved = resolve_preview_file_path(&path, cwd.as_deref())
+        .ok_or_else(|| format!("找不到文件：{path}"))?;
     let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
     let ext = preview_extension(&resolved);
-    let max_pages = max_pages
-        .unwrap_or(OFFICE_PREVIEW_DEFAULT_PAGES)
-        .clamp(1, OFFICE_PREVIEW_MAX_PAGES);
 
-    let file = std::fs::File::open(&resolved).map_err(|e| format!("打开文档失败：{e}"))?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("解析文档结构失败：{e}"))?;
+    if spreadsheet_preview::is_spreadsheet_ext(&ext) {
+        let max_pages = max_pages.unwrap_or(50).clamp(1, 200);
+        let max_rows = max_rows.unwrap_or(spreadsheet_preview::DEFAULT_MAX_ROWS);
+        return spreadsheet_preview::preview_spreadsheet(
+            &resolved, max_pages, page_index, max_rows,
+        );
+    }
 
     match ext.as_str() {
         "pptx" => {
+            let file = std::fs::File::open(&resolved).map_err(|e| format!("打开文档失败：{e}"))?;
+            let mut archive =
+                zip::ZipArchive::new(file).map_err(|e| format!("解析文档结构失败：{e}"))?;
             let slides = office_sorted_entries(&mut archive, "ppt/slides/slide");
             let page_count = slides.len() as u32;
+            let max_pages = max_pages
+                .unwrap_or(OFFICE_PREVIEW_DEFAULT_PAGES)
+                .clamp(1, OFFICE_PREVIEW_MAX_PAGES);
+            let selected: Vec<(u32, String)> = match page_index {
+                Some(wanted) => slides.into_iter().filter(|(index, _)| *index == wanted).take(1).collect(),
+                None => slides.into_iter().take(max_pages).collect(),
+            };
             let mut pages = Vec::new();
             let mut remaining_image_bytes = 20 * 1024 * 1024;
-            for (index, name) in slides.into_iter().take(max_pages) {
+            for (index, name) in selected {
                 let Some(xml) = read_zip_entry(&mut archive, &name) else {
                     continue;
                 };
@@ -12567,46 +12622,17 @@ fn preview_office_document_blocking(
                 pages.push(OfficePreviewPage {
                     index,
                     html: pptx_page_html(&xml, index, &images, skipped_images),
+                    title: None,
+                    total_rows: None,
+                    shown_rows: None,
                 });
             }
             Ok(OfficePreview {
                 kind: "pptx".to_string(),
                 page_count,
-                truncated: page_count as usize > pages.len(),
+                truncated: page_index.is_none() && page_count as usize > pages.len(),
                 pages,
-            })
-        }
-        "xlsx" => {
-            let shared = read_zip_entry(&mut archive, "xl/sharedStrings.xml")
-                .map(|xml| {
-                    collect_element_inner(&xml, "si")
-                        .into_iter()
-                        .map(|entry| {
-                            collect_element_inner(entry, "t")
-                                .into_iter()
-                                .map(unescape_ooxml_text)
-                                .collect::<String>()
-                        })
-                        .collect::<Vec<String>>()
-                })
-                .unwrap_or_default();
-            let sheets = office_sorted_entries(&mut archive, "xl/worksheets/sheet");
-            let page_count = sheets.len() as u32;
-            let mut pages = Vec::new();
-            for (index, name) in sheets.into_iter().take(max_pages) {
-                let Some(xml) = read_zip_entry(&mut archive, &name) else {
-                    continue;
-                };
-                pages.push(OfficePreviewPage {
-                    index,
-                    html: xlsx_page_html(&xml, &shared, index, OFFICE_PREVIEW_MAX_ROWS),
-                });
-            }
-            Ok(OfficePreview {
-                kind: "xlsx".to_string(),
-                page_count,
-                truncated: page_count as usize > pages.len(),
-                pages,
+                page_titles: None,
             })
         }
         other => Err(format!("预览器暂不支持分页读取 .{other} 文档。")),
@@ -12634,15 +12660,8 @@ fn preview_local_file_blocking(
     // Normalize separators up front so both the direct resolver and the
     // bare-name fallback operate on a consistent, platform-correct path.
     let path = normalize_preview_separators(&path);
-    let resolved = preview_path(&path, cwd.as_deref())?;
-    let resolved = if resolved.exists() {
-        resolved
-    } else {
-        preview_depot_path_fallback(&path, cwd.as_deref())
-            .or_else(|| preview_workspace_app_fallback(&path, cwd.as_deref()))
-            .or_else(|| preview_bare_name_fallback(&path, cwd.as_deref()))
-            .unwrap_or(resolved)
-    };
+    let resolved = resolve_preview_file_path(&path, cwd.as_deref())
+        .unwrap_or(preview_path(&path, cwd.as_deref())?);
     let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
     let metadata = std::fs::metadata(&resolved).map_err(|e| format!("读取文件信息失败：{e}"))?;
     if !metadata.is_file() {
@@ -12829,16 +12848,18 @@ async fn render_presentation_preview(app: AppHandle, path: String) -> Result<Str
     }).await
 }
 
-/// Paged read of a PPTX/XLSX: only the leading slides/sheets are parsed, so a
-/// 200-slide deck costs the same as a 5-slide one.
+/// Paged read of a PPTX or spreadsheet. With `page_index` (1-based) only that
+/// slide/sheet is parsed so switching tabs never loads the whole workbook.
 #[tauri::command]
 async fn preview_office_document(
     path: String,
     cwd: Option<String>,
     max_pages: Option<usize>,
+    page_index: Option<u32>,
+    max_rows: Option<usize>,
 ) -> Result<OfficePreview, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        preview_office_document_blocking(path, cwd, max_pages)
+        preview_office_document_blocking(path, cwd, max_pages, page_index, max_rows)
     })
     .await
     .map_err(|e| format!("文档分页读取任务失败: {e}"))?
@@ -12865,12 +12886,8 @@ fn read_image_thumbnail_blocking(
     max_edge: Option<u32>,
 ) -> Result<ImageThumbnail, String> {
     let path = normalize_preview_separators(&path);
-    let resolved = preview_path(&path, cwd.as_deref())?;
-    let resolved = if resolved.exists() {
-        resolved
-    } else {
-        preview_bare_name_fallback(&path, cwd.as_deref()).unwrap_or(resolved)
-    };
+    let resolved = resolve_preview_file_path(&path, cwd.as_deref())
+        .unwrap_or(preview_path(&path, cwd.as_deref())?);
     let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
     let max_edge = max_edge
         .unwrap_or(PREVIEW_THUMBNAIL_MAX_EDGE)
@@ -12922,18 +12939,7 @@ async fn file_exists(path: String, cwd: Option<String>) -> bool {
 
     let lane = LANE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16))).clone();
     let result = native_background::run_queued(lane, std::time::Duration::from_secs(5), || {}, move || {
-        let Ok(resolved) = preview_path(&normalized_path, cwd.as_deref()) else {
-            return Ok(false);
-        };
-        if resolved.exists() {
-            return Ok(true);
-        }
-        if preview_depot_path_fallback(&normalized_path, cwd.as_deref()).is_some()
-            || preview_workspace_app_fallback(&normalized_path, cwd.as_deref()).is_some()
-        {
-            return Ok(true);
-        }
-        Ok(preview_file_index::resolve_for_preview(&normalized_path, cwd.as_deref()).is_some())
+        Ok(resolve_preview_file_path(&normalized_path, cwd.as_deref()).is_some())
     })
     .await
     .unwrap_or(true); // transient backend pressure must not lock chips out of clicking
@@ -14881,10 +14887,13 @@ async fn validate_cli_path(path: String) -> Result<cli_runtime::CliPathValidatio
 // Model CLI version check + one-click update (claude / codex / gemini).
 //
 // Each vendor has a different update story:
-//   - claude: native `claude update` subcommand. The ai_cli spawn path
-//     already sets DISABLE_AUTOUPDATER/DISABLE_UPDATES so a live chat/run
-//     never races a mid-session self-update (see `disable_autoupdater`
-//     below); this command is the only place that intentionally triggers one.
+//   - claude: bun/npm-owned shims update through the owning package manager
+//     (which also repairs a half-written install left by an interrupted
+//     update); other installs use the native `claude update` subcommand. The
+//     ai_cli spawn path already sets DISABLE_AUTOUPDATER/DISABLE_UPDATES so a
+//     live chat/run never races a mid-session self-update (see
+//     `disable_autoupdater` below); this command is the only place that
+//     intentionally triggers one.
 //   - codex: native `codex update` subcommand.
 //   - gemini: no self-update path; refreshed through the package manager that
 //     owns the detected shim (`bun install -g ...` for ~/.bun/bin, else npm).
@@ -14900,6 +14909,20 @@ const CLI_VERSION_CACHE_TTL_MS: u64 = 12 * 60 * 60 * 1000;
 /// registry links. Keep this under the 360s `update_cli` lane timeout so the
 /// subprocess error (not the lane timeout) is what the UI shows.
 const CLI_UPDATE_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(330);
+/// Grok's npm package stays on the legacy 1.0.x line. Unified builds (agent-host
+/// 2.x) publish their version pointer and installer on the CLI feed instead.
+const GROK_UNIFIED_CACHE_KEY: &str = "grok:unified:latest-windows";
+const GROK_CLI_ROOTS: [&str; 2] = [
+    "https://x.ai/cli",
+    "https://storage.googleapis.com/grok-build-public-artifacts/cli",
+];
+/// npm uninstall + official unified installer download can exceed 360s on slow
+/// links. The lane must outlast the inner per-step deadlines so the user sees
+/// the real step failure rather than the generic "后台任务超时。".
+const GROK_UPDATE_LANE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+const GROK_UPDATE_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(840);
+const GROK_NPM_UNINSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const GROK_INSTALLER_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// Version check probes every CLI with a 10s `--version` cap. Eight sequential
 /// hung probes would exceed 30s and abort the whole panel with "后台任务超时".
 const CLI_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
@@ -15108,9 +15131,28 @@ fn cli_version_probe_command(executable_path: &str) -> Command {
 }
 
 fn read_cli_installed_version(executable_path: &str) -> Option<String> {
+    probe_cli_installed_version(executable_path).ok()
+}
+
+/// Run `<exe> --version` and keep the failure detail (nonzero exit code,
+/// stderr tail, timeout). A broken shim (e.g. a bun global shim whose target
+/// binary was renamed to `.old.*` by an interrupted update) exits non-zero
+/// with no stdout; surfacing that detail tells the user what to repair instead
+/// of a generic "无法读取当前版本".
+fn probe_cli_installed_version(executable_path: &str) -> Result<String, String> {
     let cmd = cli_version_probe_command(executable_path);
-    let text = command_text_output_with_timeout(cmd, std::time::Duration::from_secs(10)).ok()?;
-    extract_semver(&text)
+    let outcome = command_outcome_with_timeout(cmd, std::time::Duration::from_secs(10))?;
+    if !outcome.success {
+        return Err(summarize_command_failure(&outcome));
+    }
+    extract_semver(&outcome.text).ok_or_else(|| {
+        let snippet: String = outcome.text.trim().chars().take(160).collect();
+        if snippet.is_empty() {
+            "无输出".to_string()
+        } else {
+            format!("输出中没有版本号：{snippet}")
+        }
+    })
 }
 
 fn fetch_npm_latest_version(package: &str) -> Result<String, String> {
@@ -15132,21 +15174,114 @@ fn fetch_npm_latest_version(package: &str) -> Result<String, String> {
         .ok_or_else(|| "npm registry 响应缺少 version 字段".to_string())
 }
 
+fn cli_latest_cache_key(spec: &CliUpdateSpec) -> &str {
+    if spec.adapter == "grok" {
+        GROK_UNIFIED_CACHE_KEY
+    } else {
+        spec.npm_package
+    }
+}
+
+fn invalidate_cli_latest_cache(spec: &CliUpdateSpec) {
+    let mut cache = load_cli_version_cache();
+    cache.entries.remove(spec.npm_package);
+    if spec.adapter == "grok" {
+        cache.entries.remove(GROK_UNIFIED_CACHE_KEY);
+    }
+    save_cli_version_cache(&cache);
+}
+
+fn is_strict_semver_triplet(text: &str) -> bool {
+    let parts: Vec<&str> = text.trim().split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn grok_explicit_proxy_url() -> Option<String> {
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+        .iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+}
+
+fn grok_system_proxy_url(origin: &str) -> Option<String> {
+    let endpoint = origin.parse().ok()?;
+    let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
+    matcher.intercept(&endpoint).map(|proxy| proxy.uri().to_string())
+}
+
+fn grok_http_agent(url: &str, total_timeout: std::time::Duration) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(8))
+        .timeout(total_timeout);
+    let proxy_url = grok_explicit_proxy_url().or_else(|| {
+        let origin = url::Url::parse(url).ok()?.origin().ascii_serialization();
+        grok_system_proxy_url(&origin)
+    });
+    if let Some(proxy_url) = proxy_url {
+        if let Ok(proxy) = ureq::Proxy::new(proxy_url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder.build()
+}
+
+fn grok_http_get_text(url: &str, timeout: std::time::Duration) -> Result<String, String> {
+    let response = grok_http_agent(url, timeout)
+        .get(url)
+        .set("User-Agent", "UltraGameStudio")
+        .call()
+        .map_err(|err| match err {
+            ureq::Error::Status(code, _) => format!("HTTP {code}"),
+            other => other.to_string(),
+        })?;
+    response.into_string().map_err(|e| e.to_string())
+}
+
+fn fetch_grok_unified_latest_version() -> Result<String, String> {
+    let mut last_err = String::from("未尝试任何下载源");
+    for root in GROK_CLI_ROOTS {
+        let url = format!("{root}/unified/latest-windows");
+        match grok_http_get_text(&url, std::time::Duration::from_secs(12)) {
+            Ok(text) if is_strict_semver_triplet(&text) => {
+                return Ok(text.trim().to_string());
+            }
+            Ok(text) => {
+                last_err = format!("{url} 返回非版本号内容：{}", text.trim().chars().take(80).collect::<String>());
+            }
+            Err(err) => last_err = format!("{url}: {err}"),
+        }
+    }
+    Err(last_err)
+}
+
 fn cli_latest_version_cached(
     spec: &CliUpdateSpec,
     cache: &mut CliVersionCache,
     now: u64,
     dirty: &mut bool,
 ) -> Option<String> {
-    if let Some(entry) = cache.entries.get(spec.npm_package) {
+    let cache_key = cli_latest_cache_key(spec);
+    if let Some(entry) = cache.entries.get(cache_key) {
         if now.saturating_sub(entry.fetched_at_ms) < CLI_VERSION_CACHE_TTL_MS {
             return Some(entry.latest_version.clone());
         }
     }
-    match fetch_npm_latest_version(spec.npm_package) {
+    let fetched = if spec.adapter == "grok" {
+        fetch_grok_unified_latest_version()
+    } else {
+        fetch_npm_latest_version(spec.npm_package)
+    };
+    match fetched {
         Ok(version) => {
             cache.entries.insert(
-                spec.npm_package.to_string(),
+                cache_key.to_string(),
                 CliVersionCacheEntry {
                     latest_version: version.clone(),
                     fetched_at_ms: now,
@@ -15159,7 +15294,7 @@ fn cli_latest_version_cached(
         // stale) rather than reporting "unknown" every time Wi-Fi blips.
         Err(_) => cache
             .entries
-            .get(spec.npm_package)
+            .get(cache_key)
             .map(|e| e.latest_version.clone()),
     }
 }
@@ -15178,9 +15313,14 @@ fn check_cli_updates_blocking() -> Vec<CliVersionStatus> {
                 .iter()
                 .find(|c| c.adapter == spec.adapter && c.available);
             let executable_path = candidate.and_then(|c| c.path.clone());
-            let installed_version = executable_path
+            let probe = executable_path
                 .as_deref()
-                .and_then(read_cli_installed_version);
+                .map(probe_cli_installed_version);
+            let (installed_version, probe_error) = match probe {
+                Some(Ok(version)) => (Some(version), None),
+                Some(Err(detail)) => (None, Some(detail)),
+                None => (None, None),
+            };
             let latest_version = cli_latest_version_cached(spec, &mut cache, now, &mut dirty);
             let update_available = match (&installed_version, &latest_version) {
                 (Some(cur), Some(latest)) => version_needs_update(cur, latest),
@@ -15199,7 +15339,8 @@ fn check_cli_updates_blocking() -> Vec<CliVersionStatus> {
                     ))
                 }
             } else if installed_version.is_none() {
-                Some("无法读取当前版本（--version 无输出或超时）。".to_string())
+                let detail = probe_error.unwrap_or_else(|| "无输出或超时".to_string());
+                Some(format!("无法读取当前版本：{detail}。"))
             } else if latest_version.is_none() {
                 Some("无法获取最新版本，请检查网络后重试。".to_string())
             } else {
@@ -15296,6 +15437,12 @@ fn run_cli_update_blocking(adapter: &str) -> Result<String, String> {
         ));
     }
 
+    // Grok owns a multi-step flow (npm uninstall -> official unified installer
+    // or `update --channel unified`), never the single npm/npx command path.
+    if spec.adapter == "grok" {
+        return run_grok_update_blocking(spec, exe.as_deref());
+    }
+
     if let Some(version) = cli_already_latest(spec, exe.as_deref()) {
         return Ok(format!("{} 已是最新版本 {version}", spec.label));
     }
@@ -15332,9 +15479,7 @@ fn run_cli_update_blocking(adapter: &str) -> Result<String, String> {
 
     // Invalidate the cached "latest" lookup so the very next check reflects
     // reality instead of waiting out the TTL.
-    let mut cache = load_cli_version_cache();
-    cache.entries.remove(spec.npm_package);
-    save_cli_version_cache(&cache);
+    invalidate_cli_latest_cache(spec);
 
     Ok(outcome.text)
 }
@@ -15391,22 +15536,374 @@ fn codex_update_command(spec: &CliUpdateSpec, exe: &str) -> Result<Command, Stri
     Ok(c)
 }
 
-/// SuperGrok / Premium 的 Claude、GPT（Codex）、Gemini 只出现在 Grok Build
-/// 统一版 CLI 2.x 的模型目录里。已安装时走 `grok update --channel unified`，
-/// 不要再用 npm `@xai-official/grok@latest`（仍是 1.0.x，目录只有 grok-4.*）。
-fn grok_update_command(spec: &CliUpdateSpec, exe: Option<&str>) -> Result<Command, String> {
-    if let Some(exe) = exe {
-        let mut c = spawn_cli_command(exe);
-        c.arg("update");
-        c.arg("--channel");
-        c.arg("unified");
-        return Ok(c);
+/// True when `exe` is an npm global shim (`%APPDATA%\npm\grok.cmd` or a file
+/// inside `@xai-official/grok`) — that install is owned by npm, and Grok's own
+/// `update --channel unified` refuses to switch channels for npm installs.
+fn is_grok_npm_owned_path(exe: &str) -> bool {
+    if is_npm_global_shim_path(exe) {
+        return true;
     }
-    Ok(package_manager_global_install(
-        npm_command_name(),
-        spec.npm_package,
-        &[],
-    ))
+    exe.replace('\\', "/")
+        .to_ascii_lowercase()
+        .contains("/node_modules/@xai-official/grok")
+}
+
+fn grok_home_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        return Some(dir);
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())?;
+    Some(home.join(".grok"))
+}
+
+/// Extract `(channel, installer)` from the `[cli]` table only. Line-based on
+/// purpose: Grok's config is TOML 1.1 (which the `toml` crate may reject), and
+/// `[cli.channels.unified]` also has a `channel`-adjacent context we must not
+/// confuse with the top-level `[cli] channel` selector.
+fn grok_cli_config_values(text: &str) -> (Option<String>, Option<String>) {
+    let mut in_cli = false;
+    let mut channel = None;
+    let mut installer = None;
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_cli = line == "[cli]";
+            continue;
+        }
+        if !in_cli {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "channel" if channel.is_none() => channel = Some(value),
+            "installer" if installer.is_none() => installer = Some(value),
+            _ => {}
+        }
+    }
+    (channel, installer)
+}
+
+fn read_grok_cli_config() -> (Option<String>, Option<String>) {
+    grok_home_dir()
+        .and_then(|home| std::fs::read_to_string(home.join("config.toml")).ok())
+        .map(|text| grok_cli_config_values(&text))
+        .unwrap_or((None, None))
+}
+
+fn grok_is_npm_managed(exe: Option<&str>) -> bool {
+    let (_, installer) = read_grok_cli_config();
+    if installer.as_deref() == Some("npm") {
+        return true;
+    }
+    if installer.as_deref() == Some("internal") {
+        return false;
+    }
+    exe.map(is_grok_npm_owned_path).unwrap_or(false)
+}
+
+fn grok_preferred_binary_in(home: &Path) -> Option<PathBuf> {
+    let bin_dir = home.join("bin");
+    let names: [&str; 2] = if cfg!(windows) {
+        ["agent-host.exe", "grok.exe"]
+    } else {
+        ["agent-host", "grok"]
+    };
+    names
+        .iter()
+        .map(|name| bin_dir.join(name))
+        .find(|path| path.is_file())
+}
+
+fn configure_grok_update_env(cmd: &mut Command, for_installer: bool) {
+    // These env vars make Grok's updater think it is npm-managed or pin a
+    // channel, both of which cause `grok update --channel unified` to bail.
+    for key in [
+        "GROK_MANAGED_BY_NPM",
+        "GROK_INSTALLER",
+        "GROK_UPDATE_CHANNEL",
+        "GROK_CLI_BASE_URL",
+    ] {
+        cmd.env_remove(key);
+    }
+    if for_installer {
+        // Otherwise the unified installer honors a pinned feed/version override.
+        cmd.env_remove("GROK_CHANNEL");
+        cmd.env_remove("GROK_VERSION");
+    }
+    let has_proxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|v| !v.trim().is_empty()));
+    if !has_proxy {
+        if let Some(proxy) = grok_system_proxy_url("https://x.ai") {
+            cmd.env("HTTPS_PROXY", proxy);
+        }
+    }
+}
+
+fn grok_self_update_command(run_exe: &str, switch_channel: bool) -> Command {
+    let mut cmd = spawn_cli_command(run_exe);
+    cmd.arg("update");
+    if switch_channel {
+        cmd.arg("--channel").arg("unified");
+    }
+    configure_grok_update_env(&mut cmd, false);
+    cmd
+}
+
+fn grok_npm_uninstall_command() -> Command {
+    let mut cmd = spawn_cli_command(npm_command_name());
+    cmd.arg("uninstall")
+        .arg("-g")
+        .arg("@xai-official/grok")
+        .arg("--no-audit")
+        .arg("--no-fund");
+    cmd.env("CI", "1");
+    cmd.env("npm_config_update_notifier", "false");
+    cmd.env("npm_config_fund", "false");
+    cmd.env("npm_config_audit", "false");
+    configure_grok_update_env(&mut cmd, false);
+    cmd
+}
+
+/// Run the official script from a file via `powershell -File` (not `irm | iex`):
+/// the unified script only calls `exit 1` on failure when `$PSCommandPath` is set.
+fn grok_unified_installer_command(script_path: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = new_spawn_command("powershell.exe");
+        cmd.arg("-NoLogo")
+            .arg("-NoProfile")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-File")
+            .arg(cmd_arg_path(&script_path.to_string_lossy()));
+        configure_grok_update_env(&mut cmd, true);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = new_spawn_command("bash");
+        cmd.arg(script_path.to_string_lossy().to_string());
+        configure_grok_update_env(&mut cmd, true);
+        cmd
+    }
+}
+
+fn download_grok_unified_installer_script() -> Result<String, String> {
+    let file = if cfg!(windows) {
+        "install.ps1"
+    } else {
+        "install.sh"
+    };
+    let mut last_err = String::from("未尝试任何下载源");
+    for root in GROK_CLI_ROOTS {
+        let url = format!("{root}/unified/{file}");
+        match grok_http_get_text(&url, std::time::Duration::from_secs(45)) {
+            Ok(text)
+                if text.len() > 2000
+                    && text.contains("agent-host")
+                    && text.contains("unified")
+                    && !text.trim_start().starts_with('<') =>
+            {
+                return Ok(text);
+            }
+            Ok(_) => last_err = format!("{url} 返回内容不像官方安装脚本"),
+            Err(err) => last_err = format!("{url}: {err}"),
+        }
+    }
+    Err(last_err)
+}
+
+/// npm's package ships `gork`/`gork.cmd`/`gork.ps1` aliases outside package.json
+/// `bin`, which `npm uninstall` leaves behind pointing at a deleted package.
+/// Only delete text/symlink shims that explicitly reference `@xai-official` —
+/// never touch `.exe` files or anything under `~/.grok/bin`.
+fn cleanup_leftover_grok_npm_shims(extra_dir: Option<&Path>) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    if let Some(dir) = extra_dir {
+        if !dirs.iter().any(|existing| existing == dir) {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        for name in ["grok", "grok.cmd", "grok.ps1", "gork", "gork.cmd", "gork.ps1"] {
+            let path = dir.join(name);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            let owned_by_pkg = if meta.file_type().is_symlink() {
+                std::fs::read_link(&path)
+                    .map(|target| target.to_string_lossy().contains("@xai-official"))
+                    .unwrap_or(false)
+            } else if meta.len() <= 65_536 {
+                std::fs::read_to_string(&path)
+                    .map(|text| text.contains("@xai-official"))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if owned_by_pkg {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn grok_remaining_budget(
+    deadline: std::time::Instant,
+    cap: std::time::Duration,
+) -> Result<std::time::Duration, String> {
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|left| *left >= std::time::Duration::from_secs(10))
+        .ok_or_else(|| "Grok 更新总耗时过长，已中止后续步骤，请检查网络后重试。".to_string())?;
+    Ok(cap.min(remaining))
+}
+
+fn run_grok_step(
+    cmd: Command,
+    timeout: std::time::Duration,
+    timeout_label: &str,
+) -> Result<CommandOutcome, String> {
+    command_outcome_with_timeout(cmd, timeout).map_err(|err| {
+        if err == "CLI 探测超时" {
+            format!("{timeout_label}超时（超过 {} 秒）", timeout.as_secs())
+        } else {
+            format!("{timeout_label}失败：{err}")
+        }
+    })
+}
+
+fn grok_installed_version(home: &Path) -> Option<String> {
+    grok_preferred_binary_in(home)
+        .and_then(|path| read_cli_installed_version(&path.to_string_lossy()))
+}
+
+fn run_grok_update_blocking(spec: &CliUpdateSpec, exe: Option<&str>) -> Result<String, String> {
+    let deadline = std::time::Instant::now() + GROK_UPDATE_TOTAL_BUDGET;
+    let home = grok_home_dir()
+        .ok_or_else(|| "无法定位 Grok 目录（缺少 GROK_HOME / USERPROFILE / HOME）。".to_string())?;
+    let (channel, _) = read_grok_cli_config();
+    let npm_managed = grok_is_npm_managed(exe);
+    let mut uninstall_npm = npm_managed || exe.map(is_grok_npm_owned_path).unwrap_or(false);
+
+    if !npm_managed {
+        if let Some(run_exe) = grok_preferred_binary_in(&home)
+            .map(|path| path.to_string_lossy().to_string())
+            .or_else(|| exe.filter(|s| !s.trim().is_empty()).map(|s| s.to_string()))
+        {
+            let on_unified = channel.as_deref() == Some("unified");
+            if on_unified {
+                if let Some(version) = cli_already_latest(spec, Some(&run_exe)) {
+                    return Ok(format!("Grok 已是最新版本 {version}"));
+                }
+            }
+            let cmd = grok_self_update_command(&run_exe, !on_unified);
+            let timeout = grok_remaining_budget(deadline, GROK_INSTALLER_STEP_TIMEOUT)?;
+            let outcome = run_grok_step(cmd, timeout, "Grok 自更新")?;
+            if outcome.success {
+                invalidate_cli_latest_cache(spec);
+                let version = read_cli_installed_version(&run_exe).or_else(|| grok_installed_version(&home));
+                return Ok(match version {
+                    Some(v) => format!("Grok 已更新到 {v}"),
+                    None => "Grok 更新完成".to_string(),
+                });
+            }
+            // A binary whose config still marks npm (or a stale install marker)
+            // refuses channel switching and tells us to replace the npm install.
+            let combined = format!("{}\n{}", outcome.text, outcome.stderr);
+            if !(combined.contains("To switch")
+                || combined.contains("npm uninstall -g @xai-official/grok"))
+            {
+                return Err(format!(
+                    "Grok 自更新失败：{}",
+                    summarize_command_failure(&outcome)
+                ));
+            }
+            uninstall_npm = true;
+        }
+    }
+
+    // Official unified installer path (npm migration, fallback, or fresh install).
+    if uninstall_npm {
+        let timeout = grok_remaining_budget(deadline, GROK_NPM_UNINSTALL_TIMEOUT)?;
+        let outcome = run_grok_step(grok_npm_uninstall_command(), timeout, "卸载 npm 版 Grok")?;
+        if !outcome.success {
+            return Err(format!(
+                "卸载 npm 版 Grok 失败（需先移除 npm 安装才能切换官方安装器，可手动执行 npm uninstall -g @xai-official/grok）：{}",
+                summarize_command_failure(&outcome)
+            ));
+        }
+        let extra_dir = exe
+            .filter(|path| is_grok_npm_owned_path(path))
+            .and_then(|path| Path::new(path).parent().map(|p| p.to_path_buf()));
+        cleanup_leftover_grok_npm_shims(extra_dir.as_deref());
+    }
+
+    let script = download_grok_unified_installer_script()
+        .map_err(|e| format!("下载 Grok 官方 unified 安装脚本失败：{e}"))?;
+    let script_path = temp_output_path(
+        "grok-unified-install",
+        if cfg!(windows) { "ps1" } else { "sh" },
+    );
+    std::fs::write(&script_path, script.as_bytes())
+        .map_err(|e| format!("写入临时安装脚本失败：{e}"))?;
+    let _script_guard = TempFileGuard::new(script_path.clone());
+    let cmd = grok_unified_installer_command(&script_path);
+    let timeout = grok_remaining_budget(deadline, GROK_INSTALLER_STEP_TIMEOUT)?;
+    let outcome = run_grok_step(cmd, timeout, "Grok 官方安装器")?;
+    if !outcome.success {
+        return Err(format!(
+            "Grok 官方安装器执行失败：{}",
+            summarize_command_failure(&outcome)
+        ));
+    }
+
+    if grok_preferred_binary_in(&home).is_none() {
+        return Err("Grok 官方安装器已结束，但在 .grok/bin 下未找到 agent-host/grok 可执行文件。".to_string());
+    }
+    invalidate_cli_latest_cache(spec);
+    Ok(match grok_installed_version(&home) {
+        Some(v) => format!("Grok 已更新到 {v}"),
+        None => "Grok 更新完成".to_string(),
+    })
+}
+
+/// Single-command representation of Grok's update step (self-update on the
+/// unified channel). npm migration and first-time install run through
+/// `run_grok_update_blocking` because they are multi-step.
+fn grok_update_command(_spec: &CliUpdateSpec, exe: Option<&str>) -> Result<Command, String> {
+    if let Some(exe) = exe {
+        let on_unified = read_grok_cli_config().0.as_deref() == Some("unified");
+        return Ok(grok_self_update_command(exe, !on_unified));
+    }
+    Err("Grok 未安装时需通过官方 unified 安装器安装，请调用一键更新入口。".to_string())
 }
 
 fn cli_update_command(spec: &CliUpdateSpec, exe: Option<&str>) -> Result<Command, String> {
@@ -15418,6 +15915,20 @@ fn cli_update_command(spec: &CliUpdateSpec, exe: Option<&str>) -> Result<Command
                     spec.label
                 )
             })?;
+            if is_bun_global_shim_path(exe) {
+                return Ok(package_manager_global_install(
+                    &bun_command_for_shim(exe),
+                    spec.npm_package,
+                    &[],
+                ));
+            }
+            if is_npm_global_shim_path(exe) {
+                return Ok(package_manager_global_install(
+                    npm_command_name(),
+                    spec.npm_package,
+                    &[],
+                ));
+            }
             let mut c = spawn_cli_command(exe);
             c.arg("update");
             Ok(c)
@@ -15472,9 +15983,14 @@ async fn check_cli_updates() -> Result<Vec<CliVersionStatus>, String> {
 
 #[tauri::command]
 async fn update_cli(adapter: String, on_started: tauri::ipc::Channel<()>) -> Result<String, String> {
+    let lane_timeout = if adapter == "grok" {
+        GROK_UPDATE_LANE_TIMEOUT
+    } else {
+        std::time::Duration::from_secs(360)
+    };
     native_background::run_queued(
         native_background::update_lane(),
-        std::time::Duration::from_secs(360),
+        lane_timeout,
         move || { let _ = on_started.send(()); },
         move || run_cli_update_blocking(&adapter),
     ).await
@@ -23257,7 +23773,7 @@ mod tests {
         );
 
         let preview =
-            preview_office_document_blocking(pptx.to_string_lossy().to_string(), None, Some(2))
+            preview_office_document_blocking(pptx.to_string_lossy().to_string(), None, Some(2), None, None)
                 .unwrap();
 
         assert_eq!(preview.kind, "pptx");
@@ -23278,7 +23794,7 @@ mod tests {
             ("ppt/slides/_rels/slide1.xml.rels", "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image1.png\"/><Relationship Id='rId2' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/image' Target='https://example.com/image.png' TargetMode='External'/></Relationships>"),
             ("ppt/media/image1.png", "sample image"),
         ]);
-        let preview = preview_office_document_blocking(pptx.to_string_lossy().to_string(), None, None).unwrap();
+        let preview = preview_office_document_blocking(pptx.to_string_lossy().to_string(), None, None, None, None).unwrap();
         let html = &preview.pages[0].html;
         assert!(html.contains("data:image/png;base64,c2FtcGxlIGltYWdl"));
         assert!(html.contains("部分图片因格式或大小限制无法预览"));
@@ -23295,12 +23811,33 @@ mod tests {
             &xlsx,
             &[
                 (
+                    "[Content_Types].xml",
+                    "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+                     <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+                     <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+                     <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+                     <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+                     <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>\
+                     </Types>",
+                ),
+                (
+                    "xl/workbook.xml",
+                    "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+                     <sheets><sheet name=\"分级配置\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                     <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+                     </Relationships>",
+                ),
+                (
                     "xl/sharedStrings.xml",
-                    "<sst><si><t>名称</t></si><si><t>数量</t></si></sst>",
+                    "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><si><t>名称</t></si><si><t>数量</t></si></sst>",
                 ),
                 (
                     "xl/worksheets/sheet1.xml",
-                    "<worksheet><sheetData>\
+                    "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>\
                      <row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row>\
                      <row r=\"2\"><c r=\"A2\"><v>42</v></c></row>\
                      </sheetData></worksheet>",
@@ -23309,11 +23846,14 @@ mod tests {
         );
 
         let preview =
-            preview_office_document_blocking(xlsx.to_string_lossy().to_string(), None, None)
+            preview_office_document_blocking(xlsx.to_string_lossy().to_string(), None, None, Some(1), None)
                 .unwrap();
 
-        assert_eq!(preview.kind, "xlsx");
+        assert_eq!(preview.kind, "spreadsheet");
+        assert_eq!(preview.page_titles.as_deref(), Some(&["分级配置".to_string()][..]));
+        assert_eq!(preview.pages.len(), 1);
         let html = &preview.pages[0].html;
+        assert!(html.contains("<h2>分级配置</h2>"), "真实表名: {html}");
         assert!(html.contains("名称"), "共享字符串应解析出文本: {html}");
         assert!(html.contains("数量"), "共享字符串应解析出文本: {html}");
         assert!(html.contains("42"), "数值单元格应保留: {html}");
@@ -23546,35 +24086,147 @@ mod tests {
     }
 
     #[test]
-    fn cli_update_command_installs_grok_when_missing() {
-        // grok is npm-provisionable via `@xai-official/grok`; a missing CLI must
-        // route to `npm install -g @xai-official/grok@latest`.
+    fn cli_update_command_never_installs_grok_from_npm() {
+        // npm `@xai-official/grok` is stuck on 1.0.x and marks config.toml with
+        // `installer = "npm"`, which blocks `grok update --channel unified`.
+        // Missing Grok must go through the official unified installer flow.
         let grok = CLI_UPDATE_SPECS
             .iter()
             .find(|spec| spec.adapter == "grok")
             .unwrap();
-        let grok_cmd = cli_update_command(grok, None).unwrap();
-        assert_npm_global_install(
-            &command_arg_strings(&grok_cmd),
-            "@xai-official/grok",
-            &[],
-        );
+        assert!(cli_update_command(grok, None).is_err());
+
+        let cmd = cli_update_command(grok, Some(r"C:\Users\me\.grok\bin\grok.exe")).unwrap();
+        let args = command_arg_strings(&cmd);
+        assert!(args.iter().any(|arg| arg == "update"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "install"), "{args:?}");
     }
 
     #[test]
-    fn cli_update_command_updates_installed_grok_via_unified_channel() {
-        // SuperGrok 第三方模型（Claude / GPT / Gemini）需要统一版 2.x；
-        // 已安装时必须 `grok update --channel unified`，不能再 npm 锁 1.0。
-        let grok = CLI_UPDATE_SPECS
-            .iter()
-            .find(|spec| spec.adapter == "grok")
-            .unwrap();
-        let grok_cmd = cli_update_command(grok, Some(r"C:\Users\me\.grok\bin\grok.exe")).unwrap();
-        assert!(command_arg_strings(&grok_cmd).ends_with(&[
+    fn grok_self_update_command_switches_or_updates_and_clears_blocking_env() {
+        let switch = grok_self_update_command(r"C:\Users\me\.grok\bin\grok.exe", true);
+        assert!(command_arg_strings(&switch).ends_with(&[
             "update".to_string(),
             "--channel".to_string(),
             "unified".to_string(),
         ]));
+        let plain = grok_self_update_command(r"C:\Users\me\.grok\bin\agent-host.exe", false);
+        let plain_args = command_arg_strings(&plain);
+        assert!(plain_args.iter().any(|arg| arg == "update"));
+        assert!(!plain_args.iter().any(|arg| arg == "--channel"));
+
+        for cmd in [&switch, &plain] {
+            let envs: Vec<(String, Option<String>)> = cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            for key in ["GROK_MANAGED_BY_NPM", "GROK_INSTALLER", "GROK_UPDATE_CHANNEL"] {
+                assert!(
+                    envs.iter().any(|(k, v)| k == key && v.is_none()),
+                    "{key} 应被移除：{envs:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grok_npm_uninstall_and_installer_commands_match_official_flow() {
+        let uninstall = grok_npm_uninstall_command();
+        let uargs = command_arg_strings(&uninstall);
+        assert!(uargs.windows(3).any(|w| w[0] == "uninstall" && w[1] == "-g" && w[2] == "@xai-official/grok"), "{uargs:?}");
+        assert!(uargs.iter().any(|arg| arg == "--no-audit"));
+        assert!(!uargs.iter().any(|arg| arg == "install"));
+
+        let script = Path::new(if cfg!(windows) {
+            r"C:\Temp\grok-unified-install.ps1"
+        } else {
+            "/tmp/grok-unified-install.sh"
+        });
+        let installer = grok_unified_installer_command(script);
+        let iargs = command_arg_strings(&installer);
+        let removed: Vec<String> = installer
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
+            .collect();
+        for key in ["GROK_MANAGED_BY_NPM", "GROK_CHANNEL", "GROK_VERSION", "GROK_UPDATE_CHANNEL"] {
+            assert!(removed.iter().any(|k| k == key), "{key} 应被移除：{removed:?}");
+        }
+
+        #[cfg(windows)]
+        {
+            assert!(installer.get_program().to_string_lossy().to_ascii_lowercase().contains("powershell"));
+            assert_eq!(
+                iargs,
+                vec![
+                    "-NoLogo".to_string(),
+                    "-NoProfile".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                    r"C:\Temp\grok-unified-install.ps1".to_string(),
+                ]
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(iargs.last().map(String::as_str), Some("/tmp/grok-unified-install.sh"));
+        }
+    }
+
+    #[test]
+    fn grok_cli_config_values_only_reads_top_level_cli_table() {
+        let text = r#"
+channel = "ignored-outside-section"
+installer = "npm"
+
+[cli]
+channel = "stable" # trailing comment
+installer = "internal"
+
+[cli.channels.unified]
+binary = "agent-host"
+channel = "should-not-override"
+
+[marketplace]
+installer = "market"
+"#;
+        let (channel, installer) = grok_cli_config_values(text);
+        assert_eq!(channel.as_deref(), Some("stable"));
+        assert_eq!(installer.as_deref(), Some("internal"));
+
+        let npm_cfg = "[cli]\ninstaller = \"npm\"\n\n[marketplace]\nx = 1\n";
+        let (npm_channel, npm_installer) = grok_cli_config_values(npm_cfg);
+        assert_eq!(npm_channel, None);
+        assert_eq!(npm_installer.as_deref(), Some("npm"));
+    }
+
+    #[test]
+    fn grok_latest_version_cache_and_pointer_parsing_are_isolated() {
+        let grok = CLI_UPDATE_SPECS
+            .iter()
+            .find(|spec| spec.adapter == "grok")
+            .unwrap();
+        assert_eq!(cli_latest_cache_key(grok), GROK_UNIFIED_CACHE_KEY);
+        assert_ne!(cli_latest_cache_key(grok), grok.npm_package);
+
+        assert!(is_strict_semver_triplet("2.0.31\n"));
+        assert!(is_strict_semver_triplet(" 2.0.31 "));
+        assert!(!is_strict_semver_triplet("<html>2.0.31</html>"));
+        assert!(!is_strict_semver_triplet("latest 2.0.31"));
+        assert!(!is_strict_semver_triplet("2.0"));
+        assert!(!is_strict_semver_triplet("2.0.31.1"));
+
+        assert!(is_grok_npm_owned_path(r"C:\Users\me\AppData\Roaming\npm\grok.cmd"));
+        assert!(is_grok_npm_owned_path(
+            r"C:\Users\me\AppData\Roaming\npm\node_modules\@xai-official\grok\bin\grok.exe"
+        ));
+        assert!(!is_grok_npm_owned_path(r"C:\Users\me\.grok\bin\agent-host.exe"));
+        assert!(!is_grok_npm_owned_path(r"C:\Users\me\.grok\bin\grok.exe"));
     }
 
     #[test]
@@ -23673,6 +24325,55 @@ mod tests {
         assert!(!is_codex_desktop_app_path("codex"));
         assert!(!is_npm_global_shim_path("codex"));
         let cmd = cli_update_command(codex, Some("codex")).unwrap();
+        assert!(command_arg_strings(&cmd).ends_with(&["update".to_string()]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn claude_update_uses_bun_for_bun_global_shim() {
+        // A bun-managed claude install must be refreshed through bun so an
+        // interrupted update that left the shim pointing at a missing/renamed
+        // target can be repaired instead of re-running the broken exe.
+        let claude = CLI_UPDATE_SPECS
+            .iter()
+            .find(|spec| spec.adapter == "claude-code")
+            .unwrap();
+        let shim = r"C:\Users\me\.bun\bin\claude.exe";
+        let cmd = cli_update_command(claude, Some(shim)).unwrap();
+        assert_eq!(
+            cmd.get_program().to_string_lossy(),
+            r"C:\Users\me\.bun\bin\bun.exe"
+        );
+        assert_eq!(
+            command_arg_strings(&cmd),
+            vec!["install", "-g", "@anthropic-ai/claude-code@latest"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn claude_update_uses_npm_for_npm_global_shim() {
+        let claude = CLI_UPDATE_SPECS
+            .iter()
+            .find(|spec| spec.adapter == "claude-code")
+            .unwrap();
+        let shim = r"C:\Users\me\AppData\Roaming\npm\claude.cmd";
+        let cmd = cli_update_command(claude, Some(shim)).unwrap();
+        let args = command_arg_strings(&cmd);
+        assert_eq!(args[0], "/C");
+        assert_eq!(args[1], "npm.cmd");
+        assert_npm_global_install(&args, "@anthropic-ai/claude-code", &[]);
+    }
+
+    #[test]
+    fn claude_update_falls_back_to_self_update_for_native_install() {
+        let claude = CLI_UPDATE_SPECS
+            .iter()
+            .find(|spec| spec.adapter == "claude-code")
+            .unwrap();
+        assert!(!is_bun_global_shim_path("claude"));
+        assert!(!is_npm_global_shim_path("claude"));
+        let cmd = cli_update_command(claude, Some("claude")).unwrap();
         assert!(command_arg_strings(&cmd).ends_with(&["update".to_string()]));
     }
 
@@ -24378,6 +25079,48 @@ mod tests {
         assert_eq!(found.as_deref(), Some(file.as_path()));
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preview_resolves_xlsx_bare_name_and_depot_above_nested_cwd() {
+        let base = std::env::temp_dir().join(format!(
+            "ultragamestudio-preview-xlsx-p4-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let client_root = base.join("moon_game_5.8");
+        let cwd = client_root.join("Client").join("Game");
+        let tables = client_root.join("Config").join("Raw").join("BaseTables");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&tables).unwrap();
+        std::fs::write(client_root.join(".p4config"), "P4CLIENT=test\n").unwrap();
+        let file = tables.join("h.画质分级系统.xlsx");
+        write_test_zip(&file, &[("xl/workbook.xml", "<workbook/>")]);
+
+        let depot = preview_depot_path_fallback(
+            "//MoonGame/development/Config/Raw/BaseTables/h.画质分级系统.xlsx#15",
+            cwd.to_str(),
+        );
+        assert_eq!(depot.as_deref(), Some(file.as_path()));
+
+        let by_rel = preview_local_file_blocking(
+            "Config/Raw/BaseTables/h.画质分级系统.xlsx".to_string(),
+            Some(cwd.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        assert_eq!(by_rel.kind, "office");
+
+        let by_bare = preview_local_file_blocking(
+            "h.画质分级系统.xlsx".to_string(),
+            Some(cwd.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            by_bare.path,
+            display_preview_path(&file.canonicalize().unwrap())
+        );
+
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

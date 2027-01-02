@@ -84,12 +84,31 @@ export function fileSource(ref: FileRef, cwd?: string): ContextSource {
         const result = await mammoth.extractRawText({ arrayBuffer: await response.arrayBuffer() });
         return { label: ref.basename, ...limited(prefix + result.value) };
       }
-      const office = await previewOfficeDocument(file.path, { maxPages: 100 });
-      const text = office.pages.map(page => new DOMParser().parseFromString(page.html, 'text/html').body.textContent ?? '').join('\n');
-      return { label: ref.basename, ...limited(prefix + text), note: office.truncated ? '文件页数过多，仅引用部分页面' : limited(prefix + text).note };
+      const office = await previewOfficeDocument(file.path, { maxPages: 100, maxRows: 200 });
+      const text = office.pages.map(page => extractOfficePageText(page.html, page.title)).join('\n');
+      const partial = office.truncated || office.pages.some(page => (page.totalRows ?? 0) > (page.shownRows ?? 0));
+      return { label: ref.basename, ...limited(prefix + text), note: partial ? '表格或文档过大，仅引用部分内容' : limited(prefix + text).note };
     }
     throw new Error('此文件类型暂不支持引用内容');
   } };
+}
+
+function extractOfficePageText(html: string, title?: string): string {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const grid = doc.querySelector('table.preview-grid');
+  if (!grid) return doc.body.textContent ?? '';
+  const lines: string[] = [];
+  const heading = doc.querySelector('h2')?.textContent?.trim() || title?.trim();
+  if (heading) lines.push(heading);
+  grid.querySelectorAll('tbody tr').forEach((tr) => {
+    const cells = Array.from(tr.querySelectorAll('td')).map((td) => (td.textContent ?? '').replace(/\s+/g, ' ').trim());
+    if (cells.some(Boolean)) lines.push(cells.join('\t'));
+  });
+  doc.querySelectorAll('p.preview-empty').forEach((p) => {
+    const note = p.textContent?.trim();
+    if (note) lines.push(`（${note}）`);
+  });
+  return lines.join('\n');
 }
 
 export function browserSource(url?: string, browserId?: string): ContextSource {

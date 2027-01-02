@@ -8,7 +8,7 @@
 //! backed by a compact on-disk snapshot, and never runs an unbounded DFS on the
 //! caller thread.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,8 @@ const SNAPSHOT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const SNAPSHOT_CANDIDATES_PER_NAME: usize = 3;
 const MAX_INDEX_DIRS: usize = 120_000;
 const SCAN_TIME_LIMIT: Duration = Duration::from_secs(30);
-const COLD_LOOKUP_BUDGET: Duration = Duration::from_millis(420);
+const COLD_LOOKUP_BUDGET: Duration = Duration::from_millis(800);
+const MAX_EXTRA_DATA_ROOTS: usize = 6;
 const LOOKUP_POLL_INTERVAL: Duration = Duration::from_millis(4);
 const REFRESH_INTERVAL_MS: u64 = 5 * 60 * 1000;
 const WORKSPACE_CONFIG_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -145,7 +146,8 @@ fn ext_is_indexable(ext: &str) -> bool {
         // images, documents, media, 3d models
             | "png" | "apng" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg"
             | "avif" | "tif" | "tiff" | "pdf" | "docx" | "doc" | "pptx" | "ppt" | "xlsx"
-            | "xls" | "mp4" | "webm" | "mov" | "mp3" | "wav" | "ogg" | "flac"
+            | "xls" | "xlsm" | "xlsb" | "xltx" | "xltm" | "xlt" | "xla" | "xlam" | "ods" | "et" | "tab"
+            | "mp4" | "webm" | "mov" | "mp3" | "wav" | "ogg" | "flac"
             | "glb" | "gltf" | "fbx" | "stl"
     )
 }
@@ -165,6 +167,7 @@ fn is_indexable_file_name(name: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 fn bare_lookup_name(path: &str, cwd: Option<&str>) -> Option<String> {
     let normalized = path.trim().replace('\\', "/");
     let trimmed = normalized.trim();
@@ -188,6 +191,59 @@ fn bare_lookup_name(path: &str, cwd: Option<&str>) -> Option<String> {
         return Some(file_name.to_string());
     }
     None
+}
+
+struct PreviewQuery {
+    name_lower: String,
+    original_name: String,
+    suffixes: Vec<String>,
+}
+
+fn build_preview_query(path: &str) -> Option<PreviewQuery> {
+    let trimmed = path.trim().trim_matches('"');
+    let without_rev = trimmed.split('#').next().unwrap_or(trimmed);
+    let mut without_line = without_rev;
+    for _ in 0..2 {
+        let Some(colon) = without_line.rfind(':') else { break };
+        let last_sep = without_line.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
+        if colon <= last_sep {
+            break;
+        }
+        let tail = &without_line[colon + 1..];
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            without_line = &without_line[..colon];
+        } else {
+            break;
+        }
+    }
+    let normalized = without_line.replace('\\', "/");
+    let mut clean = normalized.trim().trim_end_matches('/');
+    while let Some(rest) = clean.strip_prefix("./") {
+        clean = rest;
+    }
+    let segments: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    let name = (*segments.last()?).trim();
+    if !is_indexable_file_name(name) {
+        return None;
+    }
+    let lower_name = name.to_lowercase();
+    let mut suffixes = Vec::new();
+    if segments.len() >= 2 {
+        for k in (2..=segments.len().min(8)).rev() {
+            let raw = segments[segments.len() - k..].join("/");
+            let suffix = if cfg!(windows) {
+                format!("/{}", raw.to_lowercase())
+            } else {
+                format!("/{raw}")
+            };
+            suffixes.push(suffix);
+        }
+    }
+    Some(PreviewQuery {
+        name_lower: lower_name,
+        original_name: name.to_string(),
+        suffixes,
+    })
 }
 
 fn roots_signature(roots: &[PathBuf]) -> String {
@@ -236,10 +292,108 @@ fn parse_linked_folders(workspaces: &serde_json::Value, cwd: &str) -> Vec<PathBu
     folders
 }
 
-fn roots_for_cwd(cwd: &str) -> Vec<PathBuf> {
+fn is_data_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "config" | "configs" | "configuration" | "raw" | "table" | "tables" | "basetables"
+            | "datatables" | "docs" | "doc" | "documents" | "data" | "design" | "designs" | "excel"
+    ) || lower.contains("config")
+        || lower.contains("table")
+        || lower.contains("spreadsheet")
+        || name.contains("配置")
+        || name.contains("表格")
+        || name.contains("文档")
+}
+
+fn is_non_data_root_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "client" | "server" | "engine" | "unrealengine" | "source" | "sources" | "content"
+            | "tools" | "tool" | "thirdparty" | "third_party" | "external" | "externals"
+            | "vendor" | "sdk" | "packages" | "binaries" | "intermediate" | "saved" | "build"
+            | "builds" | "dist" | "out" | "target" | "programs"
+    )
+}
+
+/// Sibling config/table/doc directories outside `cwd` that commonly hold xlsx files.
+/// Prefer a `.p4config`-marked client root; without it look only two levels up and
+/// only in data-named directories so unrelated sibling projects are never scanned.
+fn extra_data_roots_for_cwd(cwd_path: &Path, primary_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut search_parents: Vec<(PathBuf, bool)> = Vec::new();
+    let mut p4_root: Option<PathBuf> = None;
+    for ancestor in cwd_path.ancestors().skip(1).take_while(|a| a.parent().is_some()).take(10) {
+        if ancestor.join(".p4config").is_file() {
+            p4_root = Some(ancestor.to_path_buf());
+            break;
+        }
+    }
+
+    if let Some(root) = p4_root {
+        search_parents.push((root, false));
+    } else {
+        for ancestor in cwd_path.ancestors().skip(1).take_while(|a| a.parent().is_some()).take(2) {
+            search_parents.push((ancestor.to_path_buf(), true));
+        }
+    }
+
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (parent, require_data_name) in search_parents {
+        let Ok(rd) = fs::read_dir(&parent) else { continue };
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+            if name.starts_with('.') || should_skip_dir_name(&name) {
+                continue;
+            }
+            if require_data_name {
+                if !is_data_dir_name(&name) {
+                    continue;
+                }
+            } else if !is_data_dir_name(&name) && is_non_data_root_name(&name) {
+                continue;
+            }
+            let child = entry.path();
+            let child_key = normalize_key(&child);
+            if path_is_within(cwd_path, &child_key) {
+                continue;
+            }
+            if primary_roots.iter().any(|root| {
+                let root_key = normalize_key(root);
+                path_is_within(&child, &root_key) || path_is_within(root, &child_key)
+            }) {
+                continue;
+            }
+            if out.iter().any(|existing| normalize_key(existing) == child_key) {
+                continue;
+            }
+            children.push(child);
+        }
+        children.sort_by_key(|path| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            (!is_data_dir_name(name), normalize_key(path))
+        });
+        for child in children {
+            if out.len() >= MAX_EXTRA_DATA_ROOTS {
+                break;
+            }
+            out.push(child);
+        }
+        if out.len() >= MAX_EXTRA_DATA_ROOTS {
+            break;
+        }
+    }
+    out
+}
+
+fn roots_for_cwd(cwd: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let cwd_path = PathBuf::from(cwd.trim());
     if cwd.trim().is_empty() || !cwd_path.is_dir() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     static CONFIG_CACHE: OnceLock<Mutex<Option<(Instant, serde_json::Value)>>> = OnceLock::new();
@@ -275,7 +429,7 @@ fn roots_for_cwd(cwd: &str) -> Vec<PathBuf> {
 
     let mut all: Vec<PathBuf> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    for candidate in std::iter::once(cwd_path).chain(linked.into_iter()) {
+    for candidate in std::iter::once(cwd_path.clone()).chain(linked.into_iter()) {
         if !candidate.is_dir() {
             continue;
         }
@@ -298,7 +452,8 @@ fn roots_for_cwd(cwd: &str) -> Vec<PathBuf> {
         })
         .cloned()
         .collect();
-    deduped
+    let extra = extra_data_roots_for_cwd(&cwd_path, &deduped);
+    (deduped, extra)
 }
 
 struct ScanShared {
@@ -315,6 +470,7 @@ struct ScanShared {
 struct NameIndex {
     cwd: PathBuf,
     roots: Vec<PathBuf>,
+    extra_root_keys: HashSet<String>,
     entries: Mutex<HashMap<String, Vec<PathBuf>>>,
     scanning: AtomicBool,
     complete: AtomicBool,
@@ -326,10 +482,23 @@ struct NameIndex {
 }
 
 impl NameIndex {
-    fn new(cwd: PathBuf, roots: Vec<PathBuf>, snapshot_path: Option<PathBuf>) -> Self {
+    fn new(
+        cwd: PathBuf,
+        primary_roots: Vec<PathBuf>,
+        extra_roots: Vec<PathBuf>,
+        snapshot_path: Option<PathBuf>,
+    ) -> Self {
+        let extra_root_keys: HashSet<String> = extra_roots.iter().map(|r| normalize_key(r)).collect();
+        let mut roots = primary_roots;
+        for extra in extra_roots {
+            if !roots.iter().any(|r| normalize_key(r) == normalize_key(&extra)) {
+                roots.push(extra);
+            }
+        }
         Self {
             cwd,
             roots,
+            extra_root_keys,
             entries: Mutex::new(HashMap::new()),
             scanning: AtomicBool::new(false),
             complete: AtomicBool::new(false),
@@ -362,11 +531,11 @@ impl NameIndex {
         }
     }
 
-    fn find_existing(&self, lower_name: &str, original_name: &str) -> Option<PathBuf> {
-        let candidates = {
-            let map = lock_unpoison(&self.entries);
-            map.get(lower_name).cloned()
-        }?;
+    fn best_scored_path(
+        &self,
+        candidates: Vec<PathBuf>,
+        original_name: &str,
+    ) -> Option<PathBuf> {
         if candidates.is_empty() {
             return None;
         }
@@ -408,6 +577,40 @@ impl NameIndex {
             }
         }
         None
+    }
+
+    #[cfg(test)]
+    fn find_existing(&self, lower_name: &str, original_name: &str) -> Option<PathBuf> {
+        let candidates = {
+            let map = lock_unpoison(&self.entries);
+            map.get(lower_name).cloned()
+        }?;
+        self.best_scored_path(candidates, original_name)
+    }
+
+    fn find_for_query(&self, query: &PreviewQuery) -> Option<PathBuf> {
+        let candidates = {
+            let map = lock_unpoison(&self.entries);
+            map.get(&query.name_lower).cloned()
+        }?;
+        for suffix in &query.suffixes {
+            let matching: Vec<PathBuf> = candidates
+                .iter()
+                .filter(|p| {
+                    let key = normalize_key(p);
+                    if cfg!(windows) {
+                        key.to_lowercase().ends_with(suffix.as_str())
+                    } else {
+                        key.ends_with(suffix.as_str())
+                    }
+                })
+                .cloned()
+                .collect();
+            if let Some(hit) = self.best_scored_path(matching, &query.original_name) {
+                return Some(hit);
+            }
+        }
+        self.best_scored_path(candidates, &query.original_name)
     }
 
     fn ensure_snapshot_loaded(&self) {
@@ -728,7 +931,26 @@ fn start_scan(index: &Arc<NameIndex>) {
     let mut normal = VecDeque::new();
     let mut deferred = VecDeque::new();
     let mut root_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut extra_roots: Vec<&PathBuf> = index
+        .roots
+        .iter()
+        .filter(|r| index.extra_root_keys.contains(&normalize_key(r)))
+        .collect();
+    // LIFO `high` pops from the back: push data-named extra roots last so `Config`
+    // lands ahead of generic sibling dirs and behind primary code dirs.
+    extra_roots.sort_by_key(|r| {
+        r.file_name()
+            .and_then(|n| n.to_str())
+            .map(is_data_dir_name)
+            .unwrap_or(false)
+    });
+    for root in extra_roots {
+        high.push_back(root.clone());
+    }
     for root in &index.roots {
+        if index.extra_root_keys.contains(&normalize_key(root)) {
+            continue;
+        }
         let Ok(rd) = fs::read_dir(root) else { continue };
         for entry in rd.flatten() {
             let Ok(ft) = entry.file_type() else { continue };
@@ -829,10 +1051,17 @@ fn get_index(cwd: &str) -> Option<Arc<NameIndex>> {
     // for the same workspace never spawn duplicate scan pools.
     let _create_guard = lock_unpoison(CACHE_LOCK.get_or_init(|| Mutex::new(())));
 
-    let roots = roots_for_cwd(cwd);
-    if roots.is_empty() {
+    let (primary_roots, extra_roots) = roots_for_cwd(cwd);
+    if primary_roots.is_empty() {
         return None;
     }
+    let mut all_roots = primary_roots.clone();
+    for extra in &extra_roots {
+        if !all_roots.iter().any(|r| normalize_key(r) == normalize_key(extra)) {
+            all_roots.push(extra.clone());
+        }
+    }
+    let roots = all_roots;
     let key = normalize_key(Path::new(cwd.trim()));
     let sig = roots_signature(&roots);
     let registry = INDEXES.get_or_init(|| Mutex::new(HashMap::new()));
@@ -845,7 +1074,12 @@ fn get_index(cwd: &str) -> Option<Arc<NameIndex>> {
         }
     }
     let snapshot_path = default_snapshot_path(&key, &roots);
-    let index = Arc::new(NameIndex::new(roots.first()?.clone(), roots, snapshot_path));
+    let index = Arc::new(NameIndex::new(
+        primary_roots.first()?.clone(),
+        primary_roots,
+        extra_roots,
+        snapshot_path,
+    ));
     let mut map = lock_unpoison(registry);
     if map.len() >= 64 && !map.contains_key(&key) {
         map.retain(|_, v| v.scanning.load(Ordering::Acquire));
@@ -862,15 +1096,11 @@ pub(crate) fn resolve_for_preview(path: &str, cwd: Option<&str>) -> Option<PathB
     if cwd_str.is_empty() {
         return None;
     }
-    let name = bare_lookup_name(path, Some(cwd_str))?;
-    if !is_indexable_file_name(&name) {
-        return None;
-    }
+    let query = build_preview_query(path)?;
     let index = get_index(cwd_str)?;
     index.ensure_snapshot_loaded();
 
-    let lower = name.to_lowercase();
-    if let Some(hit) = index.find_existing(&lower, &name) {
+    if let Some(hit) = index.find_for_query(&query) {
         if index.is_stale() {
             start_scan(&index);
         }
@@ -881,17 +1111,17 @@ pub(crate) fn resolve_for_preview(path: &str, cwd: Option<&str>) -> Option<PathB
         if index.is_stale() {
             start_scan(&index);
         }
-        return None;
+        return index.find_for_query(&query);
     }
 
     start_scan(&index);
     let deadline = Instant::now() + COLD_LOOKUP_BUDGET;
     loop {
-        if let Some(hit) = index.find_existing(&lower, &name) {
+        if let Some(hit) = index.find_for_query(&query) {
             return Some(hit);
         }
-        if index.phase1_done.load(Ordering::Acquire) || !index.scanning.load(Ordering::Acquire) {
-            return index.find_existing(&lower, &name);
+        if index.complete.load(Ordering::Acquire) || !index.scanning.load(Ordering::Acquire) {
+            return index.find_for_query(&query);
         }
         if Instant::now() >= deadline {
             return None;
@@ -925,6 +1155,75 @@ mod tests {
     }
 
     #[test]
+    fn query_matches_bare_suffix_and_rev_suffix() {
+        let bare = build_preview_query("h.画质分级系统.xlsx#13").unwrap();
+        assert_eq!(bare.original_name, "h.画质分级系统.xlsx");
+        assert!(bare.suffixes.is_empty());
+
+        let depot = build_preview_query("//MoonGame/development/Config/Raw/BaseTables/h.画质分级系统.xlsx").unwrap();
+        assert_eq!(depot.name_lower, "h.画质分级系统.xlsx".to_lowercase());
+        assert!(depot.suffixes.contains(&"/config/raw/basetables/h.画质分级系统.xlsx".to_string()));
+
+        let line = build_preview_query("src/Foo.cpp:42:3").unwrap();
+        assert_eq!(line.original_name, "Foo.cpp");
+        assert!(line.suffixes.contains(&"/src/foo.cpp".to_string()));
+        assert!(build_preview_query("folder-only").is_none());
+    }
+
+    #[test]
+    fn extra_data_roots_picks_p4_config_not_client_or_sibling_projects() {
+        let base = temp_root("extra-roots");
+        let p4_root = base.join("moon_game");
+        let cwd = p4_root.join("Client").join("Game");
+        let config = p4_root.join("Config");
+        let server = p4_root.join("Server");
+        let other_project = base.join("other_project").join("Config");
+        for d in [&cwd, &config, &server, &other_project] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(p4_root.join(".p4config"), "P4CLIENT=test\n").unwrap();
+
+        let extra = extra_data_roots_for_cwd(&cwd, std::slice::from_ref(&cwd));
+        assert!(extra.contains(&config), "P4 根的 Config 应纳入: {extra:?}");
+        assert!(!extra.contains(&server), "Server 代码目录不应纳入: {extra:?}");
+        assert!(!extra.contains(&other_project), "兄弟项目不应纳入: {extra:?}");
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn suffix_query_finds_file_outside_cwd_in_extra_root() {
+        let root = temp_root("suffix-extra");
+        let cwd = root.join("Client").join("Game");
+        let tables = root.join("Config").join("Raw").join("BaseTables");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&tables).unwrap();
+        let file = tables.join("h.画质分级系统.xlsx");
+        fs::write(&file, "pk").unwrap();
+
+        let index = NameIndex::new(
+            cwd.clone(),
+            vec![cwd],
+            vec![root.join("Config")],
+            None,
+        );
+        // Scan extra root directly through the same worker lane used by start_scan.
+        for entry in fs::read_dir(&tables).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let name = p.file_name().unwrap().to_str().unwrap().to_lowercase();
+                index.insert_batch(vec![(name, p)]);
+            }
+        }
+        let q = build_preview_query("Raw/BaseTables/h.画质分级系统.xlsx").unwrap();
+        assert_eq!(index.find_for_query(&q).as_deref(), Some(file.as_path()));
+        let bare = build_preview_query("h.画质分级系统.xlsx").unwrap();
+        assert_eq!(index.find_for_query(&bare).as_deref(), Some(file.as_path()));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn linked_folders_picked_from_longest_matching_workspace() {
         let json: serde_json::Value = serde_json::from_str(
             r#"[
@@ -953,7 +1252,7 @@ mod tests {
         fs::write(&inter_file, "skip\n").unwrap();
         fs::write(&content_file, "print(1)\n").unwrap();
 
-        let index = Arc::new(NameIndex::new(root.clone(), vec![root.clone()], None));
+        let index = Arc::new(NameIndex::new(root.clone(), vec![root.clone()], Vec::new(), None));
         start_scan(&index);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !index.complete.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -986,6 +1285,7 @@ mod tests {
         let index = Arc::new(NameIndex::new(
             root.clone(),
             vec![root.clone()],
+            Vec::new(),
             Some(snap_path.clone()),
         ));
         start_scan(&index);
@@ -998,6 +1298,7 @@ mod tests {
         let reloaded = Arc::new(NameIndex::new(
             root.clone(),
             vec![root.clone()],
+            Vec::new(),
             Some(snap_path.clone()),
         ));
         reloaded.ensure_snapshot_loaded();
@@ -1021,7 +1322,12 @@ mod tests {
         fs::write(&cwd_file, "1\n").unwrap();
         fs::write(&linked_file, "2\n").unwrap();
 
-        let index = NameIndex::new(root.clone(), vec![root.clone(), linked.clone()], None);
+        let index = NameIndex::new(
+            root.clone(),
+            vec![root.clone(), linked.clone()],
+            Vec::new(),
+            None,
+        );
         index.insert_batch(vec![
             ("dup_name_test.h".to_string(), linked_file),
             ("dup_name_test.h".to_string(), cwd_file.clone()),

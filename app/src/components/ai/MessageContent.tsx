@@ -1,4 +1,4 @@
-import { memo, useMemo } from 'react';
+import { memo, Fragment, useMemo } from 'react';
 import { segmentMessage } from './lib/segmenter';
 import { TOOL_CLOSE } from './lib/toolEvent';
 import Markdown from './Markdown';
@@ -17,6 +17,11 @@ import MessageReferences from './MessageReferences';
 import { sourcesFromMessageTools, type ReferenceSource } from '@/lib/messageReferences';
 import { admitAndMergeSources } from './lib/referenceAdmission';
 import { useMessageReferences } from './lib/useMessageReferences';
+import {
+  AsciiCaret,
+  AsciiPhaseDivider,
+  AsciiTtftSignalLock,
+} from './AsciiStreamWidgets';
 
 
 /**
@@ -69,7 +74,7 @@ function MessageContentImpl({
   const references = useMessageReferences(text, admittedSources, streaming, collectReferences);
 
   if (segments.length === 0 && !isSkillReviewVisible(skillLearning)) {
-    return streaming ? <span className="ai-caret" aria-hidden /> : null;
+    return streaming ? <AsciiTtftSignalLock locale={locale} /> : null;
   }
 
   // Only the final answer segment is "live"; earlier answers are already sealed
@@ -100,7 +105,7 @@ function MessageContentImpl({
             />
           </div>
         )}
-        {groupExecutionSegments(segments).map((seg) => {
+        {groupExecutionSegments(segments).map((seg, groupIdx, grouped) => {
           const i = seg.index;
           if (seg.type === 'execution') {
             return (
@@ -114,20 +119,27 @@ function MessageContentImpl({
               />
             );
           }
+          const followsExecution =
+            streaming &&
+            i === lastIdx &&
+            groupIdx > 0 &&
+            grouped[groupIdx - 1]?.type === 'execution';
           return (
-            <div key={`a${i}`} className="ai-answer-sep relative">
-              <Markdown
-                citations
-                text={seg.text}
-                streaming={streaming && i === lastAnswerIdx}
-                onOpenFile={onOpenFile}
-                cwd={cwd}
-                searchState={searchState}
-              />
-              {streaming && i === lastIdx && (
-                <span className="ai-caret ai-caret--trailing" aria-hidden />
-              )}
-            </div>
+            <Fragment key={`a${i}`}>
+              {followsExecution && <AsciiPhaseDivider active={streaming} />}
+              <div className="ai-answer-sep relative">
+                <Markdown
+                  citations
+                  text={seg.text}
+                  streaming={streaming && i === lastAnswerIdx}
+                  liveFrontier={streaming && i === lastIdx}
+                  onOpenFile={onOpenFile}
+                  cwd={cwd}
+                  searchState={searchState}
+                />
+                {streaming && i === lastIdx && <AsciiCaret trailing />}
+              </div>
+            </Fragment>
           );
         })}
         </MessageReferences>

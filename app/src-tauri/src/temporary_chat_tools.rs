@@ -1,4 +1,4 @@
-use super::{project, ChatProtocol};
+use super::{project, web, ChatProtocol};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -201,48 +201,32 @@ impl ToolRound {
         Ok(calls.len())
     }
 
-    pub(super) fn execute(
+    pub(super) async fn execute(
         self,
         protocol: ChatProtocol,
         text: String,
         project: &project::Project,
-        mut on_status: impl FnMut(String),
+        mut on_status: impl FnMut(String) + Send,
     ) -> Vec<Value> {
-        let mut execute_call = |name: &str, input: Value| {
-            on_status(describe_tool_call(name, &input));
-            match project::run(project, name, input) {
-                Ok(value) => {
-                    let wire = value.to_string();
-                    if wire.len() <= 24_000 {
-                        (wire, false)
-                    } else {
-                        ("工具输出过大，请缩小目录或行号范围".into(), true)
-                    }
-                }
-                Err(error) => (json!({"error":error}).to_string(), true),
-            }
-        };
         if protocol == ChatProtocol::Gemini {
-            let results: Vec<_> = self
-                .gemini_parts
-                .iter()
-                .filter_map(|part| {
-                    let call = part.get("functionCall")?;
-                    let name = call["name"].as_str().expect("validated function call");
-                    let input = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                    let (output, error) = execute_call(name, input);
-                    let response = if error {
-                        json!({"error":output})
-                    } else {
-                        json!({"output":output})
-                    };
-                    let mut result = json!({"name":name,"response":response});
-                    if let Some(id) = call["id"].as_str() {
-                        result["id"] = json!(id);
-                    }
-                    Some(json!({"functionResponse":result}))
-                })
-                .collect();
+            let mut results = Vec::new();
+            for part in &self.gemini_parts {
+                let Some(call) = part.get("functionCall") else { continue };
+                let name = call["name"].as_str().expect("validated function call");
+                let input = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                on_status(describe_tool_call(name, &input));
+                let (output, error) = run_one(project, name, input).await;
+                let response = if error {
+                    json!({"error":output})
+                } else {
+                    json!({"output":output})
+                };
+                let mut result = json!({"name":name,"response":response});
+                if let Some(id) = call["id"].as_str() {
+                    result["id"] = json!(id);
+                }
+                results.push(json!({"functionResponse":result}));
+            }
             return vec![
                 json!({"role":"model","parts":self.gemini_parts}),
                 json!({"role":"user","parts":results}),
@@ -257,7 +241,8 @@ impl ToolRound {
                 } else {
                     serde_json::from_str(&call.arguments).unwrap_or(Value::Null)
                 };
-                let (output, error) = execute_call(&call.name, input.clone());
+                on_status(describe_tool_call(&call.name, &input));
+                let (output, error) = run_one(project, &call.name, input.clone()).await;
                 let replay_input = if input.is_object() { input } else { json!({}) };
                 blocks.insert(index, json!({"type":"tool_use", "id":call.id, "name":call.name, "input":replay_input}));
                 results.push(json!({"type":"tool_result", "tool_use_id":call.id, "content":output, "is_error":error}));
@@ -276,7 +261,8 @@ impl ToolRound {
             let mut results = Vec::new();
             for call in self.openai_calls.into_values() {
                 let input: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                let (output, _) = execute_call(&call.name, input);
+                on_status(describe_tool_call(&call.name, &input));
+                let (output, _) = run_one(project, &call.name, input).await;
                 calls.push(json!({ "id":call.id, "type":"function", "function":{"name":call.name,"arguments":call.arguments} }));
                 results.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));
             }
@@ -377,8 +363,44 @@ fn short_path_label(path: &str) -> String {
     short_label(&compact, 48)
 }
 
-fn describe_tool_call(name: &str, input: &Value) -> String {
+async fn run_one(project: &project::Project, name: &str, input: Value) -> (String, bool) {
+    if web::is_web_tool(name) {
+        return match web::run(name, input).await {
+            Ok(value) => {
+                let wire = value.to_string();
+                if wire.len() <= 24_000 { (wire, false) } else { ("工具输出过大，请缩小范围".into(), true) }
+            }
+            Err(error) => (json!({"error":error}).to_string(), true),
+        };
+    }
+    let proj = project.clone();
+    let tool_name = name.to_owned();
+    match tauri::async_runtime::spawn_blocking(move || project::run(&proj, &tool_name, input)).await {
+        Ok(Ok(value)) => {
+            let wire = value.to_string();
+            if wire.len() <= 24_000 { (wire, false) } else { ("工具输出过大，请缩小目录或行号范围".into(), true) }
+        }
+        Ok(Err(error)) => (json!({"error":error}).to_string(), true),
+        Err(_) => (json!({"error":"本地读取任务异常中断"}).to_string(), true),
+    }
+}
+
+pub(super) fn describe_tool_call(name: &str, input: &Value) -> String {
     match name {
+        "web_search" => {
+            let query = input["query"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            match query {
+                Some(query) => format!("正在联网搜索「{}」…", short_label(query, 32)),
+                None => "正在联网搜索…".into(),
+            }
+        }
+        "web_fetch" => {
+            let url = input["url"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            match url {
+                Some(url) => format!("正在读取网页 {}…", short_label(url, 48)),
+                None => "正在读取网页…".into(),
+            }
+        }
         "list_project_files" => {
             let dir = input["directory"].as_str().map(str::trim).filter(|s| !s.is_empty() && *s != ".");
             match dir {
@@ -399,7 +421,7 @@ fn describe_tool_call(name: &str, input: &Value) -> String {
             let path = input["path"].as_str().map(str::trim).filter(|s| !s.is_empty());
             match path {
                 Some(path) => format!("正在读取 {}…", short_path_label(path)),
-                None => "正在读取项目文件…".into(),
+                None => "正在读取文件…".into(),
             }
         }
         "query_project_history" => {

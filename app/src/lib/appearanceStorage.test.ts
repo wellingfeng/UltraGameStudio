@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_APPEARANCE_SETTINGS,
+  DEFAULT_EXECUTION_STEP_FX,
   DEFAULT_FONT_FAMILY_ID,
   DEFAULT_FONT_SIZE_PX,
+  DEFAULT_STREAM_ASCII_CARET,
+  DEFAULT_STREAM_ASCII_INTENSITY,
+  DEFAULT_STREAM_TEXT_FX,
 } from './appearance';
 
 const disk = new Map<string, string>();
@@ -61,6 +65,10 @@ describe('appearanceStorage', () => {
       streamSchemeId: 'current',
       fontFamilyId: 'cjk',
       fontSizePx: 18,
+      streamAsciiIntensity: DEFAULT_STREAM_ASCII_INTENSITY,
+      streamAsciiCaret: DEFAULT_STREAM_ASCII_CARET,
+      streamTextFx: DEFAULT_STREAM_TEXT_FX,
+      executionStepFx: DEFAULT_EXECUTION_STEP_FX,
     });
     await flushWrites();
 
@@ -69,6 +77,10 @@ describe('appearanceStorage', () => {
       streamSchemeId: 'current',
       fontFamilyId: 'cjk',
       fontSizePx: 18,
+      streamAsciiIntensity: DEFAULT_STREAM_ASCII_INTENSITY,
+      streamAsciiCaret: DEFAULT_STREAM_ASCII_CARET,
+      streamTextFx: DEFAULT_STREAM_TEXT_FX,
+      executionStepFx: DEFAULT_EXECUTION_STEP_FX,
     });
     expect(window.localStorage.getItem(APPEARANCE_STORAGE_KEY)).toContain(
       stylePresetId,
@@ -104,6 +116,10 @@ describe('appearanceStorage', () => {
       streamSchemeId: 'current',
       fontFamilyId: 'system',
       fontSizePx: 17,
+      streamAsciiIntensity: DEFAULT_STREAM_ASCII_INTENSITY,
+      streamAsciiCaret: DEFAULT_STREAM_ASCII_CARET,
+      streamTextFx: DEFAULT_STREAM_TEXT_FX,
+      executionStepFx: DEFAULT_EXECUTION_STEP_FX,
     });
     await flushWrites();
 
@@ -123,6 +139,10 @@ describe('appearanceStorage', () => {
       streamSchemeId: 'current',
       fontFamilyId: DEFAULT_FONT_FAMILY_ID,
       fontSizePx: DEFAULT_FONT_SIZE_PX,
+      streamAsciiIntensity: DEFAULT_STREAM_ASCII_INTENSITY,
+      streamAsciiCaret: DEFAULT_STREAM_ASCII_CARET,
+      streamTextFx: DEFAULT_STREAM_TEXT_FX,
+      executionStepFx: DEFAULT_EXECUTION_STEP_FX,
     });
   });
 });

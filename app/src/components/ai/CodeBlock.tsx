@@ -9,6 +9,8 @@ import FileChip, { type OpenFileFn } from './FileChip';
 import { parseFileRef, type FileRef } from './lib/filePath';
 import { useStore } from '@/store/useStore';
 import { t } from '@/lib/i18n';
+import { AsciiBlockCrystallizer } from './AsciiStreamWidgets';
+import { useStreamAsciiConfig } from './lib/asciiStream';
 import {
   hasBoxDrawing,
   isAsciiTableSep,
@@ -59,11 +61,16 @@ export default function CodeBlock({
   node,
   onOpenFile,
   cwd,
+  streamingFence = false,
 }: {
   node?: HastNode;
   onOpenFile?: OpenFileFn;
   cwd?: string;
+  /** True while this fenced block is the trailing unclosed fence being streamed. */
+  streamingFence?: boolean;
 }) {
+  const locale = useStore((s) => s.locale);
+  const asciiCfg = useStreamAsciiConfig();
   const raw = useMemo(() => nodeText(node).replace(/\n$/, ''), [node]);
   const lang = languageOf(node);
   const normalizedLang = lang?.toLowerCase() ?? null;
@@ -71,6 +78,29 @@ export default function CodeBlock({
   // Defensive: react-markdown normally supplies `node`, but if a future plugin
   // strips it we still render a plain pre without chrome.
   if (!node) return <pre className="ai-code__scroll" />;
+
+  // While a structured block (mermaid/svg/worldmodel/comfy) is still streaming
+  // (fence unclosed), show the ASCII wireframe crystallizer instead of flashing
+  // partial-syntax parse errors on every token.
+  if (
+    streamingFence &&
+    asciiCfg.richEnabled &&
+    (normalizedLang === 'mermaid' ||
+      normalizedLang === 'mmd' ||
+      normalizedLang === 'svg' ||
+      normalizedLang === 'comfyui' ||
+      normalizedLang === 'comfy' ||
+      normalizedLang === 'worldmodel' ||
+      normalizedLang === 'world')
+  ) {
+    return (
+      <AsciiBlockCrystallizer
+        kind={normalizedLang}
+        code={raw}
+        locale={locale}
+      />
+    );
+  }
 
   if (normalizedLang === 'mermaid' || normalizedLang === 'mmd') {
     return <MermaidBlock code={raw} />;
@@ -105,7 +135,7 @@ export default function CodeBlock({
     // 走 RawCodeBlock + auto-detect 给高亮；否则保持 PlainTextBlock，
     // 避免把中文散文/ASCII 框图误判成代码并染上 hljs 颜色。
     if (lang === null && looksLikeCode(raw)) {
-      return <RawCodeBlock raw={raw} language={null} />;
+      return <RawCodeBlock raw={raw} language={null} streaming={streamingFence} />;
     }
     // 纯文件引用块：AI 把生成的文件绝对路径（word/pdf/ppt/html 等）包进一个
     // 无语言或 text/txt 的 fence 时，上面不会命中代码高亮，PlainTextBlock 会把它
@@ -124,7 +154,7 @@ export default function CodeBlock({
     return <PlainTextBlock raw={raw} />;
   }
 
-  return <RawCodeBlock raw={raw} language={lang} />;
+  return <RawCodeBlock raw={raw} language={lang} streaming={streamingFence} />;
 }
 
 /**

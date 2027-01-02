@@ -353,47 +353,65 @@ pub(super) fn push_effort_args(args: &mut Vec<String>, thinking_level: Option<&s
     }
 }
 
-fn readonly_chat_settings(allow_project_read: bool) -> String {
-    let mut deny = vec![
+fn readonly_chat_settings(_allow_project_read: bool) -> String {
+    let deny = vec![
         "write_file(*)",
-        "read_url(*)",
+        "write_to_file(*)",
+        "edit_file(*)",
+        "replace_file_content(*)",
+        "multi_replace_file_content(*)",
+        "notebook_edit(*)",
+        "notebook_execution(*)",
+        "sed_file(*)",
         "execute_url(*)",
         "download_url(*)",
         "mcp(*)",
+        "call_mcp_tool(*)",
+        "generate_image(*)",
+        "run_workflow(*)",
     ];
-    let mut allow = Vec::new();
-    if allow_project_read {
-        // Read-only commands only: SAFE_ARGS bars chaining, redirection, and
-        // command substitution outside quotes while allowing regex syntax like
-        // `|` and `()` inside quoted arguments. Double quotes still forbid `$`
-        // and `` ` `` to block expansion/subshells and PowerShell escaping.
-        // Character classes keep PowerShell cmdlets case-insensitive without
-        // relying on regex inline flags the CLI engine may not support.
-        const SAFE_ARGS: &str =
-            r#"(?:[^;|&><`$()'"\r\n]+|"[^"`$\r\n]*"|'[^'\r\n]*')+"#;
-        // sed/awk/sort/tee/tar 等被排除：它们靠自身参数即可写文件或执行命令
-        // （sed -i、awk system()、sort -o、find -exec），SAFE_ARGS 挡不住。
-        const READ_COMMANDS: &str = concat!(
-            "rg|grep|cat|type|head|tail|more|less|wc|jq|findstr|fd|dir|ls|tree",
-            "|echo|pwd|which|where|uniq|cut|tr|diff|du|df|file|stat|basename|dirname|realpath",
-            "|[Gg]et-[Cc]hild[Ii]tem|[Gg]et-[Cc]ontent|[Gg]et-[Ii]tem|[Gg]et-[Ll]ocation",
-            "|[Ss]elect-[Ss]tring|[Ss]elect-[Oo]bject|[Ss]ort-[Oo]bject|[Gg]roup-[Oo]bject",
-            "|[Ww]here-[Oo]bject|[Mm]easure-[Oo]bject|[Cc]ompare-[Oo]bject",
-            "|[Ff]ormat-[Tt]able|[Ff]ormat-[Ll]ist|[Oo]ut-[Ss]tring",
-            "|[Tt]est-[Pp]ath|[Rr]esolve-[Pp]ath",
-            "|git\\s+(?:grep|status|log|show|diff|ls-files|blame|ls-tree",
-            "|rev-parse|describe|reflog|shortlog|whatchanged)",
-            "|p4\\s+(?:info|opened|filelog|changes|describe|diff|diff2|annotate|where|fstat)",
-        );
-        let chain = format!(
-            "^(?:{READ_COMMANDS})(\\s+{SAFE_ARGS})?(?:\\s*\\|\\s*(?:{READ_COMMANDS})(\\s+{SAFE_ARGS})?)*$"
-        );
-        allow.push(format!("command(regex:{chain})"));
-        allow.push(format!("unsandboxed(regex:{chain})"));
-    } else {
-        deny.push("command(*)");
-        deny.push("read_file(*)");
-    }
+    // Read-only commands only: SAFE_ARGS bars chaining, redirection, and
+    // command substitution outside quotes while allowing regex syntax like
+    // `|` and `()` inside quoted arguments. Double quotes still forbid `$`
+    // and `` ` `` to block expansion/subshells and PowerShell escaping.
+    // Character classes keep PowerShell cmdlets case-insensitive without
+    // relying on regex inline flags the CLI engine may not support.
+    const SAFE_ARGS: &str =
+        r#"(?:[^;|&><`$()'"\r\n]+|"[^"`$\r\n]*"|'[^'\r\n]*')+"#;
+    // sed/awk/sort/tee/tar 等被排除：它们靠自身参数即可写文件或执行命令
+    // （sed -i、awk system()、sort -o、find -exec），SAFE_ARGS 挡不住。
+    const READ_COMMANDS: &str = concat!(
+        "rg|grep|cat|type|head|tail|more|less|wc|jq|findstr|fd|dir|ls|tree",
+        "|echo|pwd|which|where|uniq|cut|tr|diff|du|df|file|stat|basename|dirname|realpath",
+        "|[Gg]et-[Cc]hild[Ii]tem|[Gg]et-[Cc]ontent|[Gg]et-[Ii]tem|[Gg]et-[Ll]ocation",
+        "|[Ss]elect-[Ss]tring|[Ss]elect-[Oo]bject|[Ss]ort-[Oo]bject|[Gg]roup-[Oo]bject",
+        "|[Ww]here-[Oo]bject|[Mm]easure-[Oo]bject|[Cc]ompare-[Oo]bject",
+        "|[Ff]ormat-[Tt]able|[Ff]ormat-[Ll]ist|[Oo]ut-[Ss]tring",
+        "|[Tt]est-[Pp]ath|[Rr]esolve-[Pp]ath",
+        "|git(?:\\s+(?:-C\\s+[^;\\s|&><`$()'\"\\r\\n]+|--no-pager|--no-optional-locks))*\\s+(?:grep|status|log|show|diff|ls-files|blame|ls-tree",
+        "|rev-parse|describe|reflog|shortlog|whatchanged|ls-remote)",
+        "|p4\\s+(?:info|opened|filelog|changes|describe|diff|diff2|annotate|where|fstat)",
+    );
+    let chain = format!(
+        "^(?:{READ_COMMANDS})(\\s+{SAFE_ARGS})?(?:\\s*\\|\\s*(?:{READ_COMMANDS})(\\s+{SAFE_ARGS})?)*$"
+    );
+    let allow = vec![
+        "read_file(*)".to_string(),
+        "view_file(*)".to_string(),
+        "list_dir(*)".to_string(),
+        "find_by_name(*)".to_string(),
+        "grep_search(*)".to_string(),
+        "codebase_search(*)".to_string(),
+        "search_files(*)".to_string(),
+        "read_url(*)".to_string(),
+        "read_url_content(*)".to_string(),
+        "google_search(*)".to_string(),
+        "web_search(*)".to_string(),
+        "web_fetch(*)".to_string(),
+        "search_web(*)".to_string(),
+        format!("command(regex:{chain})"),
+        format!("unsandboxed(regex:{chain})"),
+    ];
     json!({
         "toolPermission": "request-review",
         "permissions": {
@@ -1553,9 +1571,23 @@ mod tests {
         let settings: Value = serde_json::from_str(&without_project[settings_idx + 1]).unwrap();
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         let allow = settings["permissions"]["allow"].as_array().unwrap();
-        assert!(deny.iter().any(|v| v == "command(*)"));
-        assert!(deny.iter().any(|v| v == "read_file(*)"));
-        assert!(allow.is_empty());
+        for blocked in [
+            "command(*)", "read_file(*)", "read_url(*)", "google_search(*)",
+        ] {
+            assert!(!deny.iter().any(|v| v == blocked), "{blocked}");
+        }
+        for blocked in [
+            "write_file(*)", "write_to_file(*)", "replace_file_content(*)",
+            "multi_replace_file_content(*)", "notebook_edit(*)", "download_url(*)",
+            "execute_url(*)", "mcp(*)", "sed_file(*)", "notebook_execution(*)", "call_mcp_tool(*)",
+        ] {
+            assert!(deny.iter().any(|v| v == blocked), "{blocked}");
+        }
+        for granted in ["read_file(*)", "read_url(*)", "read_url_content(*)", "search_web(*)", "google_search(*)", "list_dir(*)"] {
+            assert!(allow.iter().any(|v| v == granted), "{granted}");
+        }
+        assert!(allow.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("command(regex:"))));
+        assert!(deny.iter().any(|v| v == "edit_file(*)"));
     }
 
     #[test]

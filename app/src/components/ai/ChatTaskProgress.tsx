@@ -5,6 +5,8 @@ import type { Locale } from '@/lib/i18n';
 import type { OpenFileFn } from './FileChip';
 import FileChip from './FileChip';
 import TerminalLog from './TerminalLog';
+import { AsciiOscilloscope } from './AsciiStreamWidgets';
+import { useStreamAsciiConfig } from './lib/asciiStream';
 import './ChatTaskProgress.css';
 
 const labels = {
@@ -27,14 +29,17 @@ function Glyph({ status }: { status: ChatTaskStatus }) {
   return <Circle size={12} className="shrink-0 text-fg-faint" aria-hidden />;
 }
 
-export default function ChatTaskProgress({ progress, jobs = [], active, locale, onOpenFile, cwd }: {
+export default function ChatTaskProgress({ progress, jobs = [], active, locale, onOpenFile, cwd, streamChars = 0 }: {
   progress: Progress;
   jobs?: BackgroundJobDetail[];
   active: boolean;
   locale: Locale;
   onOpenFile?: OpenFileFn;
   cwd?: string;
+  /** Optional cumulative streamed char count from active assistant message for throughput oscilloscope. */
+  streamChars?: number;
 }) {
+  const asciiCfg = useStreamAsciiConfig();
   const [open, setOpen] = useState(false);
   const [now, setNow] = useState(Date.now);
   const bodyId = useId();
@@ -80,7 +85,11 @@ export default function ChatTaskProgress({ progress, jobs = [], active, locale, 
         <ChevronRight size={13} className={open ? 'shrink-0 rotate-90' : 'shrink-0'} aria-hidden />
         <ListTodo size={14} className="shrink-0" aria-hidden />
         <span className="shrink-0 tabular-nums">{tasks.length > 0 ? `${zh ? '任务' : 'Tasks'} ${completed}/${tasks.length}` : (zh ? '进行中' : 'Running')}</span>
-        <RunningDots label={zh ? '任务进行中' : 'Tasks running'} />
+        {asciiCfg.enabled ? (
+          <AsciiOscilloscope active={running} streamChars={streamChars} />
+        ) : (
+          <RunningDots label={zh ? '任务进行中' : 'Tasks running'} />
+        )}
         {jobs.length > 0 && <span className="shrink-0 text-fg-faint">{zh ? '后台' : 'Jobs'} {jobs.filter((job) => job.status === 'success').length}/{jobs.length}</span>}
         <span className="min-w-0 flex-1 truncate" title={current}>{current}</span>
         {failed > 0 && <span className="shrink-0 text-status-error">{failed} {zh ? '失败' : 'failed'}</span>}

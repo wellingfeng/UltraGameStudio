@@ -6,6 +6,7 @@ import ProjectFileTree from '@/panels/ProjectFileTree';
 import FilePreviewLightboxHost from '@/components/ai/FilePreviewLightboxHost';
 import ScheduledTaskRunner from '@/components/ScheduledTaskRunner';
 import MessagePlatformRunner from '@/components/MessagePlatformRunner';
+import BotRunner from '@/components/BotRunner';
 import BackgroundJobRunner from '@/components/BackgroundJobRunner';
 import SkillLearningRecovery from '@/components/SkillLearningRecovery';
 import StatusBar from '@/components/StatusBar';
@@ -69,6 +70,7 @@ export default function App() {
       <TitleBarLayout sidebarOpen={sidebarOpen} onToggleSidebar={() => setSidebarOpen((open) => !open)} locale={locale} projectRun={<ProjectRunToolbar />}>
         <ScheduledTaskRunner />
         <MessagePlatformRunner />
+        <BotRunner />
         <BackgroundJobRunner />
         <SkillLearningRecovery />
         <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">

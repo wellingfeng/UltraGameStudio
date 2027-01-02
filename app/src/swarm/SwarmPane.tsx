@@ -13,6 +13,7 @@ const SWARM_PANE_WIDTH_KEY = 'ultragamestudio.swarmPaneWidth.v1';
 interface SwarmPaneProps {
   chatSessionKey: string;
   selection?: GatewaySelection;
+  embedded?: boolean;
 }
 
 function loadSavedWidth(): number | null {
@@ -26,7 +27,7 @@ function loadSavedWidth(): number | null {
   }
 }
 
-export default function SwarmPane({ chatSessionKey, selection }: SwarmPaneProps) {
+export default function SwarmPane({ chatSessionKey, selection, embedded = false }: SwarmPaneProps) {
   const paneOpen = useSwarmStore((s) => s.paneOpen);
   const activeTab = useSwarmStore((s) => s.activeTab);
   const selectedMemberName = useSwarmStore((s) => s.selectedMemberName);
@@ -76,34 +77,36 @@ export default function SwarmPane({ chatSessionKey, selection }: SwarmPaneProps)
     markBoardRead(chatSessionKey);
   }, [chatSessionKey, markBoardRead]);
 
-  if (!paneOpen || !session) return null;
+  if (!session || (!paneOpen && !embedded)) return null;
 
   const isLive = session.status === 'planning' || session.status === 'running';
   const subagentCount = session.members.filter((m) => m.role !== 'coordinator').length;
 
   return (
     <aside
-      className="ugs-swarm-pane"
+      className={`ugs-swarm-pane${embedded ? ' ugs-swarm-pane--embedded' : ''}`}
       aria-label="Swarm UI"
       data-testid="swarm-pane"
       style={
-        width === null
+        embedded || width === null
           ? undefined
           : ({ '--ugs-swarm-pane-width': `${width}px` } as CSSProperties)
       }
     >
-      <div
-        className="ugs-swarm-resize-handle"
-        data-dragging={dragging}
-        onMouseDown={(e) => {
-          const paneEl = e.currentTarget.parentElement;
-          dragRef.current = {
-            startX: e.clientX,
-            startWidth: paneEl ? paneEl.getBoundingClientRect().width : 460,
-          };
-          setDragging(true);
-        }}
-      />
+      {!embedded && (
+        <div
+          className="ugs-swarm-resize-handle"
+          data-dragging={dragging}
+          onMouseDown={(e) => {
+            const paneEl = e.currentTarget.parentElement;
+            dragRef.current = {
+              startX: e.clientX,
+              startWidth: paneEl ? paneEl.getBoundingClientRect().width : 460,
+            };
+            setDragging(true);
+          }}
+        />
+      )}
 
       <header className="ugs-swarm-header">
         <div className="ugs-swarm-title-group">
@@ -128,15 +131,17 @@ export default function SwarmPane({ chatSessionKey, selection }: SwarmPaneProps)
               <Square size={13} />
             </button>
           )}
-          <button
-            type="button"
-            className="ugs-swarm-icon-btn"
-            title="Close Swarm UI"
-            aria-label="Close Swarm UI"
-            onClick={closePane}
-          >
-            <X size={15} />
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              className="ugs-swarm-icon-btn"
+              title="Close Swarm UI"
+              aria-label="Close Swarm UI"
+              onClick={closePane}
+            >
+              <X size={15} />
+            </button>
+          )}
         </div>
       </header>
 

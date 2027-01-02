@@ -4,29 +4,37 @@ import { authorizeDroppedPaths } from '@/lib/droppedPathAccess';
 import { t } from '@/lib/i18n';
 import { THINKING_LEVEL_DEFAULT_ID, thinkingLevelLabelKey } from '@/lib/thinkingLevels';
 import {
+  isTemporaryChatVisualsEnabled,
   loadTemporaryChatModels,
   loadTemporaryChatSettings,
+  saveTemporaryChatSettings,
   TEMPORARY_CHAT_SETTINGS_CHANGED,
   temporaryChatModelIndex,
   temporaryChatThinking,
   temporaryChatThinkingOptions,
   temporaryChatThinkingSource,
+  temporaryChatVisualTheme,
   type ChatModel,
   type TemporaryChatModelSelection,
   type TemporaryChatThinking,
+  type TemporaryChatVisualTheme,
 } from '@/lib/temporaryChatSettings';
 import type { ChatContext, ContextSource } from './context';
+import { collectTemporaryChatInputEntries, selectInputRecommendations, type InputHistoryEntry } from './inputRecommendations';
 import { chatSessions, type ChatSession, type ChatSessions } from './sessions';
 import { useStore } from '@/store/useStore';
 
 export type { ChatModel } from '@/lib/temporaryChatSettings';
 export type ChatTurn = { user: string; assistant: string; status: 'running' | 'done' | 'stopped' | 'error'; error?: string; progress?: string };
 export type ChatEvent = { type: 'delta'; text: string } | { type: 'status'; label: string } | { type: 'done' } | { type: 'error'; message: string };
-export type ChatRequest = { requestId: string; providerId: string; model: string; messages: { role: string; content: string }[]; context?: { text: string; image?: { mime: string; base64: string } }; thinking?: TemporaryChatThinking; projectRoot?: string; extraPaths?: string[]; replyPreferences?: string };
+export type ChatRequest = { requestId: string; providerId: string; model: string; messages: { role: string; content: string }[]; context?: { text: string; image?: { mime: string; base64: string } }; thinking?: TemporaryChatThinking; projectRoot?: string; extraPaths?: string[]; replyPreferences?: string; interactiveVisuals?: boolean };
 export type ChatState = {
   models: ChatModel[]; selected: number; turns: ChatTurn[]; busy: boolean; status: string; error: string;
   thinkingOptions: { id: string; label: string }[][]; thinkingLevel?: string; showThinking: boolean;
   sessions: Pick<ChatSession, 'id' | 'title' | 'updatedAt'>[]; sessionId: string; scrollTop?: number; storageError: string; historyLoading: boolean;
+  recommendations: string[];
+  interactiveVisuals: boolean;
+  visualTheme: TemporaryChatVisualTheme;
   reference?: { label: string; status: 'loading' | 'ready' | 'error'; note?: string };
 };
 export interface ChatPort {
@@ -62,7 +70,14 @@ const SILENCE_TIMEOUT_MS = 180_000;
 const MAX_HISTORY_TURNS = 10;
 
 export class TemporaryChat {
-  state: ChatState = { models: [], selected: -1, thinkingOptions: [], showThinking: loadThinkingLevelsEnabled(), turns: [], busy: false, status: '正在读取渠道…', error: '', sessions: [], sessionId: '', storageError: '', historyLoading: false };
+  private settings = loadTemporaryChatSettings();
+  state: ChatState = {
+    models: [], selected: -1, thinkingOptions: [], showThinking: loadThinkingLevelsEnabled(),
+    turns: [], busy: false, status: '正在读取渠道…', error: '', sessions: [], sessionId: '',
+    storageError: '', historyLoading: false, recommendations: [],
+    interactiveVisuals: isTemporaryChatVisualsEnabled(this.settings),
+    visualTheme: temporaryChatVisualTheme(this.settings),
+  };
   private group: ChatSessions;
   private unsubscribe: () => void;
   private sourceKey?: string;
@@ -72,7 +87,6 @@ export class TemporaryChat {
   private loading = false;
   private modelLoadError = '';
   private modelOverride?: TemporaryChatModelSelection & { thinkingLevel?: string };
-  private settings = loadTemporaryChatSettings();
   private readonly onSettingsChanged = () => {
     this.settings = loadTemporaryChatSettings();
     this.updateThinkingOptions();
@@ -86,6 +100,10 @@ export class TemporaryChat {
   private referenceVersion = 0;
   private syncTimer?: ReturnType<typeof setTimeout>;
   private watchdogTimer?: ReturnType<typeof setInterval>;
+  private recommendationEntries: InputHistoryEntry[] = [];
+  private recommendationPoolVersion = 0;
+  private recommendationLoadSeq = 0;
+  private recommendationCacheKey = '';
 
   constructor(private changed: (state: ChatState) => void, private port = nativePort, source?: ContextSource) {
     this.sourceKey = source?.key;
@@ -97,6 +115,7 @@ export class TemporaryChat {
     window.addEventListener('ugs:gateway-config-changed', this.onCatalogChanged);
     window.addEventListener('ugs:model-list-changed', this.onCatalogChanged);
     this.sync();
+    void this.loadRecommendationPool();
     if (source) void this.loadContext(source);
   }
 
@@ -112,7 +131,33 @@ export class TemporaryChat {
     this.context = undefined;
     this.state.reference = undefined;
     this.sync();
+    void this.loadRecommendationPool();
     if (source) void this.loadContext(source);
+  }
+
+  private async loadRecommendationPool() {
+    const seq = ++this.recommendationLoadSeq;
+    try {
+      const entries = await collectTemporaryChatInputEntries([this.group]);
+      if (this.disposed || seq !== this.recommendationLoadSeq) return;
+      this.recommendationEntries = entries;
+      this.recommendationPoolVersion++;
+      this.recommendationCacheKey = '';
+      const session = this.group.sessions.find(s => s.id === this.state.sessionId) ?? this.group.sessions[0];
+      const next = session
+        ? selectInputRecommendations(entries, { excludeTexts: session.turns.map(turn => turn.user) })
+        : [];
+      if (next.length !== this.state.recommendations.length || next.some((item, i) => item !== this.state.recommendations[i])) this.sync();
+    } catch { /* Cold start or unavailable storage keeps the last known recommendations. */ }
+  }
+
+  private updateRecommendations(session: ChatSession) {
+    const key = `${session.id}\n${session.turns.length}\n${session.turns.at(-1)?.user ?? ''}\n${this.recommendationPoolVersion}`;
+    if (key === this.recommendationCacheKey) return;
+    this.recommendationCacheKey = key;
+    this.state.recommendations = selectInputRecommendations(this.recommendationEntries, {
+      excludeTexts: session.turns.map(turn => turn.user),
+    });
   }
 
   private scheduleSync() {
@@ -171,6 +216,8 @@ export class TemporaryChat {
     this.state.busy = group.running.has(session.id);
     this.state.storageError = group.storageError;
     this.state.historyLoading = group.loading;
+    this.state.interactiveVisuals = isTemporaryChatVisualsEnabled(this.settings);
+    this.state.visualTheme = temporaryChatVisualTheme(this.settings);
     if (!this.state.busy) {
       this.state.showThinking = loadThinkingLevelsEnabled();
       const models = this.state.models;
@@ -195,6 +242,7 @@ export class TemporaryChat {
     else if (last?.status === 'error') this.state.status = '回答失败，可重试';
     else if (this.state.models.length && this.state.selected < 0) this.state.status = '请选择模型';
     else if (this.state.models.length) this.state.status = last ? '可以继续追问' : '可以开始聊天';
+    this.updateRecommendations(session);
     this.publish();
   }
 
@@ -285,9 +333,23 @@ export class TemporaryChat {
     this.modelOverride = undefined;
     this.state.sessionId = id;
     this.sync();
+    void this.loadRecommendationPool();
   }
   deleteSession(id: string) { this.group.delete(id); }
   setScrollPosition(id: string, position: number) { this.group.setScrollPosition(id, position); }
+  setInteractiveVisuals(enabled: boolean) {
+    const next = { ...this.settings, interactiveVisuals: enabled };
+    this.settings = next;
+    saveTemporaryChatSettings(next);
+    this.sync();
+  }
+  setVisualTheme(theme: TemporaryChatVisualTheme) {
+    const normalized: TemporaryChatVisualTheme = theme === 'dark' ? 'dark' : 'paper';
+    const next = { ...this.settings, visualTheme: normalized };
+    this.settings = next;
+    saveTemporaryChatSettings(next);
+    this.sync();
+  }
   send(text: string, retry = false) {
     const model = this.state.models[this.state.selected];
     const group = this.group;
@@ -324,6 +386,7 @@ export class TemporaryChat {
         ...(context ? { context } : {}), ...(thinking ? { thinking } : {}), ...(projectRoot ? { projectRoot } : {}),
         ...(extraPaths.length ? { extraPaths } : {}),
         ...(replyPreferences ? { replyPreferences } : {}),
+        ...(this.state.interactiveVisuals ? {} : { interactiveVisuals: false }),
       }, onEvent);
     };
     const onEvent = (event: ChatEvent) => {
@@ -343,6 +406,7 @@ export class TemporaryChat {
         turn.status = event.type === 'done' ? 'done' : 'error';
         turn.error = event.type === 'error' ? event.message : undefined;
         session.updatedAt = Date.now(); group.notify(true);
+        void this.loadRecommendationPool();
       }
     };
     const started = live
@@ -369,6 +433,7 @@ export class TemporaryChat {
   stop() { this.group.running.get(this.state.sessionId)?.stop(); }
   dispose() {
     this.disposed = true;
+    ++this.recommendationLoadSeq;
     this.clearSyncTimer();
     this.clearWatchdog();
     this.unsubscribe();
@@ -397,5 +462,8 @@ export function handleChatAction(chat: TemporaryChat, data: unknown) {
     case 'delete-session': if (typeof action.id === 'string') chat.deleteSession(action.id); break;
     case 'remove-context': chat.removeContext(); break;
     case 'paths-dropped': chat.grantPaths(action.paths); break;
+    case 'set-interactive-visuals': if (typeof action.enabled === 'boolean') chat.setInteractiveVisuals(action.enabled); break;
+    case 'set-visual-theme': if (action.theme === 'paper' || action.theme === 'dark') chat.setVisualTheme(action.theme); break;
+    case 'open-url': if (typeof action.url === 'string' && action.url.length <= 8192 && /^https?:\/\//i.test(action.url)) void invoke('open_external', { url: action.url }).catch(() => {}); break;
   }
 }

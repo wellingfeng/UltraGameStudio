@@ -1,9 +1,11 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::collections::{HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+
+use super::web;
 
 #[path = "temporary_chat_vcs.rs"]
 mod vcs;
@@ -18,6 +20,7 @@ pub(super) struct Project {
     root: PathBuf,
     engine: Option<PathBuf>,
     extras: Vec<PathBuf>,
+    has_workspace: bool,
 }
 
 impl Project {
@@ -29,11 +32,21 @@ impl Project {
                 .and_then(|project| crate::project_run::source_engine(&root, &project))
                 .and_then(|path| path.canonicalize().ok())
         };
-        Self { root, engine, extras: Vec::new() }
+        Self { root, engine, extras: Vec::new(), has_workspace: true }
+    }
+
+    pub(super) fn standalone() -> Self {
+        let root = std::env::current_dir()
+            .ok()
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let root = root.canonicalize().unwrap_or(root);
+        let mut project = Self::new(root);
+        project.has_workspace = false;
+        project
     }
 
     /// 授权随手聊额外访问的文件或目录（例如拖进输入框的外部文件）。
-    /// 只接受真实存在的绝对路径；项目根和关联引擎已覆盖的路径不重复登记。
     pub(super) fn with_extra_paths(mut self, paths: &[String]) -> Self {
         let mut extras = Vec::new();
         for raw in paths {
@@ -70,6 +83,10 @@ impl Project {
         &self.root
     }
 
+    pub(super) fn has_workspace(&self) -> bool {
+        self.has_workspace
+    }
+
     pub(super) fn has_linked_engine(&self) -> bool {
         self.engine.is_some()
     }
@@ -91,99 +108,84 @@ impl Project {
             .collect()
     }
 
-    fn strip_root(path: &Path, root: &Path) -> Option<PathBuf> {
-        let display = crate::project_path_display(root);
-        let mut components = path.components();
-        let matched = Path::new(&display).components().all(|base| {
-            components.next().is_some_and(|component| {
-                if cfg!(windows) {
-                    component.as_os_str().eq_ignore_ascii_case(base.as_os_str())
-                } else {
-                    component == base
-                }
-            })
-        });
-        matched.then(|| components.as_path().to_path_buf())
-    }
-
-    fn resolve(&self, input: &str) -> Result<(&Path, PathBuf), String> {
-        let input = crate::project_path_display(Path::new(input)).replace('\\', "/");
-        let path = Path::new(&input);
+    fn resolve(&self, input: &str) -> Result<PathBuf, String> {
+        let trimmed = input.trim().trim_matches('"').trim();
+        if trimmed.is_empty() || trimmed == "." {
+            return Ok(self.root.clone());
+        }
+        if trimmed.len() > 4096 || trimmed.contains('\0') {
+            return Err("路径过长或包含非法字符".into());
+        }
+        let path = Path::new(trimmed);
         if path.is_absolute() {
-            for root in self.engine.iter().chain(std::iter::once(&self.root)) {
-                if let Some(relative) = Self::strip_root(path, root) {
-                    return resolve(root, &relative.to_string_lossy())
-                        .map(|path| (root.as_path(), path));
-                }
-            }
-            for extra in &self.extras {
-                let Some(relative) = Self::strip_root(path, extra) else { continue };
-                if extra.is_file() {
-                    if relative.as_os_str().is_empty() {
-                        return Ok((extra.as_path(), extra.clone()));
-                    }
-                    continue;
-                }
-                return resolve(extra, &relative.to_string_lossy()).map(|path| (extra.as_path(), path));
-            }
-            return Err("该路径超出项目读取范围".into());
+            return fs::canonicalize(path).map_err(|_| format!("路径不存在或不可读：{trimmed}"));
         }
-        let mut components = path.components();
-        let first = components.find(|part| *part != Component::CurDir);
+        if trimmed.contains(':') {
+            return Err("相对路径不能包含盘符或流名，请改用完整绝对路径".into());
+        }
+        let mut components = path.components().peekable();
+        while matches!(components.peek(), Some(Component::CurDir)) {
+            components.next();
+        }
         if let Some(engine) = self.engine.as_deref() {
-            if matches!(first, Some(Component::Normal(name)) if name.eq_ignore_ascii_case("Engine")) {
-                return resolve(engine, &components.as_path().to_string_lossy())
-                    .map(|path| (engine, path));
+            if matches!(components.peek(), Some(Component::Normal(name)) if name.eq_ignore_ascii_case("Engine")) {
+                components.next();
+                let rest: PathBuf = components.map(|c| c.as_os_str()).collect();
+                return fs::canonicalize(engine.join(rest)).map_err(|_| format!("路径不存在或不可读：{trimmed}"));
             }
         }
-        resolve(&self.root, &input).map(|path| (self.root.as_path(), path))
+        fs::canonicalize(self.root.join(path)).map_err(|_| format!("路径不存在或不可读：{trimmed}"))
     }
 
-    fn marker(&self, root: &Path, path: &Path) -> String {
-        if root != self.root && self.engine.as_deref() != Some(root) {
-            return crate::project_path_display(path);
+    fn display_marker(&self, path: &Path) -> String {
+        if let Some(engine) = self.engine.as_deref() {
+            if let Ok(relative) = path.strip_prefix(engine) {
+                if relative.as_os_str().is_empty() {
+                    return "Engine".into();
+                }
+                return format!("Engine/{}", relative.to_string_lossy().replace('\\', "/"));
+            }
         }
-        let relative = crate::project_relative_marker(root, path);
-        if self.engine.as_deref() != Some(root) {
-            relative
-        } else if relative.is_empty() {
-            "Engine".into()
-        } else {
-            format!("Engine/{relative}")
+        if let Ok(relative) = path.strip_prefix(&self.root) {
+            if !relative.as_os_str().is_empty() {
+                return relative.to_string_lossy().replace('\\', "/");
+            }
         }
+        crate::project_path_display(path)
     }
 }
 
 pub(super) fn definitions(protocol: super::ChatProtocol) -> Value {
     use super::ChatProtocol;
-    let directory = json!({"type":"string", "description":"项目内的相对或绝对目录，省略或用 . 表示项目根目录"});
-    let tools = [
+    let directory = json!({"type":"string", "description":"相对路径或本机任意绝对路径，省略或用 . 表示当前项目根目录（无项目时为默认基准目录）"});
+    let tools = vec![
         (
             LIST,
-            "列出项目目录下的文件和子目录。",
+            "列出目录下的文件和子目录，可传任意本机绝对路径（不限当前项目目录）。",
             json!({"directory":directory, "offset":{"type":"integer","minimum":0}}),
             json!([]),
         ),
         (
             SEARCH,
-            "在项目里按字面关键词搜索，忽略大小写，返回相对路径和行号。",
-            json!({"directory":directory, "query":{"type":"string"}, "mode":{"type":"string","enum":["filename","content","both"],"description":"按文件名、文本内容或两者搜索，默认两者都搜"}}),
+            "按字面关键词搜索目录内文件名或文本内容，忽略大小写，返回路径和行号。directory 支持任意本机绝对路径。默认跳过 node_modules/target 等生成目录，可传 include_generated=true 包含。",
+            json!({"directory":directory, "query":{"type":"string"}, "mode":{"type":"string","enum":["filename","content","both"],"description":"按文件名、文本内容或两者搜索，默认两者都搜"}, "include_generated":{"type":"boolean","description":"是否包含 node_modules/target 等生成目录，默认 false"}}),
             json!(["query"]),
         ),
         (
             READ,
-            "按行读取项目文件，带行号。支持项目内的相对或绝对路径。",
+            "按行读取本机文件文本，带行号。支持相对路径和任意绝对路径（如 D:/...、C:/...），不限项目目录。",
             json!({"path":{"type":"string"}, "start_line":{"type":"integer","minimum":1}, "end_line":{"type":"integer","minimum":1}}),
             json!(["path"]),
         ),
         (
             vcs::HISTORY,
-            "只读查询 Git / Perforce 版本历史：status 工作区状态、log 提交或文件修订历史、show 提交/CL详情、diff 版本对比、blame 逐行修改来源、file 历史版本文件内容。全部只读，不修改文件或仓库。",
+            "只读查询 Git / Perforce 版本历史：status 工作区状态、log 提交或文件修订历史、show 提交/CL详情、diff 版本对比、blame 逐行修改来源、file 历史版本文件内容。path 可传任意本地仓库或文件绝对路径。全部只读，不修改文件或仓库。",
             vcs::properties(),
             json!(["operation"]),
         ),
     ];
-    let declarations: Vec<_> = tools.into_iter().map(|(name, description, properties, required)| {
+    let all_tools: Vec<_> = tools.into_iter().chain(web::tool_specs()).collect();
+    let declarations: Vec<_> = all_tools.into_iter().map(|(name, description, properties, required)| {
         let schema = json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false});
         match protocol {
             ChatProtocol::Anthropic => json!({"name":name,"description":description,"input_schema":schema}),
@@ -212,6 +214,8 @@ struct SearchArgs {
     query: String,
     #[serde(default)]
     mode: SearchMode,
+    #[serde(default)]
+    include_generated: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -240,15 +244,8 @@ pub(super) fn run(project: &Project, name: &str, args: Value) -> Result<Value, S
         SEARCH => search(project, parse(args)?),
         READ => read(project, parse(args)?),
         vcs::HISTORY => vcs::run(project, args),
-        _ => Err("随手聊仅允许只读工具（列目录、搜索项目、读取文件、查询版本历史）".into()),
+        _ => Err(format!("随手聊不支持工具 {name}（仅开放读取与联网查询，禁止任何修改）")),
     }
-}
-
-fn private_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        ".git" | ".svn" | ".hg"
-    )
 }
 
 fn generated_directory(name: &str) -> bool {
@@ -265,120 +262,17 @@ fn generated_directory(name: &str) -> bool {
     )
 }
 
-fn redirected(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    metadata.is_symlink()
-}
-
-fn resolve(root: &Path, relative: &str) -> Result<PathBuf, String> {
-    let relative = relative.replace('\\', "/");
-    if relative.len() > 4096 || relative.contains([':', '\0']) {
-        return Err("请使用项目内的相对路径".into());
-    }
-    let mut path = root.to_path_buf();
-    for component in Path::new(&relative).components() {
-        if component == Component::CurDir {
-            continue;
-        }
-        let Component::Normal(name) = component else {
-            return Err("请使用项目内的相对路径".into());
-        };
-        let name_text = name.to_string_lossy();
-        if private_name(&name_text) || name_text.ends_with(['.', ' ']) {
-            return Err("该路径超出项目读取范围".into());
-        }
-        path.push(name);
-        let metadata = fs::symlink_metadata(&path).map_err(|_| "项目路径不存在或不可读")?;
-        if redirected(&metadata) {
-            return Err("项目工具不跟随链接或目录重定向".into());
-        }
-    }
-    let path = path.canonicalize().map_err(|_| "项目路径不存在或不可读")?;
-    if !path.strip_prefix(root).ok().is_some_and(|relative| {
-        relative
-            .components()
-            .all(|component| !private_name(&component.as_os_str().to_string_lossy()))
-    }) {
-        return Err("该路径超出项目读取范围".into());
-    }
-    Ok(path)
-}
-
-fn open_file(root: &Path, path: &Path) -> Option<File> {
-    let before = fs::symlink_metadata(path).ok()?;
-    if redirected(&before) || !before.is_file() {
+fn open_file(path: &Path) -> Option<File> {
+    let file = OpenOptions::new().read(true).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || redirected(&metadata) {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, GetFinalPathNameByHandleW,
-        };
-        let handle = file.as_raw_handle();
-        let mut info = std::mem::MaybeUninit::uninit();
-        // SAFETY: the handle is live and both APIs receive writable output buffers.
-        if unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) } == 0
-            || unsafe { info.assume_init() }.nNumberOfLinks != 1
-        {
-            return None;
-        }
-        let mut target = vec![0; 32768];
-        let size = unsafe {
-            GetFinalPathNameByHandleW(handle, target.as_mut_ptr(), target.len() as u32, 0)
-        } as usize;
-        if size == 0 || size >= target.len() {
-            return None;
-        }
-        let opened = PathBuf::from(std::ffi::OsString::from_wide(&target[..size]));
-        if opened != path || !opened.starts_with(root) {
-            return None;
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let resolved = path.canonicalize().ok()?;
-        let current = fs::metadata(&resolved).ok()?;
-        if resolved != path
-            || !resolved.starts_with(root)
-            || metadata.nlink() != 1
-            || current.dev() != metadata.dev()
-            || current.ino() != metadata.ino()
-        {
-            return None;
-        }
     }
     Some(file)
 }
 
-fn text_sample(root: &Path, path: &Path, limit: usize) -> Option<(Option<String>, bool, usize)> {
+fn text_sample(path: &Path, limit: usize) -> Option<(Option<String>, bool, usize)> {
     let mut bytes = Vec::new();
-    open_file(root, path)?
+    open_file(path)?
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
@@ -391,26 +285,25 @@ fn text_sample(root: &Path, path: &Path, limit: usize) -> Option<(Option<String>
     Some((text, truncated, size))
 }
 
-fn entries(path: &Path) -> Result<impl Iterator<Item = (PathBuf, bool)>, String> {
+fn entries(path: &Path) -> Result<Vec<(PathBuf, bool)>, String> {
     Ok(fs::read_dir(path)
-        .map_err(|_| "项目目录不存在或不可读")?
+        .map_err(|_| "目录不存在或不可读")?
         .filter_map(|entry| {
             let entry = entry.ok()?;
-            let name = entry.file_name();
-            if private_name(name.to_str()?) {
-                return None;
-            }
-            let metadata = fs::symlink_metadata(entry.path()).ok()?;
-            (!redirected(&metadata) && (metadata.is_dir() || metadata.is_file()))
-                .then(|| (entry.path(), metadata.is_dir()))
-        }))
+            let metadata = fs::metadata(entry.path()).ok()?;
+            (metadata.is_dir() || metadata.is_file()).then(|| (entry.path(), metadata.is_dir()))
+        })
+        .collect())
 }
 
 fn list(project: &Project, args: ListArgs) -> Result<Value, String> {
-    let (root, dir) = project.resolve(args.directory.as_deref().unwrap_or("."))?;
+    let dir = project.resolve(args.directory.as_deref().unwrap_or("."))?;
+    if !dir.is_dir() {
+        return Err("目标路径不是目录".into());
+    }
     let offset = args.offset.unwrap_or(0);
     let engine = (dir == project.root && project.has_linked_engine()).then(|| ("Engine".into(), true));
-    let files = entries(&dir)?.map(|(path, directory)| (project.marker(root, &path), directory));
+    let files = entries(&dir)?.into_iter().map(|(path, directory)| (project.display_marker(&path), directory));
     let mut items: Vec<_> = engine.into_iter().chain(files).take(25001).collect();
     let capped = items.len() > 25000;
     items.truncate(25000);
@@ -425,13 +318,13 @@ fn list(project: &Project, args: ListArgs) -> Result<Value, String> {
 }
 
 fn read(project: &Project, args: ReadArgs) -> Result<Value, String> {
-    let (root, path) = project.resolve(&args.path)?;
+    let path = project.resolve(&args.path)?;
     let start = args.start_line.unwrap_or(1);
     let end = args.end_line.unwrap_or(start.saturating_add(199));
     if start == 0 || end < start {
         return Err("行号范围无效".into());
     }
-    let (Some(text), capped, _) = text_sample(root, &path, MAX_FILE_BYTES).ok_or("文件不可读")?
+    let (Some(text), capped, _) = text_sample(&path, MAX_FILE_BYTES).ok_or("文件不存在或不可读")?
     else {
         return Err("文件不是可读取的文本".into());
     };
@@ -450,7 +343,7 @@ fn read(project: &Project, args: ReadArgs) -> Result<Value, String> {
         output.push_str(&format!("{number}: {}\n", clip(line, max)));
     }
     Ok(
-        json!({"path":project.marker(root, &path), "text":output,
+        json!({"path":project.display_marker(&path), "text":output,
         "next_line":next, "file_prefix_only":capped, "line_clipped":clipped_line}),
     )
 }
@@ -548,25 +441,29 @@ fn search(project: &Project, args: SearchArgs) -> Result<Value, String> {
         return Err("请输入 1 到 256 字节的搜索词".into());
     }
     let ascii_query = query.is_ascii();
-    let (root, dir) = project.resolve(args.directory.as_deref().unwrap_or("."))?;
+    let dir = project.resolve(args.directory.as_deref().unwrap_or("."))?;
+    if !dir.is_dir() {
+        return Err("搜索目标不是目录".into());
+    }
     let mut folders = VecDeque::new();
     if dir == project.root {
         if let Some(engine) = project.engine.as_deref() {
-            folders.push_back((engine, engine.to_owned()));
+            folders.push_back(engine.to_path_buf());
         }
     }
-    folders.push_front((root, dir));
+    folders.push_front(dir);
+    let mut seen_dirs = HashSet::new();
     let mut hits = Vec::new();
     let mut visited = 0;
     let mut remaining = 32 * 1024 * 1024;
     let mut truncated = false;
-    'search: while let Some((root, dir)) = folders.pop_front() {
-        let relative = crate::project_relative_marker(root, &dir);
-        let Ok(dir) = resolve(root, &relative) else {
+    'search: while let Some(folder) = folders.pop_front() {
+        let Ok(canonical) = fs::canonicalize(&folder) else { continue };
+        if !seen_dirs.insert(canonical.clone()) {
             continue;
-        };
-        let Ok(entries) = entries(&dir) else { continue };
-        for (path, directory) in entries {
+        }
+        let Ok(dir_entries) = entries(&canonical) else { continue };
+        for (path, directory) in dir_entries {
             visited += 1;
             if visited > 25000 || remaining == 0 || hits.len() >= 40 {
                 truncated = true;
@@ -574,12 +471,12 @@ fn search(project: &Project, args: SearchArgs) -> Result<Value, String> {
             }
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if directory {
-                if !generated_directory(&name) {
-                    folders.push_back((root, path));
+                if args.include_generated || !generated_directory(&name) {
+                    folders.push_back(path);
                 }
                 continue;
             }
-            let marker = project.marker(root, &path);
+            let marker = project.display_marker(&path);
             if !matches!(args.mode, SearchMode::Content)
                 && contains_ignore_case(&name, &query, ascii_query)
             {
@@ -591,7 +488,7 @@ fn search(project: &Project, args: SearchArgs) -> Result<Value, String> {
             {
                 continue;
             }
-            let Some((text, capped, size)) = text_sample(root, &path, remaining.min(256 * 1024))
+            let Some((text, capped, size)) = text_sample(&path, remaining.min(256 * 1024))
             else {
                 continue;
             };

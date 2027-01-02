@@ -5,6 +5,7 @@ import type { OpenFileFn } from './FileChip';
 import { type SearchHighlightState } from './lib/searchHighlight';
 import { useStore } from '@/store/useStore';
 import { t } from '@/lib/i18n';
+import { AsciiReasoningRail, AsciiReasoningWave } from './AsciiStreamWidgets';
 
 /**
  * Collapsible "reasoning / thinking" block. Starts open while streaming, then
@@ -83,12 +84,15 @@ export default function ReasoningBlock({
       : t(locale, 'chat.thoughtProcess')
     : t(locale, 'chat.thinking');
 
+  const live = !done && streaming;
+
   return (
-    <div className="ai-reasoning my-2 overflow-hidden rounded-lg border border-border-soft">
+    <div className="ai-reasoning my-2 overflow-hidden rounded-lg border border-border-soft" data-streaming={live ? 'true' : undefined}>
       {expanded != null ? (
         <div className="ai-reasoning__toggle flex items-center gap-2 px-2.5 py-1.5 text-xs">
           <Brain size={13} className="ai-reasoning__icon shrink-0" />
           <span className={!done ? 'ai-reasoning__live' : ''}>{header}</span>
+          <AsciiReasoningWave active={live} />
         </div>
       ) : <button
         type="button"
@@ -102,6 +106,7 @@ export default function ReasoningBlock({
         />
         <Brain size={13} className="ai-reasoning__icon shrink-0" />
         <span className={!done ? 'ai-reasoning__live' : ''}>{header}</span>
+        <AsciiReasoningWave active={live} />
       </button>}
       <div
         className="ai-reasoning__body grid transition-[grid-template-rows] duration-200 ease-out"
@@ -109,13 +114,18 @@ export default function ReasoningBlock({
       >
         <div className="min-h-0 overflow-hidden">
           <div className="ai-reasoning__inner break-words border-t border-border-soft px-3 py-2 text-[12px] leading-relaxed">
-            {text ? (
-              <Markdown text={text} streaming={streaming} searchState={searchState} onOpenFile={onOpenFile} cwd={cwd} />
-            ) : streaming ? (
-              '…'
-            ) : (
-              ''
-            )}
+            <div className={live ? 'ai-reasoning__content-row' : undefined}>
+              <AsciiReasoningRail active={live} />
+              <div className="min-w-0 flex-1">
+                {text ? (
+                  <Markdown text={text} streaming={streaming} searchState={searchState} onOpenFile={onOpenFile} cwd={cwd} />
+                ) : streaming ? (
+                  '…'
+                ) : (
+                  ''
+                )}
+              </div>
+            </div>
           </div>
         </div>
       </div>

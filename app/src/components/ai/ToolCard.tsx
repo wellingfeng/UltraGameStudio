@@ -11,6 +11,8 @@ import RawCodeBlock from './RawCodeBlock';
 import TerminalLog from './TerminalLog';
 import { inferToolCodeLanguage, type ToolCodePanel } from './lib/toolCode';
 import { buildEditDiff, isDiffableEditArgs } from './lib/toolDiff';
+import { AsciiToolGlyph, AsciiToolMeter } from './AsciiStreamWidgets';
+import { useStreamAsciiConfig } from './lib/asciiStream';
 
 /** Format a duration in ms as a compact human string. */
 function fmtDuration(ms: number): string {
@@ -21,9 +23,14 @@ function fmtDuration(ms: number): string {
   return `${m}m${s}s`;
 }
 
-function StatusGlyph({ status }: { status: ToolEvent['status'] }) {
-  if (status === 'running')
+function StatusGlyph({ status, toolName }: { status: ToolEvent['status']; toolName: string }) {
+  const cfg = useStreamAsciiConfig();
+  if (status === 'running') {
+    if (cfg.enabled) {
+      return <AsciiToolGlyph toolName={toolName} active />;
+    }
     return <Loader2 size={11} className="animate-spin text-status-running" />;
+  }
   if (status === 'error') return <X size={11} className="text-status-error" />;
   return <Check size={11} className="ai-tool-status-done" />;
 }
@@ -186,12 +193,15 @@ export default function ToolCard({
           </span>
         )}
         {!collapsedSubject && <span className="flex-1" />}
+        {event.status === 'running' && (
+          <AsciiToolMeter toolName={event.name} active />
+        )}
         {event.durationMs != null && (
           <span className="ai-tool-meta shrink-0 tabular-nums">
             {fmtDuration(event.durationMs)}
           </span>
         )}
-        <StatusGlyph status={event.status} />
+        <StatusGlyph status={event.status} toolName={event.name} />
       </div>
 
       {open && hasBody && (

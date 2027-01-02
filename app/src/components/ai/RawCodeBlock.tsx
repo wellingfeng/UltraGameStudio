@@ -4,6 +4,7 @@ import CopyButton from './CopyButton';
 import { highlightCode } from './lib/highlight';
 import { useStore } from '@/store/useStore';
 import { t } from '@/lib/i18n';
+import { AsciiCaret, AsciiCodePrinthead } from './AsciiStreamWidgets';
 
 /** Collapse tall code blocks past this many lines behind an expand toggle. */
 const DEFAULT_MAX_LINES = 5;
@@ -16,12 +17,14 @@ export default function RawCodeBlock({
   compact = false,
   className = '',
   maxLines = DEFAULT_MAX_LINES,
+  streaming = false,
 }: {
   raw: string;
   language?: string | null;
   compact?: boolean;
   className?: string;
   maxLines?: number;
+  streaming?: boolean;
 }) {
   const [wrap, setWrap] = useState(false);
   const locale = useStore((s) => s.locale);
@@ -39,7 +42,7 @@ export default function RawCodeBlock({
   const PLAIN_TEXT_FOLD_LINES = 20;
   const foldsBodyByDefault = isDiff || (isPlainText && lineCount > PLAIN_TEXT_FOLD_LINES);
   const collapsible = lineCount > maxLines || foldsBodyByDefault;
-  const collapsed = collapsible && !expanded;
+  const collapsed = !streaming && collapsible && !expanded;
   const highlighted = useMemo(
     () => highlightCode(code, lang),
     [code, lang],
@@ -51,14 +54,14 @@ export default function RawCodeBlock({
   // same light-weight surface as PlainTextBlock (subtle code tint, no border)
   // while keeping syntax highlighting, so it sits inside the text flow instead
   // of popping out as its own panel.
-  const isTiny = !compact && !collapsible && lineCount <= TINY_MAX_LINES;
+  const isTiny = !compact && !streaming && !collapsible && lineCount <= TINY_MAX_LINES;
 
   // Short blocks have no expand affordance, so a full header bar would only add
   // a "table-row-looking" label row. Show the header only when the block is
   // collapsible; otherwise float wrap + copy as a hover-only toolbar. Compact
   // blocks (ToolCard's request/response panels) always keep their header —
   // it's the only place the language/kind label lives there.
-  const showHeader = collapsible || compact;
+  const showHeader = collapsible || compact || streaming;
 
   if (isTiny) {
     return (
@@ -159,12 +162,26 @@ export default function RawCodeBlock({
           data-testid="ai-code-scroll"
         >
           <pre>
-            <code
-              className={highlighted?.className}
-              dangerouslySetInnerHTML={{ __html: highlighted?.html ?? escapeHtml(code) }}
-            />
+            {streaming ? (
+              <code className={highlighted?.className}>
+                <span
+                  dangerouslySetInnerHTML={{
+                    __html: highlighted?.html ?? escapeHtml(code),
+                  }}
+                />
+                <AsciiCaret inline />
+              </code>
+            ) : (
+              <code
+                className={highlighted?.className}
+                dangerouslySetInnerHTML={{ __html: highlighted?.html ?? escapeHtml(code) }}
+              />
+            )}
           </pre>
         </div>
+        {streaming && (
+          <AsciiCodePrinthead language={lang} lineCount={lineCount} active />
+        )}
         {collapsed && (
           <button
             type="button"

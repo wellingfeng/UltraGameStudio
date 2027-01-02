@@ -5,7 +5,8 @@ import type { ChatTurn } from './chat';
 export type ChatSession = { id: string; title: string; updatedAt: number; turns: ChatTurn[]; scrollTop?: number };
 type Running = { stop: () => void };
 
-const PREFIX = 'ultragamestudio.temporaryChat.sessions.v1:';
+export const CHAT_SESSIONS_STORAGE_PREFIX = 'ultragamestudio.temporaryChat.sessions.v1:';
+const PREFIX = CHAT_SESSIONS_STORAGE_PREFIX;
 const shared = new Map<string, ChatSessions>();
 
 function restoreTurn(turn: ChatTurn): ChatTurn {
@@ -49,7 +50,7 @@ export class ChatSessions {
   private unsaved = false;
   private scrollSaveTimer?: ReturnType<typeof setTimeout>;
 
-  constructor(private key?: string) {
+  constructor(readonly key?: string) {
     this.sessions.push(newSession());
     this.selectedId = this.sessions[0].id;
     this.desktop = !!key && tauriAvailable();
@@ -184,6 +185,10 @@ export function chatSessions(key?: string): ChatSessions {
   let group = shared.get(key);
   if (!group) { group = new ChatSessions(key); shared.set(key, group); }
   return group;
+}
+
+export function allChatSessionGroups(): ChatSessions[] {
+  return [...shared.values()];
 }
 
 export async function flushTemporaryChatSessions(): Promise<void> {

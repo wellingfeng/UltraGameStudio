@@ -723,7 +723,7 @@ const MANAGED_ASSET_EXT = new Set([
   'md',
   'txt',
   'pdf',
-  'doc', 'docx', 'rtf', 'odt', 'xls', 'xlsx', 'ppt', 'pptx', 'csv', 'tsv', 'markdown',
+  'doc', 'docx', 'rtf', 'odt', 'xls', 'xlsx', 'xlsm', 'xltx', 'xltm', 'xlt', 'xlsb', 'ods', 'et', 'ppt', 'pptx', 'csv', 'tsv', 'tab', 'markdown',
 ]);
 const MANAGED_ASSET_EXT_BY_LENGTH = [...MANAGED_ASSET_EXT].sort(
   (a, b) => b.length - a.length,

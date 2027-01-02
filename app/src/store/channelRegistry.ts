@@ -13,10 +13,55 @@
 //   - useStore.ts: mutations, store-sync (setState), and persistence callbacks.
 import type { AiEditChannel, RunChannel } from './channelTypes';
 import { channelMatchesSession, runKey } from './sessionKey';
+import type { Message } from './types';
 
 export const activeRuns = new Map<string, RunChannel>();
 export const activeAiEdits = new Map<string, AiEditChannel>();
 export const aiEditSnapshots = new Map<string, AiEditChannel>();
+
+type SessionMessagesListener = (messages: Message[]) => void;
+const sessionMessageListeners = new Map<string, Set<SessionMessagesListener>>();
+
+/**
+ * Subscribe to live message updates for a specific workspace/session pair.
+ * Used by split-pane session-bound AIDock instances so background turns stream
+ * in real time without polling disk history.
+ */
+export function subscribeSessionMessages(
+  workspaceId: string | null,
+  sessionId: string | null,
+  listener: SessionMessagesListener,
+): () => void {
+  const key = runKey(workspaceId, sessionId);
+  let bucket = sessionMessageListeners.get(key);
+  if (!bucket) {
+    bucket = new Set();
+    sessionMessageListeners.set(key, bucket);
+  }
+  bucket.add(listener);
+  return () => {
+    const current = sessionMessageListeners.get(key);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) sessionMessageListeners.delete(key);
+  };
+}
+
+export function notifySessionMessages(
+  workspaceId: string | null,
+  sessionId: string | null,
+  messages: Message[],
+): void {
+  const bucket = sessionMessageListeners.get(runKey(workspaceId, sessionId));
+  if (!bucket || bucket.size === 0) return;
+  for (const listener of [...bucket]) {
+    try {
+      listener(messages);
+    } catch {
+      /* never let one subscriber interrupt channel commits */
+    }
+  }
+}
 
 export const AI_EDIT_COMPLETED_SNAPSHOT_LIMIT = 32;
 

@@ -7,11 +7,13 @@ export default function ImagePreviewPane({
   src,
   alt,
   onDismiss,
+  onLoadError,
   presentation = 'panel',
 }: {
   src: string;
   alt: string;
   onDismiss?: () => void;
+  onLoadError?: () => void;
   presentation?: 'panel' | 'lightbox';
 }) {
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -107,6 +109,7 @@ export default function ImagePreviewPane({
           src={src}
           alt={alt}
           draggable={false}
+          onError={() => onLoadError?.()}
           className={lightbox
             ? 'ai-file-preview-image block shrink-0 object-contain shadow-2xl'
             : 'ai-file-preview-image block shrink-0 object-contain'}

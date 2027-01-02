@@ -1,0 +1,559 @@
+/* ==========================================================================
+   UGS Execution Process Step Counter Animations (6 Presets + Off)
+   - Preserves `.ai-execution-process__summary` exact text for a11y & tests.
+   - All visual counters live inside `aria-hidden="true"` + `user-select: none`.
+   - Zero idle rAF on settled messages; respects prefers-reduced-motion.
+   - Fully driven by UGS theme tokens across all 14 light/dark presets.
+   ========================================================================== */
+
+.ai-exec-fx {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 3px 6px 3px 2px;
+  margin-left: -2px;
+  color: var(--ugs-color-text-muted);
+  transition:
+    background-color 0.16s ease,
+    color 0.16s ease;
+  user-select: none;
+  -webkit-user-select: none;
+  overflow: visible;
+  --exec-step-reason: var(--ugs-color-accent-4, #a78bfa);
+  --exec-step-search: var(--ugs-color-accent, #38bdf8);
+  --exec-step-edit: var(--ugs-status-success, #34d399);
+  --exec-step-cmd: var(--ugs-color-accent-3, #f59e0b);
+  --exec-step-err: var(--ugs-status-error, #fb7185);
+}
+
+.ai-exec-fx:hover {
+  color: var(--ugs-color-text);
+  background: color-mix(in oklab, var(--ugs-color-text) 4%, transparent);
+}
+
+.ai-exec-fx__chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ugs-color-text-faint);
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), color 0.18s ease;
+  flex-shrink: 0;
+}
+
+.ai-exec-fx[data-open='true'] .ai-exec-fx__chev {
+  transform: rotate(90deg);
+  color: var(--ugs-color-accent);
+}
+
+.ai-exec-fx__visual {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  line-height: 1;
+}
+
+.ai-exec-fx__count-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--ugs-color-text-faint);
+}
+
+.ai-exec-fx[data-status='running'] .ai-exec-fx__count-wrap {
+  color: var(--ugs-color-text);
+}
+
+.ai-exec-fx__unit {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+  font-size: 11.5px;
+  color: var(--ugs-color-text-faint);
+}
+
+.ai-exec-fx[data-status='running'] .ai-exec-fx__unit {
+  color: var(--ugs-color-text-muted);
+}
+
+.ai-exec-fx__tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--ugs-color-text-faint);
+  white-space: nowrap;
+}
+
+.ai-exec-fx__tail-running {
+  color: var(--ugs-status-running, var(--ugs-color-accent));
+}
+
+.ai-exec-fx__tail-error {
+  color: var(--ugs-status-error);
+}
+
+/* ==========================================================================
+   1. Pixel Assemble Digits + Micro Sparks (DEFAULT: pixel-digits)
+   ========================================================================== */
+.ai-exec-fx--pixel-digits {
+  background: transparent;
+}
+
+.ai-exec-pixel-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  flex-shrink: 0;
+}
+
+.ai-exec-pixel-num {
+  display: block;
+  height: 16px;
+  image-rendering: pixelated;
+}
+
+.ai-exec-pixel-sparks {
+  position: absolute;
+  left: -22px;
+  top: -14px;
+  pointer-events: none;
+  image-rendering: pixelated;
+  z-index: 3;
+}
+
+.ai-exec-pixel-diamond {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 11px;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--ugs-color-accent-2, var(--ugs-color-accent));
+  flex-shrink: 0;
+}
+
+.ai-exec-fx--pixel-digits[data-status='running'] .ai-exec-pixel-diamond::after {
+  content: '◈';
+  animation: ugs-exec-px-dia 0.64s steps(1) infinite;
+}
+
+.ai-exec-fx--pixel-digits[data-status='done'] .ai-exec-pixel-diamond::after {
+  content: '◇';
+  color: var(--ugs-color-text-faint);
+  opacity: 0.72;
+}
+
+.ai-exec-fx--pixel-digits[data-status='error'] .ai-exec-pixel-diamond::after {
+  content: '◆';
+  color: var(--ugs-status-error);
+}
+
+@keyframes ugs-exec-px-dia {
+  0% { content: '◇'; opacity: 0.55; }
+  25% { content: '◈'; opacity: 1; }
+  50% { content: '◆'; opacity: 1; }
+  75% { content: '◈'; opacity: 0.85; }
+}
+
+/* ==========================================================================
+   2. Mechanical Odometer + Step DNA Pixel Strip (odometer-dna)
+   ========================================================================== */
+.ai-exec-fx--odometer-dna {
+  background: transparent;
+}
+
+.ai-exec-fx--odometer-dna.is-just-locked .ai-exec-odo-digits {
+  animation: ugs-exec-lock-flash 0.55s ease-out;
+}
+
+@keyframes ugs-exec-lock-flash {
+  0% {
+    color: var(--ugs-status-success);
+    text-shadow: 0 0 8px color-mix(in oklab, var(--ugs-status-success) 45%, transparent);
+  }
+  100% {
+    color: var(--ugs-color-text-muted);
+    text-shadow: none;
+  }
+}
+
+.ai-exec-odo-digits {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  overflow: hidden;
+  padding: 0 1px;
+  background: transparent;
+  border: none;
+  color: var(--ugs-color-text);
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.ai-exec-fx[data-status='running'] .ai-exec-odo-digits {
+  color: var(--ugs-color-accent);
+}
+
+.ai-exec-fx[data-status='error'] .ai-exec-odo-digits {
+  color: var(--ugs-status-error);
+}
+
+.ai-exec-odo-col {
+  display: inline-block;
+  width: 0.68em;
+  height: 18px;
+  overflow: hidden;
+  position: relative;
+}
+
+.ai-exec-odo-strip {
+  display: flex;
+  flex-direction: column;
+  transition: transform 0.28s cubic-bezier(0.22, 1.18, 0.36, 1);
+  will-change: transform;
+}
+
+.ai-exec-odo-strip > span {
+  height: 18px;
+  line-height: 18px;
+  text-align: center;
+  display: block;
+}
+
+.ai-exec-dna-strip {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+  padding-left: 5px;
+  border-left: 1px solid var(--ugs-color-border-soft);
+}
+
+.ai-exec-dna-cell {
+  width: 3px;
+  height: 8px;
+  border-radius: 1px;
+  background: var(--exec-step-search);
+  opacity: 0.82;
+  transition: height 0.2s ease, opacity 0.2s ease;
+}
+
+.ai-exec-dna-cell[data-kind='reason'] { background: var(--exec-step-reason); }
+.ai-exec-dna-cell[data-kind='search'] { background: var(--exec-step-search); }
+.ai-exec-dna-cell[data-kind='edit'] { background: var(--exec-step-edit); }
+.ai-exec-dna-cell[data-kind='cmd'] { background: var(--exec-step-cmd); }
+.ai-exec-dna-cell[data-kind='err'] { background: var(--exec-step-err); }
+
+.ai-exec-dna-cell.is-new {
+  animation: ugs-exec-dna-pop 0.32s cubic-bezier(0.22, 1.4, 0.36, 1);
+}
+
+.ai-exec-dna-cell.is-active {
+  animation: ugs-exec-dna-breathe 0.72s steps(2) infinite;
+  height: 11px;
+  opacity: 1;
+}
+
+.ai-exec-fx--odometer-dna[data-status='done'] .ai-exec-dna-cell {
+  opacity: 0.5;
+  height: 6px;
+}
+
+.ai-exec-fx--odometer-dna[data-status='done']:hover .ai-exec-dna-cell {
+  opacity: 0.92;
+  height: 9px;
+}
+
+@keyframes ugs-exec-dna-pop {
+  0% { transform: scaleY(0.15) translateX(4px); opacity: 0; filter: brightness(1.8); }
+  60% { transform: scaleY(1.32) translateX(0); opacity: 1; filter: brightness(1.35); }
+  100% { transform: scaleY(1) translateX(0); opacity: 0.85; filter: brightness(1); }
+}
+
+@keyframes ugs-exec-dna-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.42; }
+}
+
+/* ==========================================================================
+   3. Matrix Scramble Decode Flip (matrix-flip)
+   ========================================================================== */
+.ai-exec-fx--matrix-flip {
+  background: transparent;
+}
+
+.ai-exec-matrix-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--ugs-color-accent-2, var(--ugs-color-accent));
+  flex-shrink: 0;
+}
+
+.ai-exec-fx--matrix-flip[data-status='running'] .ai-exec-matrix-glyph::after {
+  content: '⠋';
+  animation: ugs-exec-braille-spin 0.72s steps(1) infinite;
+}
+
+.ai-exec-fx--matrix-flip[data-status='done'] .ai-exec-matrix-glyph::after {
+  content: '✓';
+  color: var(--ugs-status-success);
+  opacity: 0.82;
+}
+
+.ai-exec-fx--matrix-flip[data-status='error'] .ai-exec-matrix-glyph::after {
+  content: '✕';
+  color: var(--ugs-status-error);
+}
+
+@keyframes ugs-exec-braille-spin {
+  0% { content: '⠋'; }
+  12.5% { content: '⠙'; }
+  25% { content: '⠹'; }
+  37.5% { content: '⠸'; }
+  50% { content: '⠼'; }
+  62.5% { content: '⠴'; }
+  75% { content: '⠦'; }
+  87.5% { content: '⠧'; }
+}
+
+.ai-exec-matrix-num {
+  display: inline-block;
+  min-width: 1.5ch;
+  text-align: right;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-weight: 600;
+  padding: 0 1px;
+  background: transparent;
+  color: var(--ugs-color-accent);
+  transition: color 0.2s ease, text-shadow 0.2s ease;
+}
+
+.ai-exec-fx--matrix-flip[data-status='done'] .ai-exec-matrix-num {
+  color: var(--ugs-color-text-muted);
+}
+
+.ai-exec-fx--matrix-flip[data-status='error'] .ai-exec-matrix-num {
+  color: var(--ugs-status-error);
+}
+
+.ai-exec-matrix-num.is-scrambling {
+  color: var(--ugs-color-text);
+  text-shadow: 0 0 8px color-mix(in oklab, var(--ugs-color-accent) 75%, transparent);
+}
+
+/* ==========================================================================
+   4. Telemetry Tape Ruler (tape-ruler)
+   ========================================================================== */
+.ai-exec-fx--tape-ruler {
+  background: transparent;
+}
+
+.ai-exec-tape-num {
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-weight: 600;
+  color: var(--ugs-color-text);
+  transition: transform 0.18s ease, color 0.18s ease;
+}
+
+.ai-exec-tape-num.is-bump {
+  color: var(--ugs-color-accent);
+  transform: translateY(-1.5px);
+}
+
+.ai-exec-tape-window {
+  position: relative;
+  width: 64px;
+  height: 14px;
+  overflow: hidden;
+  border: none;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+}
+
+.ai-exec-tape-track {
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--ugs-color-accent);
+  white-space: nowrap;
+  letter-spacing: 0.04em;
+  opacity: 0.85;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ai-exec-tape-cursor {
+  position: absolute;
+  right: 6px;
+  top: 1px;
+  bottom: 1px;
+  width: 2px;
+  background: var(--ugs-color-accent-2, var(--ugs-color-accent));
+  box-shadow: 0 0 6px var(--ugs-color-accent-2, var(--ugs-color-accent));
+}
+
+.ai-exec-fx--tape-ruler[data-status='done'] .ai-exec-tape-track {
+  opacity: 0.44;
+}
+
+.ai-exec-fx--tape-ruler[data-status='done'] .ai-exec-tape-cursor {
+  background: var(--ugs-status-success);
+  box-shadow: none;
+  opacity: 0.68;
+}
+
+.ai-exec-fx--tape-ruler[data-status='error'] .ai-exec-tape-cursor {
+  background: var(--ugs-status-error);
+  box-shadow: 0 0 6px var(--ugs-status-error);
+}
+
+/* ==========================================================================
+   5. Step Ladder Waveform + Spring Pop (spark-bars)
+   ========================================================================== */
+.ai-exec-fx--spark-bars {
+  background: transparent;
+}
+
+.ai-exec-spark-num {
+  display: inline-block;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-weight: 600;
+  color: var(--ugs-color-text);
+}
+
+.ai-exec-fx--spark-bars[data-status='running'] .ai-exec-spark-num {
+  color: var(--ugs-color-accent);
+}
+
+.ai-exec-fx--spark-bars[data-status='error'] .ai-exec-spark-num {
+  color: var(--ugs-status-error);
+}
+
+.ai-exec-spark-num.is-pop {
+  animation: ugs-exec-spring-pop 0.3s cubic-bezier(0.22, 1.5, 0.36, 1);
+}
+
+@keyframes ugs-exec-spring-pop {
+  0% { transform: scale(1); color: var(--ugs-color-text); }
+  40% { transform: scale(1.24) translateY(-1px); color: var(--ugs-color-accent); }
+  100% { transform: scale(1); color: var(--ugs-color-text); }
+}
+
+.ai-exec-spark-bars {
+  display: inline-block;
+  min-width: 7ch;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11px;
+  letter-spacing: 0.05em;
+  color: var(--ugs-color-accent);
+}
+
+.ai-exec-fx--spark-bars[data-status='done'] .ai-exec-spark-bars {
+  color: var(--ugs-color-text-faint);
+  opacity: 0.72;
+}
+
+.ai-exec-fx--spark-bars[data-status='error'] .ai-exec-spark-bars {
+  color: var(--ugs-status-error);
+}
+
+/* ==========================================================================
+   6. Holographic Telemetry Stream (holo-pill, borderless)
+   ========================================================================== */
+.ai-exec-fx--holo-pill {
+  background: transparent;
+  isolation: isolate;
+}
+
+.ai-exec-fx--holo-pill[data-status='running']::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  right: 6px;
+  bottom: 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in oklab, var(--ugs-color-accent) 65%, transparent) 50%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: ugs-exec-capsule-sweep 1.9s linear infinite;
+}
+
+@keyframes ugs-exec-capsule-sweep {
+  0% { background-position: 140% 0; }
+  100% { background-position: -140% 0; }
+}
+
+.ai-exec-holo-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--ugs-mono-font-family), 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 0 2px;
+  background: transparent;
+  color: var(--ugs-color-accent);
+  max-width: 175px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-exec-fx--holo-pill[data-status='done'] .ai-exec-holo-action {
+  color: var(--ugs-status-success);
+  opacity: 0.78;
+}
+
+.ai-exec-fx--holo-pill[data-status='error'] .ai-exec-holo-action {
+  color: var(--ugs-status-error);
+}
+
+/* ==========================================================================
+   Reduced Motion Guard
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+  .ai-exec-fx--pixel-digits .ai-exec-pixel-diamond::after,
+  .ai-exec-fx--odometer-dna.is-just-locked .ai-exec-odo-digits,
+  .ai-exec-dna-cell.is-new,
+  .ai-exec-dna-cell.is-active,
+  .ai-exec-fx--matrix-flip .ai-exec-matrix-glyph::after,
+  .ai-exec-spark-num.is-pop,
+  .ai-exec-fx--holo-pill[data-status='running']::after {
+    animation: none;
+  }
+
+  .ai-exec-odo-strip,
+  .ai-exec-tape-track {
+    transition: none;
+  }
+}

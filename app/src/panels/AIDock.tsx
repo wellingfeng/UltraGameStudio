@@ -3,6 +3,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -21,6 +22,7 @@ import { beginSessionHandoff, finishSessionHandoff, useSessionHandoffStatus } fr
 import { TitleBarActions, TitleBarContent } from "@/components/TitleBar";
 import SidebarToggleButton from "@/components/SidebarToggleButton";
 import BrowserOpenButton from "@/components/floatingTools/BrowserOpenButton";
+import { SplitLayoutButton } from "@/components/split/SplitLayoutPicker";
 import ReviewOpenButton from "@/components/ReviewOpenButton";
 import PreviewFloatingTools from "@/components/floatingTools/PreviewFloatingTools";
 import { sessionSource } from "@/components/temporaryChat/context";
@@ -402,6 +404,12 @@ import FileChip, {
   type OpenFileIntent,
 } from "@/components/ai/FileChip";
 import { shallow } from "zustand/shallow";
+import type { GatewaySelection } from "@/core/ir";
+import { getAiEditViewSource, subscribeSessionMessages } from "@/store/channelRegistry";
+import { historyStore } from "@/store/history/store";
+import { workflowSessionKeyId } from "@/store/sessionKey";
+import type { BlockedSendTip, WorkflowSessionKey } from "@/store/storeState";
+import type { ComposerSettings } from "@/store/types";
 import { isActiveAiEditingSession, useStore, retryPersistedSkillLearning, runningChatSteerBehavior } from "@/store/useStore";
 import {
   getRemoteWorkspace,
@@ -1454,21 +1462,149 @@ function parseBlueprintModeStartPayload(
  *     AI return on top (fills the height), AI input pinned below. No canvas;
  *     drag the input card's visible top edge to resize the input area.
  */
+export interface AIDockBoundSession {
+  workspaceId: string | null;
+  sessionId: string;
+}
+
 export default function AIDock({
   layout = "dock",
   onOpenSessionChat,
+  boundSession,
+  paneActive = true,
 }: {
   layout?: "dock" | "chat";
   onOpenSessionChat?: () => void;
+  boundSession?: AIDockBoundSession;
+  paneActive?: boolean;
 } = {}) {
   const isChat = layout === "chat";
-  const messages = useStore((s) => s.messages);
-  // Assistant deltas do not revise user-topic metadata. Shallow identity keeps
-  // timeline summaries stable while the live answer's text grows.
-  const userMessages = useStore((s) => s.messages.filter((message) => message.role === 'user'), shallow);
+  const isBound = Boolean(boundSession);
+  const ownsWindowChrome = isChat && !isBound;
+  const domIdSuffix = useId();
+  const domId = useCallback(
+    (base: string) => (isBound ? `${base}-${domIdSuffix}` : base),
+    [domIdSuffix, isBound],
+  );
+
+  const globalActiveSessionId = useStore((s) => s.activeSessionId);
+  const globalActiveWorkspaceId = useStore((s) => s.activeWorkspaceId);
+  const boundResolvedWorkspaceId = useStore((s) => {
+    if (!boundSession) return null;
+    if (boundSession.workspaceId) return boundSession.workspaceId;
+    const fromSummary = s.sessions.find((item) => item.id === boundSession.sessionId)?.workspaceId;
+    return fromSummary ?? s.activeWorkspaceId ?? null;
+  });
+  const activeSessionId = boundSession ? boundSession.sessionId : globalActiveSessionId;
+  const activeWorkspaceId = boundSession ? boundResolvedWorkspaceId : globalActiveWorkspaceId;
+  const isBoundGlobalActive =
+    !boundSession ||
+    (globalActiveSessionId === activeSessionId &&
+      (globalActiveWorkspaceId ?? null) === (activeWorkspaceId ?? null));
+  const targetSessionKey = useMemo<WorkflowSessionKey | undefined>(
+    () =>
+      boundSession
+        ? { workspaceId: activeWorkspaceId ?? null, sessionId: activeSessionId }
+        : undefined,
+    [activeSessionId, activeWorkspaceId, boundSession],
+  );
+  const boundKeyId = useMemo(
+    () => (targetSessionKey ? workflowSessionKeyId(targetSessionKey) : null),
+    [targetSessionKey],
+  );
+
+  const globalMessages = useStore((s) => s.messages);
+  const [boundMessages, setBoundMessages] = useState<Message[]>(() => {
+    if (!boundSession || isBoundGlobalActive) return [];
+    return getAiEditViewSource(activeWorkspaceId ?? null, boundSession.sessionId)?.messages ?? [];
+  });
+  useEffect(() => {
+    if (!boundSession || isBoundGlobalActive) return;
+    let cancelled = false;
+    const wsId = activeWorkspaceId ?? null;
+    const sid = boundSession.sessionId;
+    const syncInitial = async () => {
+      const liveSource = getAiEditViewSource(wsId, sid);
+      if (liveSource) {
+        setBoundMessages(liveSource.messages);
+        return;
+      }
+      if (!wsId) {
+        setBoundMessages([]);
+        return;
+      }
+      try {
+        const record = await historyStore.getSession(wsId, sid);
+        if (cancelled) return;
+        setBoundMessages(record?.messages ?? []);
+        const persistedDraft = record?.meta?.composerDraft;
+        if (persistedDraft && boundKeyId) {
+          useStore.setState((current) =>
+            current.composerDrafts[boundKeyId] === undefined
+              ? {
+                  composerDrafts: {
+                    ...current.composerDrafts,
+                    [boundKeyId]: persistedDraft,
+                  },
+                }
+              : current,
+          );
+        }
+      } catch {
+        if (!cancelled) setBoundMessages([]);
+      }
+    };
+    void syncInitial();
+    const unsubscribe = subscribeSessionMessages(wsId, sid, (next) => {
+      if (!cancelled) setBoundMessages(next);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [activeWorkspaceId, boundKeyId, boundSession, isBoundGlobalActive]);
+
+  const messages = isBoundGlobalActive ? globalMessages : boundMessages;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  // Assistant deltas do not revise user-topic metadata. Preserve array identity
+  // while the live answer's text grows so timeline summaries stay stable.
+  const userMessagesRef = useRef<Message[]>([]);
+  const userMessages = useMemo(() => {
+    const next = messages.filter((message) => message.role === "user");
+    const prev = userMessagesRef.current;
+    if (
+      prev.length === next.length &&
+      prev.every((item, index) => item === next[index])
+    ) {
+      return prev;
+    }
+    userMessagesRef.current = next;
+    return next;
+  }, [messages]);
   const presentationTopics = useMemo(() => hideReplacedUserMessages(userMessages), [userMessages]);
   const latestInput = useMemo(() => latestUserInput(userMessages), [userMessages]);
-  const sendPrompt = useStore((s) => s.sendPrompt);
+  const storeSendPrompt = useStore((s) => s.sendPrompt);
+  const boundSendPrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeSendPrompt>[1]) => {
+      if (isBoundGlobalActive) {
+        return options === undefined
+          ? storeSendPrompt(text)
+          : storeSendPrompt(text, options);
+      }
+      if (!activeWorkspaceId || !activeSessionId) return false;
+      return storeSendPrompt(text, {
+        ...options,
+        externalSession: {
+          workspaceId: activeWorkspaceId,
+          sessionId: activeSessionId,
+          messages: messagesRef.current,
+        },
+      });
+    },
+    [activeSessionId, activeWorkspaceId, isBoundGlobalActive, storeSendPrompt],
+  );
+  const sendPrompt = boundSession ? boundSendPrompt : storeSendPrompt;
   const learnSkills = useStore((s) => s.learnSkills);
   const reviewSkillLearningAction = useStore((s) => s.reviewSkillLearningAction);
   const updateSkillLearningState = useStore((s) => s.updateSkillLearningState);
@@ -1480,31 +1616,217 @@ export default function AIDock({
     await updateSkillLearningState(messageId, { ...state, status: result.status, action, result, error: result.error });
     return result;
   };
-  const ensureSessionStartupWorkspace = useStore(
+  const storeEnsureSessionStartupWorkspace = useStore(
     (s) => s.ensureSessionStartupWorkspace,
   );
-  const generateImagePrompt = useStore((s) => s.generateImagePrompt);
-  const generateMusicPrompt = useStore((s) => s.generateMusicPrompt);
-  const generateThreeDPrompt = useStore((s) => s.generateThreeDPrompt);
-  const generateVideoPrompt = useStore((s) => s.generateVideoPrompt);
-  const generateAnimationPrompt = useStore((s) => s.generateAnimationPrompt);
-  const generateSpeechPrompt = useStore((s) => s.generateSpeechPrompt);
-  const generateSpritePrompt = useStore((s) => s.generateSpritePrompt);
-  const generateGddPrompt = useStore((s) => s.generateGddPrompt);
-  const generateComfyPrompt = useStore((s) => s.generateComfyPrompt);
+  const boundEnsureSessionStartupWorkspace = useCallback(
+    () =>
+      isBoundGlobalActive
+        ? storeEnsureSessionStartupWorkspace()
+        : storeEnsureSessionStartupWorkspace(targetSessionKey, messagesRef.current),
+    [isBoundGlobalActive, storeEnsureSessionStartupWorkspace, targetSessionKey],
+  );
+  const ensureSessionStartupWorkspace = boundSession
+    ? boundEnsureSessionStartupWorkspace
+    : storeEnsureSessionStartupWorkspace;
+  const bindGenerationOptions = useCallback(
+    <T extends { sessionKey?: WorkflowSessionKey; baseMessages?: Message[] }>(
+      options?: T,
+    ): T | undefined => {
+      if (!boundSession || isBoundGlobalActive || !targetSessionKey) return options;
+      return {
+        ...(options ?? ({} as T)),
+        sessionKey: targetSessionKey,
+        baseMessages: messagesRef.current,
+      };
+    },
+    [boundSession, isBoundGlobalActive, targetSessionKey],
+  );
+  const storeGenerateImagePrompt = useStore((s) => s.generateImagePrompt);
+  const boundGenerateImagePrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateImagePrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateImagePrompt(text)
+        : storeGenerateImagePrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateImagePrompt],
+  );
+  const generateImagePrompt = boundSession ? boundGenerateImagePrompt : storeGenerateImagePrompt;
+  const storeGenerateMusicPrompt = useStore((s) => s.generateMusicPrompt);
+  const boundGenerateMusicPrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateMusicPrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateMusicPrompt(text)
+        : storeGenerateMusicPrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateMusicPrompt],
+  );
+  const generateMusicPrompt = boundSession ? boundGenerateMusicPrompt : storeGenerateMusicPrompt;
+  const storeGenerateThreeDPrompt = useStore((s) => s.generateThreeDPrompt);
+  const boundGenerateThreeDPrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateThreeDPrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateThreeDPrompt(text)
+        : storeGenerateThreeDPrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateThreeDPrompt],
+  );
+  const generateThreeDPrompt = boundSession ? boundGenerateThreeDPrompt : storeGenerateThreeDPrompt;
+  const storeGenerateVideoPrompt = useStore((s) => s.generateVideoPrompt);
+  const boundGenerateVideoPrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateVideoPrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateVideoPrompt(text)
+        : storeGenerateVideoPrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateVideoPrompt],
+  );
+  const generateVideoPrompt = boundSession ? boundGenerateVideoPrompt : storeGenerateVideoPrompt;
+  const storeGenerateAnimationPrompt = useStore((s) => s.generateAnimationPrompt);
+  const boundGenerateAnimationPrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateAnimationPrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateAnimationPrompt(text)
+        : storeGenerateAnimationPrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateAnimationPrompt],
+  );
+  const generateAnimationPrompt = boundSession ? boundGenerateAnimationPrompt : storeGenerateAnimationPrompt;
+  const storeGenerateSpeechPrompt = useStore((s) => s.generateSpeechPrompt);
+  const boundGenerateSpeechPrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateSpeechPrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateSpeechPrompt(text)
+        : storeGenerateSpeechPrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateSpeechPrompt],
+  );
+  const generateSpeechPrompt = boundSession ? boundGenerateSpeechPrompt : storeGenerateSpeechPrompt;
+  const storeGenerateSpritePrompt = useStore((s) => s.generateSpritePrompt);
+  const boundGenerateSpritePrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateSpritePrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateSpritePrompt(text)
+        : storeGenerateSpritePrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateSpritePrompt],
+  );
+  const generateSpritePrompt = boundSession ? boundGenerateSpritePrompt : storeGenerateSpritePrompt;
+  const storeGenerateGddPrompt = useStore((s) => s.generateGddPrompt);
+  const boundGenerateGddPrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateGddPrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateGddPrompt(text)
+        : storeGenerateGddPrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateGddPrompt],
+  );
+  const generateGddPrompt = boundSession ? boundGenerateGddPrompt : storeGenerateGddPrompt;
+  const storeGenerateComfyPrompt = useStore((s) => s.generateComfyPrompt);
+  const boundGenerateComfyPrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateComfyPrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateComfyPrompt(text)
+        : storeGenerateComfyPrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateComfyPrompt],
+  );
+  const generateComfyPrompt = boundSession ? boundGenerateComfyPrompt : storeGenerateComfyPrompt;
   const generateWorldPrompt = useStore((s) => s.generateWorldPrompt);
-  const generateUiPrompt = useStore((s) => s.generateUiPrompt);
-  const generateBlueprintPrompt = useStore((s) => s.generateBlueprintPrompt);
-  const generateMetaHumanPrompt = useStore((s) => s.generateMetaHumanPrompt);
+  const storeGenerateUiPrompt = useStore((s) => s.generateUiPrompt);
+  const boundGenerateUiPrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateUiPrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateUiPrompt(text)
+        : storeGenerateUiPrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateUiPrompt],
+  );
+  const generateUiPrompt = boundSession ? boundGenerateUiPrompt : storeGenerateUiPrompt;
+  const storeGenerateBlueprintPrompt = useStore((s) => s.generateBlueprintPrompt);
+  const boundGenerateBlueprintPrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateBlueprintPrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateBlueprintPrompt(text)
+        : storeGenerateBlueprintPrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateBlueprintPrompt],
+  );
+  const generateBlueprintPrompt = boundSession ? boundGenerateBlueprintPrompt : storeGenerateBlueprintPrompt;
+  const storeGenerateMetaHumanPrompt = useStore((s) => s.generateMetaHumanPrompt);
+  const boundGenerateMetaHumanPrompt = useCallback(
+    (text: string, options?: Parameters<typeof storeGenerateMetaHumanPrompt>[1]) => {
+      const nextOptions = bindGenerationOptions(options);
+      return nextOptions === undefined
+        ? storeGenerateMetaHumanPrompt(text)
+        : storeGenerateMetaHumanPrompt(text, nextOptions);
+    },
+    [bindGenerationOptions, storeGenerateMetaHumanPrompt],
+  );
+  const generateMetaHumanPrompt = boundSession ? boundGenerateMetaHumanPrompt : storeGenerateMetaHumanPrompt;
   const searchMeshLibraryPrompt = useStore((s) => s.searchMeshLibraryPrompt);
-  const appendChatNote = useStore((s) => s.appendChatNote);
+  const storeAppendChatNote = useStore((s) => s.appendChatNote);
+  const boundAppendChatNote = useCallback(
+    (
+      text: string,
+      role?: "user" | "assistant" | "system",
+      options?: Parameters<typeof storeAppendChatNote>[2],
+    ) => {
+      if (isBoundGlobalActive || !targetSessionKey) {
+        return options === undefined
+          ? role === undefined
+            ? storeAppendChatNote(text)
+            : storeAppendChatNote(text, role)
+          : storeAppendChatNote(text, role, options);
+      }
+      return storeAppendChatNote(text, role, { ...options, target: targetSessionKey });
+    },
+    [isBoundGlobalActive, storeAppendChatNote, targetSessionKey],
+  );
+  const appendChatNote = boundSession ? boundAppendChatNote : storeAppendChatNote;
   const newSession = useStore((s) => s.newSession);
-  const stopChat = useStore((s) => s.stopChat);
-  const blockedSendTip = useStore((s) => s.blockedSendTip);
-  const clearBlockedSendTip = useStore((s) => s.clearBlockedSendTip);
-  const chatTitle = useStore(activeChatTitle);
-  const activeSessionId = useStore((s) => s.activeSessionId);
-  const activeWorkspaceId = useStore((s) => s.activeWorkspaceId);
+  const storeStopChat = useStore((s) => s.stopChat);
+  const boundStopChat = useCallback(
+    () => (targetSessionKey ? storeStopChat(targetSessionKey) : storeStopChat()),
+    [storeStopChat, targetSessionKey],
+  );
+  const stopChat = boundSession ? boundStopChat : storeStopChat;
+  const storeBlockedSendTip = useStore((s) => s.blockedSendTip);
+  const storeClearBlockedSendTip = useStore((s) => s.clearBlockedSendTip);
+  const [localBlockedSendTip, setLocalBlockedSendTip] = useState<BlockedSendTip | null>(null);
+  const blockedSendTip = isBound ? localBlockedSendTip : storeBlockedSendTip;
+  const clearBlockedSendTip = useCallback(() => {
+    if (isBound) setLocalBlockedSendTip(null);
+    else storeClearBlockedSendTip();
+  }, [isBound, storeClearBlockedSendTip]);
+  const showBlockedSendTip = useCallback(
+    (tip: BlockedSendTip) => {
+      if (isBound) setLocalBlockedSendTip(tip);
+      else useStore.setState({ blockedSendTip: tip });
+    },
+    [isBound],
+  );
+  const globalChatTitle = useStore(activeChatTitle);
+  const boundChatTitle = useStore((s) => {
+    if (!boundSession || !activeSessionId) return "";
+    const found = activeWorkspaceId
+      ? (s.sessionTree[activeWorkspaceId]?.find((item) => item.id === activeSessionId) ??
+        s.sessions.find((item) => item.id === activeSessionId))
+      : s.sessions.find((item) => item.id === activeSessionId);
+    return found?.title?.trim() ?? "";
+  });
+  const chatTitle = isBound ? boundChatTitle : globalChatTitle;
   const [memoryReviews, setMemoryReviews] = useState<MemoryReviewChatState[]>([]);
   const [memorySettingsOpen, setMemorySettingsOpen] = useState(false);
   useEffect(() => {
@@ -1549,7 +1871,15 @@ export default function AIDock({
     return byAssistant;
   }, [memoryReviews, messages, activeWorkspaceId, activeSessionId]);
   const renameWorkflowSession = useStore((s) => s.renameWorkflowSession);
-  const deleteMessage = useStore((s) => s.deleteMessage);
+  const storeDeleteMessage = useStore((s) => s.deleteMessage);
+  const boundDeleteMessage = useCallback(
+    (messageId: string) =>
+      targetSessionKey
+        ? storeDeleteMessage(messageId, targetSessionKey)
+        : storeDeleteMessage(messageId),
+    [storeDeleteMessage, targetSessionKey],
+  );
+  const deleteMessage = boundSession ? boundDeleteMessage : storeDeleteMessage;
   const queuedChatMessageIds = useStore((s) => s.queuedChatMessageIds);
   const steerableQueuedChatMessageIds = useStore(
     (s) => s.steerableQueuedChatMessageIds,
@@ -1570,16 +1900,46 @@ export default function AIDock({
   const branchSessionFromMessage = useStore((s) => s.branchSessionFromMessage);
   const continueSessionWithHandoff = useStore((s) => s.continueSessionWithHandoff);
   const runSelection = useStore(
-    (s) => workflowDefaultGatewaySelection(s.workflow),
+    (s) => {
+      if (!boundSession || isBoundGlobalActive) {
+        return workflowDefaultGatewaySelection(s.workflow);
+      }
+      const storedSelection = boundKeyId
+        ? s.composerBySession[boundKeyId]?.gatewaySelection
+        : undefined;
+      return (
+        storedSelection ??
+        getExplicitActiveGatewaySelection() ??
+        workflowDefaultGatewaySelection(s.workflow)
+      );
+    },
     shallow,
   );
   const selectedAdapter =
     RUNTIME_ADAPTERS.find((adapter) => adapter.id === runSelection.adapter)
       ?.id ?? RUNTIME_ADAPTERS[0].id;
-  const setSessionRunSelection = useStore((s) => s.setSessionRunSelection);
-  const composer = useStore((s) => s.composer);
-  const draft = useStore((s) => s.composerDraft);
-  const generationMode = composerGenerationMode(composer);
+  const storeSetSessionRunSelection = useStore((s) => s.setSessionRunSelection);
+  const boundSetSessionRunSelection = useCallback(
+    (selection: GatewaySelection) =>
+      targetSessionKey
+        ? storeSetSessionRunSelection(selection, targetSessionKey)
+        : storeSetSessionRunSelection(selection),
+    [storeSetSessionRunSelection, targetSessionKey],
+  );
+  const setSessionRunSelection = boundSession
+    ? boundSetSessionRunSelection
+    : storeSetSessionRunSelection;
+  const globalComposer = useStore((s) => s.composer);
+  const boundStoredComposer = useStore((s) =>
+    boundSession && boundKeyId
+      ? (s.composerBySession[boundKeyId]?.composer ?? null)
+      : null,
+  );
+  const globalDraft = useStore((s) => s.composerDraft);
+  const boundDraft = useStore((s) =>
+    boundSession && boundKeyId ? (s.composerDrafts[boundKeyId] ?? "") : "",
+  );
+  const draft = isBoundGlobalActive ? globalDraft : boundDraft;
   const composerFocusVersion = useStore((s) => s.composerFocusVersion);
   const locale = useStore((s) => s.locale);
   const [shortcutSettings, setShortcutSettingsState] =
@@ -1594,8 +1954,24 @@ export default function AIDock({
   // 里整体隐藏，或用覆盖文本手写档位集合。
   const thinkingLevelsEnabled = useStore((s) => s.thinkingLevelsEnabled);
   const thinkingLevelOverrides = useStore((s) => s.thinkingLevelOverrides);
-  const setComposer = useStore((s) => s.setComposer);
-  const setComposerDraft = useStore((s) => s.setComposerDraft);
+  const storeSetComposer = useStore((s) => s.setComposer);
+  const boundSetComposer = useCallback(
+    (patch: Partial<ComposerSettings>) =>
+      targetSessionKey
+        ? storeSetComposer(patch, targetSessionKey)
+        : storeSetComposer(patch),
+    [storeSetComposer, targetSessionKey],
+  );
+  const setComposer = boundSession ? boundSetComposer : storeSetComposer;
+  const storeSetComposerDraft = useStore((s) => s.setComposerDraft);
+  const boundSetComposerDraft = useCallback(
+    (text: string) =>
+      targetSessionKey
+        ? storeSetComposerDraft(text, targetSessionKey)
+        : storeSetComposerDraft(text),
+    [storeSetComposerDraft, targetSessionKey],
+  );
+  const setComposerDraft = boundSession ? boundSetComposerDraft : storeSetComposerDraft;
   const permissionOptions = useStore((s) => s.permissionOptions);
   const composerModelOptions = useStore((s) => s.modelOptions);
   const workspaces = useStore((s) => s.workspaces);
@@ -1606,6 +1982,17 @@ export default function AIDock({
         ?.path?.trim() ?? "",
     [activeWorkspaceId, workspaces],
   );
+  const composer = useMemo(() => {
+    if (isBoundGlobalActive) return globalComposer;
+    if (boundStoredComposer) return boundStoredComposer;
+    if (activeWorkspacePath && activeWorkspacePath !== globalComposer.workspace) {
+      return { ...globalComposer, workspace: activeWorkspacePath };
+    }
+    return globalComposer;
+  }, [activeWorkspacePath, boundStoredComposer, globalComposer, isBoundGlobalActive]);
+  const composerRef = useRef(composer);
+  composerRef.current = composer;
+  const generationMode = composerGenerationMode(composer);
   const channelWorkspacePath = composer.workspace.trim() || activeWorkspacePath;
   const activeRemoteWorkspaceId = isRemoteWorkspacePath(channelWorkspacePath)
     ? remoteWorkspaceIdFromPath(channelWorkspacePath)
@@ -1638,28 +2025,56 @@ export default function AIDock({
     ? remoteAdapterToRuntimeAdapter(activeRemoteWorkspaceConfig.adapter)
     : selectedAdapter;
   const mode = useStore((s) => s.mode);
-  const activeAiEditing = useStore((s) => isActiveAiEditingSession(s));
+  const boundSessionRunning = useStore((s) =>
+    Boolean(
+      boundSession &&
+        s.runningSessions.some(
+          (session) =>
+            session.workspaceId === (activeWorkspaceId ?? null) &&
+            session.sessionId === (activeSessionId ?? null),
+        ),
+    ),
+  );
+  const activeAiEditing = useStore((s) =>
+    boundSession
+      ? s.aiEditingSessions.some(
+          (session) =>
+            session.workspaceId === (activeWorkspaceId ?? null) &&
+            session.sessionId === (activeSessionId ?? null),
+        )
+      : isActiveAiEditingSession(s),
+  );
   const activeChatting = useStore((s) =>
     s.chattingSessions.some(
       (session) =>
-        session.workspaceId === (s.activeWorkspaceId ?? null) &&
-        session.sessionId === (s.activeSessionId ?? null),
+        session.workspaceId === (activeWorkspaceId ?? null) &&
+        session.sessionId === (activeSessionId ?? null),
     ),
   );
   const activeBackgroundJob = useStore((s) =>
     s.jobSessions.some((session) =>
-      session.workspaceId === (s.activeWorkspaceId ?? null) &&
-      session.sessionId === (s.activeSessionId ?? null),
+      session.workspaceId === (activeWorkspaceId ?? null) &&
+      session.sessionId === (activeSessionId ?? null),
     ),
   );
   const activeWaitingInput = useStore((s) =>
     s.waitingInputSessions.some((session) =>
-      session.workspaceId === (s.activeWorkspaceId ?? null) &&
-      session.sessionId === (s.activeSessionId ?? null),
+      session.workspaceId === (activeWorkspaceId ?? null) &&
+      session.sessionId === (activeSessionId ?? null),
     ),
   );
-  const simpleChatMode = useStore((s) => s.workflow.meta?.simple === true);
-  const activeSessionIsWorkflow = useStore((s) => {
+  const boundSessionSummary = useStore((s) => {
+    if (!boundSession || !activeSessionId) return undefined;
+    return activeWorkspaceId
+      ? (s.sessionTree[activeWorkspaceId]?.find((item) => item.id === activeSessionId) ??
+        s.sessions.find((item) => item.id === activeSessionId))
+      : s.sessions.find((item) => item.id === activeSessionId);
+  });
+  const globalSimpleChatMode = useStore((s) => s.workflow.meta?.simple === true);
+  const simpleChatMode = boundSession
+    ? boundSessionSummary?.isWorkflow !== true
+    : globalSimpleChatMode;
+  const globalActiveSessionIsWorkflow = useStore((s) => {
     // A workflow is a workflow (not simple chat) if:
     // 1. The active session exists and has isWorkflow: true, OR
     // 2. There's no active session but the workflow has multiple nodes (design mode)
@@ -1671,29 +2086,57 @@ export default function AIDock({
     // A simple chat has just a start node
     return s.workflow.nodes.length > 1;
   });
+  const activeSessionIsWorkflow = boundSession
+    ? boundSessionSummary?.isWorkflow === true
+    : globalActiveSessionIsWorkflow;
   const firstStartUserInput = useStore((s) => {
+    if (boundSession && !isBoundGlobalActive) return "";
     const startNode = s.workflow.nodes.find((node) => node.type === "start");
     return readStartUserInputs(startNode?.params)[0]?.trim() ?? "";
   });
   const activeChatFavorite = useStore((s) => {
-    const sessionId = s.activeSessionId;
+    const sessionId = activeSessionId;
     if (!sessionId) return false;
-    const activeSession = s.activeWorkspaceId
-      ? (s.sessionTree[s.activeWorkspaceId]?.find(
+    const activeSession = activeWorkspaceId
+      ? (s.sessionTree[activeWorkspaceId]?.find(
           (session) => session.id === sessionId,
         ) ??
         s.sessions.find(
           (session) =>
             session.id === sessionId &&
             (session.workspaceId == null ||
-              session.workspaceId === s.activeWorkspaceId),
+              session.workspaceId === activeWorkspaceId),
         ))
       : s.sessions.find((session) => session.id === sessionId);
     return activeSession?.favorite === true;
   });
-  const answerInteraction = useStore((s) => s.answerInteraction);
-  const dismissInteraction = useStore((s) => s.dismissInteraction);
-  const setInteractionDraft = useStore((s) => s.setInteractionDraft);
+  const storeAnswerInteraction = useStore((s) => s.answerInteraction);
+  const boundAnswerInteraction = useCallback(
+    (messageId: string, answer: InteractionAnswer) =>
+      targetSessionKey
+        ? storeAnswerInteraction(messageId, answer, targetSessionKey)
+        : storeAnswerInteraction(messageId, answer),
+    [storeAnswerInteraction, targetSessionKey],
+  );
+  const answerInteraction = boundSession ? boundAnswerInteraction : storeAnswerInteraction;
+  const storeDismissInteraction = useStore((s) => s.dismissInteraction);
+  const boundDismissInteraction = useCallback(
+    (messageId: string) =>
+      targetSessionKey
+        ? storeDismissInteraction(messageId, targetSessionKey)
+        : storeDismissInteraction(messageId),
+    [storeDismissInteraction, targetSessionKey],
+  );
+  const dismissInteraction = boundSession ? boundDismissInteraction : storeDismissInteraction;
+  const storeSetInteractionDraft = useStore((s) => s.setInteractionDraft);
+  const boundSetInteractionDraft = useCallback(
+    (messageId: string, nextDraft: { values?: string[]; text?: string }) =>
+      targetSessionKey
+        ? storeSetInteractionDraft(messageId, nextDraft, targetSessionKey)
+        : storeSetInteractionDraft(messageId, nextDraft),
+    [storeSetInteractionDraft, targetSessionKey],
+  );
+  const setInteractionDraft = boundSession ? boundSetInteractionDraft : storeSetInteractionDraft;
   const streamRef = useRef<HTMLDivElement>(null);
   // 中间信息流：滚动条默认隐藏，仅滚动或光标靠近右缘（分割线一侧）时显示。
   useEffect(() => {
@@ -1814,7 +2257,7 @@ export default function AIDock({
     string | null
   >(null);
 
-  const isReadOnly = mode === "running";
+  const isReadOnly = isBound ? boundSessionRunning : mode === "running";
   // Cache TTL is a session-open-time setting: changeable only before the first
   // message lands. Once the conversation has any messages (or the dock is
   // read-only because a run is in flight) the selector locks.
@@ -1854,7 +2297,7 @@ export default function AIDock({
   const [dropActive, setDropActive] = useState(false);
   const [stickyDropActive, setStickyDropActive] = useState(false);
   const activePreviewId = useFilePreviewTabs((state) => state.activeId);
-  const showMainPreview = isChat && Boolean(activePreviewId);
+  const showMainPreview = ownsWindowChrome && Boolean(activePreviewId);
   const [filePreviewDrawerWidth, setFilePreviewDrawerWidth] = useState(0);
   const [chatVisibleRightInset, setChatVisibleRightInset] = useState(0);
   const [chatTitleEditing, setChatTitleEditing] = useState(false);
@@ -3928,7 +4371,7 @@ export default function AIDock({
   );
   const enterBlueprintMode = useCallback(
     (modeArgs: string | null | undefined, prompt: string | undefined) => {
-      const currentComposer = useStore.getState().composer;
+      const currentComposer = composerRef.current;
       const wasBlueprintMode = currentComposer.blueprintMode;
       const startedAt = wasBlueprintMode
         ? (currentComposer.blueprintModeStartedAt ?? Date.now())
@@ -4457,7 +4900,7 @@ export default function AIDock({
     () => new Set(steerableQueuedChatMessageIds),
     [steerableQueuedChatMessageIds],
   );
-  const aiBusy = mode === "running" || activeAiEditing || activeChatting;
+  const aiBusy = isReadOnly || activeAiEditing || activeChatting;
   // Re-evaluated on every render; `steerableQueuedChatMessageIds` /
   // `queuedChatMessageIds` subscriptions above re-render on liveSteer changes.
   const chatSteerBehavior = runningChatSteerBehavior(runKey(activeWorkspaceId, activeSessionId));
@@ -4583,7 +5026,7 @@ export default function AIDock({
       const panel = orgPanelRef.current;
       const target = event.target as HTMLElement | null;
       if (panel && target && panel.contains(target)) return;
-      if (target && target.closest("[data-org-panel-trigger]")) return;
+      if (target && target.closest("[data-org-panel-trigger]") && (!isBound || dockRef.current?.contains(target))) return;
       setOrgPanelOpen(false);
     };
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -5518,9 +5961,13 @@ export default function AIDock({
     };
   }, [voiceProvider, voiceCapabilities, voiceSettings, insertDictationDraft]);
 
+  const voiceOwnedRef = useRef(false);
   const handleVoiceInputClick = useCallback(() => {
     const ctx = getDictationContext();
-    if (ctx) toggleDictation(ctx);
+    if (ctx) {
+      voiceOwnedRef.current = true;
+      toggleDictation(ctx);
+    }
   }, [getDictationContext]);
 
   const getLiveContext = useCallback((): LiveStartContext | null => {
@@ -5549,7 +5996,7 @@ export default function AIDock({
         locale,
         workspacePath: channelWorkspacePath,
       }),
-      history: pickVoiceHistoryMessages(useStore.getState().messages),
+      history: pickVoiceHistoryMessages(messagesRef.current),
       signalingUrl:
         adapter === "openai-gpt-live-webrtc"
           ? `${openaiV1BaseUrl(voiceProvider.baseUrl)}/live/sessions`
@@ -5573,30 +6020,43 @@ export default function AIDock({
 
   const handleVoiceLiveClick = useCallback(() => {
     if (useVoiceUiStore.getState().live.active) {
+      voiceOwnedRef.current = false;
       stopLive({ force: true });
       return;
     }
     const ctx = getLiveContext();
-    if (ctx) void startLive(ctx);
+    if (ctx) {
+      voiceOwnedRef.current = true;
+      void startLive(ctx);
+    }
   }, [getLiveContext]);
 
   const handleVoiceLiveRetry = useCallback(() => {
     const ctx = getLiveContext();
-    if (ctx) void startLive(ctx);
+    if (ctx) {
+      voiceOwnedRef.current = true;
+      void startLive(ctx);
+    }
   }, [getLiveContext]);
 
   const voiceSessionKey = `${activeWorkspaceId ?? ""}:${activeSessionId ?? ""}`;
   const voiceProviderModelKey = `${voiceProvider?.id ?? ""}:${voiceModel}:${voiceCapabilities.resolvedLiveModel ?? ""}`;
   useEffect(() => {
     return () => {
-      stopAllVoice();
+      if (!isBound || voiceOwnedRef.current) {
+        voiceOwnedRef.current = false;
+        stopAllVoice();
+      }
     };
-  }, [voiceSessionKey, voiceProviderModelKey]);
+  }, [isBound, voiceSessionKey, voiceProviderModelKey]);
   useEffect(() => {
     return () => {
-      stopAllVoice();
+      if (!isBound || voiceOwnedRef.current) {
+        voiceOwnedRef.current = false;
+        stopAllVoice();
+      }
     };
-  }, []);
+  }, [isBound]);
 
   const applySlashSuggestion = useCallback(
     (suggestion: SlashSuggestion) => {
@@ -6095,7 +6555,7 @@ export default function AIDock({
       const inserted = formatFilePathInsertion(paths);
       if (!inserted || generation !== queuedEditGenerationRef.current ||
           streamKey !== activeStreamScrollKeyRef.current ||
-          latestUserInput(useStore.getState().messages.filter((message) => message.role === "user"))?.id !== messageId) return;
+          latestUserInput(messagesRef.current.filter((message) => message.role === "user"))?.id !== messageId) return;
       setQueuedEditDraft((previous) => {
         const start = clampSelection(selection.start, previous.length);
         const end = clampSelection(selection.end, previous.length);
@@ -6255,16 +6715,24 @@ export default function AIDock({
     ],
   );
 
+  const projectDragOwnedRef = useRef(false);
   const updateProjectDragFeedbackAtPoint = useCallback(
     (point: { clientX: number; clientY: number }): boolean => {
       const el = inputDropRef.current ?? inputRef.current;
       const sticky = stickyPromptRef.current;
       const overSticky = stickyCanAcceptFiles && !!sticky && clientPointInsideElement(point, sticky);
       const overComposer = !isReadOnly && !!el && clientPointInsideElement(point, el);
-      setProjectFileDragAccepted(overSticky || overComposer);
+      const hit = overSticky || overComposer;
+      if (hit) {
+        projectDragOwnedRef.current = true;
+        setProjectFileDragAccepted(true);
+      } else if (projectDragOwnedRef.current) {
+        projectDragOwnedRef.current = false;
+        setProjectFileDragAccepted(false);
+      }
       setStickyDropActive(overSticky);
       setDropActive(!overSticky && overComposer);
-      return overSticky || overComposer;
+      return hit;
     },
     [isReadOnly, stickyCanAcceptFiles],
   );
@@ -6319,12 +6787,20 @@ export default function AIDock({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (keyModalChannel || localSetupChannel) return;
+      if (!paneActive) return;
+      const dockEl = dockRef.current;
+      const leafEl = dockEl?.closest<HTMLElement>(".ugs-split-leaf") ?? null;
+      const isFocusedPane =
+        (dockEl && document.activeElement && dockEl.contains(document.activeElement)) ||
+        (leafEl ? leafEl.dataset.focused === "true" : !isBound);
       if (matchesShortcut(event, shortcutSettings["return-search"])) {
+        if (!isFocusedPane) return;
         event.preventDefault();
         openReturnSearch();
         return;
       }
       if (event.key === "Escape" && returnSearchOpen) {
+        if (!isFocusedPane) return;
         event.preventDefault();
         closeReturnSearch();
       }
@@ -6334,9 +6810,11 @@ export default function AIDock({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     closeReturnSearch,
+    isBound,
     keyModalChannel,
     localSetupChannel,
     openReturnSearch,
+    paneActive,
     returnSearchOpen,
     shortcutSettings,
   ]);
@@ -6518,6 +6996,7 @@ export default function AIDock({
   // PromptPanel can append text into this composer. When it does, move focus to
   // the AI input and place the caret at the end so the user can continue typing.
   useEffect(() => {
+    if (isBound) return;
     if (composerFocusVersion === lastComposerFocusVersion.current) return;
     lastComposerFocusVersion.current = composerFocusVersion;
     const el = inputRef.current;
@@ -6530,7 +7009,7 @@ export default function AIDock({
     const end = el.value.length;
     el.setSelectionRange(end, end);
     selectionRef.current = { start: end, end };
-  }, [composerFocusVersion, mode]);
+  }, [composerFocusVersion, isBound, mode]);
 
   useEffect(() => {
     if (!tauriAvailable()) return;
@@ -7061,11 +7540,9 @@ export default function AIDock({
       submitSlashGuardSettings,
     );
     if (sendGuard && !sendGuard.ok) {
-      useStore.setState({
-        blockedSendTip: {
-          kind: "slash-command-unavailable",
-          message: sendGuard.message ?? "当前指令缺少必要渠道配置。",
-        },
+      showBlockedSendTip({
+        kind: "slash-command-unavailable",
+        message: sendGuard.message ?? "当前指令缺少必要渠道配置。",
       });
       return;
     }
@@ -7100,10 +7577,10 @@ export default function AIDock({
       const kind = learningCommand[1].toLowerCase() as "learn" | "refine";
       const lesson = (learningCommand[2] ?? "").trim();
       if (kind === "learn" && !lesson) {
-        useStore.setState({ blockedSendTip: {
+        showBlockedSendTip({
           kind: "slash-command-unavailable",
           message: locale === "zh-CN" ? "/learn 需要填写要学习的经验文本。" : "/learn requires the lesson text to learn.",
-        } });
+        });
         return;
       }
       if (learnSkills(kind, lesson)) clearDraftIfNeeded();
@@ -7885,10 +8362,11 @@ export default function AIDock({
         return;
       }
       appendChatNote(text, "user");
-      const selection = getExplicitActiveGatewaySelection() ?? {
-        adapter: "claude-code",
-        modelClass: "balanced",
-      };
+      const selection =
+        (isBound ? runSelection : getExplicitActiveGatewaySelection()) ?? {
+          adapter: "claude-code",
+          modelClass: "balanced",
+        };
       const swarmLocale = locale === "zh-CN" ? "zh-CN" : "en-US";
       void startSwarm({
         chatSessionKey: swarmKey,
@@ -8426,6 +8904,7 @@ export default function AIDock({
   return (
     <div
       ref={dockRef}
+      data-bound-session-id={isBound ? (activeSessionId ?? "") : undefined}
       className={
         "relative " + (showMainPreview ? "ugs-main-preview-active " : "") +
         (isChat
@@ -8459,9 +8938,10 @@ export default function AIDock({
           (centerInput ? "shrink-0" : "flex-1")
         }
       >
-        <TitleBarContent enabled={isChat}>
+        {!isBound && (
+        <TitleBarContent enabled={ownsWindowChrome}>
           <header
-            data-tauri-drag-region={isChat || undefined}
+            data-tauri-drag-region={ownsWindowChrome || undefined}
             className={
               "ugs-ai-return-header flex flex-wrap items-center gap-2 border-b border-border-soft px-3 py-2 " +
               (centerInput ? "absolute left-0 top-0 z-20 bg-bg/95" : "relative")
@@ -8533,7 +9013,7 @@ export default function AIDock({
                 {t(locale, "dock.generating")}
               </span>
             )}
-            <TitleBarContent enabled={isChat} placement="end">
+            <TitleBarContent enabled={ownsWindowChrome} placement="end">
               <div className={"ml-auto flex shrink-0 items-center gap-1" + (isChat ? " ugs-chat-header-actions" : "")}>
                 {isChat && (
                   <button
@@ -8554,6 +9034,7 @@ export default function AIDock({
                   />
                 )}
                 {isChat && <BrowserOpenButton />}
+                {isChat && !boundSession && <SplitLayoutButton />}
                 {isChat && <TitleBarActions />}
                 {conversationActions}
                 {searchToggleButton}
@@ -8573,7 +9054,7 @@ export default function AIDock({
                   <div className="ugs-ai-return-search-input flex min-w-0 flex-1 items-center gap-1 rounded-md border border-border bg-bg px-2 py-1 transition-colors focus-within:border-accent">
                     <Search size={13} className="shrink-0 text-fg-faint" />
                     <input
-                      id="ai-return-search"
+                      id={domId("ai-return-search")}
                       type="search"
                       ref={searchInputRef}
                       value={returnSearch}
@@ -8644,10 +9125,84 @@ export default function AIDock({
             </TitleBarContent>
           </header>
         </TitleBarContent>
+        )}
         <div
-          id="ugs-stream-surface"
+          id={domId("ugs-stream-surface")}
           className={"relative min-h-0 " + (centerInput ? "" : "flex-1")}
         >
+          {isBound && returnSearchOpen && (
+            <div className="ugs-ai-return-search absolute left-3 right-3 top-2 z-30 flex items-center gap-1 rounded-lg border border-border bg-panel/95 p-1.5 shadow-2xl backdrop-blur sm:w-96">
+              <div className="ugs-ai-return-search-input flex min-w-0 flex-1 items-center gap-1 rounded-md border border-border bg-bg px-2 py-1 transition-colors focus-within:border-accent">
+                <Search size={13} className="shrink-0 text-fg-faint" />
+                <input
+                  id={domId("ai-return-search")}
+                  type="search"
+                  ref={searchInputRef}
+                  value={returnSearch}
+                  onChange={(e) => setReturnSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      moveSearchMatch(e.shiftKey ? -1 : 1);
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      closeReturnSearch();
+                    }
+                  }}
+                  placeholder={t(locale, "dock.searchPlaceholder")}
+                  aria-label={t(locale, "dock.searchAria")}
+                  spellCheck={false}
+                  className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none placeholder:text-fg-faint"
+                />
+                {returnSearch ? (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={clearReturnSearch}
+                    title={t(locale, "dock.searchClear")}
+                    aria-label={t(locale, "dock.searchClear")}
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg-faint transition-colors hover:text-fg"
+                  >
+                    <X size={12} />
+                  </button>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => moveSearchMatch(-1)}
+                disabled={searchMatches.length === 0}
+                title={t(locale, "dock.searchPrevious")}
+                aria-label={t(locale, "dock.searchPrevious")}
+                className="ugs-ai-return-search-button flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-panel-2 text-fg-dim transition-colors hover:border-accent hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <ChevronUp size={14} />
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => moveSearchMatch(1)}
+                disabled={searchMatches.length === 0}
+                title={t(locale, "dock.searchNext")}
+                aria-label={t(locale, "dock.searchNext")}
+                className="ugs-ai-return-search-button flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-panel-2 text-fg-dim transition-colors hover:border-accent hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <ChevronDown size={14} />
+              </button>
+              <span
+                aria-live="polite"
+                className={
+                  "min-w-[3.75rem] whitespace-nowrap text-right font-mono text-[10px] " +
+                  (normalizedSearch && searchMatches.length === 0
+                    ? "text-accent-3"
+                    : "text-fg-faint")
+                }
+              >
+                {searchStatus}
+              </span>
+            </div>
+          )}
           {isChat && stickyPrompt && !forceEagerCapture && !normalizedSearch && (
             <div data-ugs-sticky-prompt={stickyPrompt.id}
               ref={stickyPromptRef}
@@ -8666,7 +9221,7 @@ export default function AIDock({
                 </button>}
             </div>
           )}
-          {isChat && activeSessionId && messages.length > 0 && !forceEagerCapture && onOpenSessionChat && (
+          {ownsWindowChrome && activeSessionId && messages.length > 0 && !forceEagerCapture && onOpenSessionChat && (
             <PreviewFloatingTools label="针对当前会话随手聊" className="ugs-session-floating-tools"
               positionKey="ultragamestudio.sessionFloatingTools.position.v1"
               style={{ right: `${Math.max(56, chatVisibleRightInset + 56)}px` }}
@@ -9096,7 +9651,7 @@ export default function AIDock({
                         !aiBusy &&
                         !activeWaitingInput &&
                         !isReadOnly &&
-                        queuedChatMessageIds.length === 0 &&
+                        !messages.some((msg) => queuedChatMessageIdSet.has(msg.id)) &&
                         m.followUpSuggestions &&
                         m.followUpSuggestions.items.length > 0 && (
                           <FollowUpSuggestions
@@ -9210,7 +9765,7 @@ export default function AIDock({
         {orgMentionOpen && (
           <div
             ref={orgMentionRef}
-            id="ugs-org-mention-suggestions"
+            id={domId("ugs-org-mention-suggestions")}
             role="listbox"
             aria-label={t(locale, "dock.tabOrganization")}
             className="absolute bottom-[calc(100%+0.375rem)] left-3 right-3 z-50 max-h-72 overflow-y-auto rounded-md border border-border bg-panel shadow-2xl"
@@ -9299,7 +9854,7 @@ export default function AIDock({
 
         {slashOpen && (
           <div
-            id="ugs-slash-suggestions"
+            id={domId("ugs-slash-suggestions")}
             role="listbox"
             aria-label="Slash suggestions"
             className="absolute bottom-[calc(100%+0.375rem)] left-3 right-3 z-50 max-h-[32rem] overflow-y-auto rounded-md border border-border bg-panel shadow-2xl"
@@ -9361,7 +9916,7 @@ export default function AIDock({
 
         {gameSkillOpen && (
           <div
-            id="ugs-game-skill-suggestions"
+            id={domId("ugs-game-skill-suggestions")}
             role="listbox"
             aria-label={t(locale, "dock.gameSkillSuggestions")}
             className="absolute bottom-[calc(100%+0.375rem)] left-3 right-3 z-50 max-h-[32rem] overflow-y-auto rounded-md border border-border bg-panel shadow-2xl"
@@ -9416,7 +9971,7 @@ export default function AIDock({
 
         {fileMentionOpen && (
           <div
-            id="ugs-file-mention-suggestions"
+            id={domId("ugs-file-mention-suggestions")}
             role="listbox"
             aria-label={t(locale, "dock.fileSuggestions")}
             className="absolute bottom-[calc(100%+0.375rem)] left-3 right-3 z-50 max-h-[36rem] overflow-y-auto rounded-md border border-border bg-panel shadow-2xl"
@@ -9492,6 +10047,7 @@ export default function AIDock({
 
         {isChat && <ChatTaskProgress key={`${activeWorkspaceId}:${activeSessionId}:${taskProgress.startedAt}`}
           progress={taskProgress} jobs={currentJobs} active={activeAiEditing || activeChatting}
+          streamChars={lastAssistantId ? (messages.find((m) => m.id === lastAssistantId)?.text.length ?? 0) : 0}
           locale={locale} cwd={workspaceCwd} onOpenFile={onOpenFile} />}
 
         {isChat && <ChatJobHistory key={`${activeWorkspaceId}:${activeSessionId}`}
@@ -9870,11 +10426,11 @@ export default function AIDock({
             aria-expanded={slashOpen || gameSkillOpen || fileMentionOpen}
             aria-controls={
               fileMentionOpen
-                ? "ugs-file-mention-suggestions"
+                ? domId("ugs-file-mention-suggestions")
                 : slashOpen
-                  ? "ugs-slash-suggestions"
+                  ? domId("ugs-slash-suggestions")
                   : gameSkillOpen
-                    ? "ugs-game-skill-suggestions"
+                    ? domId("ugs-game-skill-suggestions")
                     : undefined
             }
             aria-activedescendant={
@@ -10367,7 +10923,7 @@ export default function AIDock({
           </div>
         </div>
       )}
-      {isChat && <MainFilePreview />}
+      {ownsWindowChrome && <MainFilePreview />}
       {keyModalChannel && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-bg/75 px-4 backdrop-blur-sm">
           <div className="w-full max-w-md rounded-lg border border-border bg-panel p-4 shadow-2xl">

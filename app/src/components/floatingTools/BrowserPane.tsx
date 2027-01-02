@@ -41,9 +41,9 @@ function localBrowserPath(address: string): string | null {
   }
 }
 
-export default function BrowserPane({ browserId, onClose, expanded, visible = true, onExpandedChange, file, initialUrl, hideExpandToggle = false, projectDragging = false }: {
+export default function BrowserPane({ browserId, onClose, expanded, visible = true, onExpandedChange, file, initialUrl, hideExpandToggle = false, projectDragging = false, embedded = false }: {
   browserId: string; onClose: () => void; expanded: boolean; visible?: boolean; onExpandedChange: (expanded: boolean) => void;
-  file?: BrowserPreviewTab['file']; initialUrl?: string; hideExpandToggle?: boolean; projectDragging?: boolean;
+  file?: BrowserPreviewTab['file']; initialUrl?: string; hideExpandToggle?: boolean; projectDragging?: boolean; embedded?: boolean;
 }) {
   const desktop = tauriAvailable();
   const { width, onResizeStart } = useResizableWidth({ storageKey: 'floatingBrowserWidth', defaultWidth: 600, min: 320, max: 1200, edge: 'left' });
@@ -51,6 +51,7 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
   const disposed = useRef(false);
   const editing = useRef(false);
   const showingFile = useRef(false);
+  const opened = useRef(false);
   const [address, setAddress] = useState('');
   const [url, setUrl] = useState('');
   const [error, setError] = useState('');
@@ -137,6 +138,7 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
       const area = bounds();
       if (!area || disposed.current || showingFile.current) return;
       await invoke('floating_browser_open', { browserId, url: next, bounds: area });
+      opened.current = true;
       const latest = bounds();
       if (latest && !disposed.current) await invoke('floating_browser_bounds', { browserId, bounds: latest });
     });
@@ -195,6 +197,12 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
     window.dispatchEvent(new Event('ugs:floating-browser-layout'));
     if (!desktop) return;
     enqueue(async () => {
+      if (showNative && pageUrl && !opened.current) {
+        const area = bounds();
+        if (!area) return;
+        await invoke('floating_browser_open', { browserId, url: pageUrl, bounds: area });
+        opened.current = true;
+      }
       if (showNative) {
         const area = bounds();
         if (!area) return;
@@ -202,7 +210,7 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
       }
       await invoke('floating_browser_visibility', { browserId, visible: showNative });
     });
-  }, [bounds, browserId, desktop, enqueue, expanded, showNative]);
+  }, [bounds, browserId, desktop, enqueue, expanded, showNative, pageUrl]);
 
   const action = (name: 'back' | 'forward' | 'reload') => {
     if (file && name === 'reload') setFileVersion((version) => version + 1);
@@ -238,12 +246,14 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
   };
 
   const acceptProjectDrag = (event: DragEvent<HTMLElement>) => {
+    if (embedded) return;
     if (!hasProjectFileDragData(event.dataTransfer)) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = 'copy';
     setProjectFileDragAccepted(true);
   };
   const dropProjectFiles = (event: DragEvent<HTMLElement>) => {
+    if (embedded) return;
     if (!hasProjectFileDragData(event.dataTransfer)) return;
     event.preventDefault();
     const paths = projectFilePathsFromDataTransfer(event.dataTransfer);
@@ -254,11 +264,11 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
   const floatingTools = <PreviewFloatingTools label={file ? '针对当前文件随手聊' : '针对当前网页随手聊'} source={source} disabled={!hasContent}
     onOpen={expanded ? () => setChatOpen(true) : undefined} />;
 
-  return <aside id={`ugs-floating-browser-${browserId}`} className={`ugs-browser-pane${expanded ? ' ugs-browser-pane-expanded' : ''}`} data-ugs-browser-panel={browserId} data-expanded={expanded} hidden={!visible}
+  return <aside id={`ugs-floating-browser-${browserId}`} className={`ugs-browser-pane${expanded ? ' ugs-browser-pane-expanded' : ''}${embedded ? ' ugs-browser-pane--embedded' : ''}`} data-ugs-browser-panel={browserId} data-expanded={expanded} hidden={!visible}
     onDragOver={acceptProjectDrag} onDrop={dropProjectFiles}
-    style={expanded ? undefined : { width: `min(${width}px, 58%)` }}>
+    style={embedded || expanded ? undefined : { width: `min(${width}px, 58%)` }}>
     {!expanded && <div className="ugs-browser-resize" title="拖动调整宽度" onMouseDown={onResizeStart} />}
-    <div className="ugs-browser-heading"><Globe2 size={14} /><span>浏览器</span>
+    {!embedded && <div className="ugs-browser-heading"><Globe2 size={14} /><span>浏览器</span>
       {desktop && <div className="ugs-browser-floating-tools-slot">{floatingTools}</div>}
       {!hideExpandToggle && (
         <button type="button" title={expanded ? '还原到侧栏' : '在信息流区域打开'} aria-label={expanded ? '还原到侧栏' : '在信息流区域打开'}
@@ -267,7 +277,7 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
       <button type="button" title={file ? '用系统默认程序打开' : '用系统浏览器打开'} aria-label={file ? '用系统默认程序打开' : '用系统浏览器打开'} disabled={!hasContent}
         onClick={() => { void openInSystem(); }}><ExternalLink size={14} /></button>
       <button type="button" title="关闭浏览器" aria-label="关闭浏览器" onClick={onClose}><X size={15} /></button>
-    </div>
+    </div>}
     <form className="ugs-browser-navigation" onSubmit={submit}>
       <button type="button" title="后退" aria-label="后退" disabled={!pageUrl} onClick={() => action('back')}><ArrowLeft size={14} /></button>
       <button type="button" title="前进" aria-label="前进" disabled={!pageUrl} onClick={() => action('forward')}><ArrowRight size={14} /></button>
@@ -276,6 +286,9 @@ export default function BrowserPane({ browserId, onClose, expanded, visible = tr
         onFocus={() => { editing.current = true; }} onBlur={() => { editing.current = false; }}
         onChange={(event) => setAddress(event.target.value)} />
       {desktop && <button type="button" title="打开本地文件" aria-label="打开本地文件" onClick={() => { void chooseFile(); }}><FileUp size={14} /></button>}
+      {embedded && desktop && <div className="ugs-browser-nav-tools">{floatingTools}</div>}
+      {embedded && <button type="button" title={file ? '用系统默认程序打开' : '用系统浏览器打开'} aria-label={file ? '用系统默认程序打开' : '用系统浏览器打开'} disabled={!hasContent}
+        onClick={() => { void openInSystem(); }}><ExternalLink size={14} /></button>}
     </form>
     {error && <div className="ugs-browser-error" role="alert">{error}</div>}
     <div className="ugs-browser-body">

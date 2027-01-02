@@ -1,7 +1,10 @@
-import { useId, useState, type ReactNode } from 'react';
-import { ChevronRight } from 'lucide-react';
+import { useId, useMemo, useState, type ReactNode } from 'react';
 import ReasoningBlock from './ReasoningBlock';
 import ToolCard from './ToolCard';
+import {
+  ExecutionStepToggle,
+  extractExecutionStepMetrics,
+} from './ExecutionStepBadge';
 import type { ToolEvent } from './lib/toolEvent';
 import type { ExecutionSegment } from './executionSegments';
 import type { OpenFileFn } from './FileChip';
@@ -58,12 +61,11 @@ export default function ExecutionProcess({
   // Search temporarily exposes matches without overwriting the user's choice.
   const expanded = open || hasSearchMatch;
   const events = segments.flatMap((segment) => segment.type === 'tools' ? segment.events : []);
-  const reasoning = segments.filter((segment) => segment.type === 'reasoning');
-  const running = events.filter((event) => event.status === 'running').length
-    + reasoning.filter((segment) => !segment.done).length;
-  const failed = events.filter((event) => event.status === 'error').length;
-  const count = events.length + reasoning.length;
-  const status = failed ? 'error' : running ? 'running' : 'done';
+  const metrics = useMemo(
+    () => extractExecutionStepMetrics(segments, locale),
+    [segments, locale],
+  );
+  const { count, running, failed, status } = metrics;
   const summary = locale === 'zh-CN'
     ? [`${count} 步`, running ? `${running} 进行中` : '', failed ? `${failed} 失败` : ''].filter(Boolean).join(' · ')
     : [`${count} ${count === 1 ? 'step' : 'steps'}`, running ? `${running} running` : '', failed ? `${failed} failed` : ''].filter(Boolean).join(' · ');
@@ -76,19 +78,14 @@ export default function ExecutionProcess({
 
   return (
     <div className="ai-execution-process" data-open={expanded ? 'true' : 'false'} data-status={status}>
-      <button
-        type="button"
-        className="ai-execution-process__toggle inline-flex w-fit max-w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-fg-dim transition-colors hover:text-fg focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-        aria-expanded={expanded}
-        aria-controls={bodyId}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <ChevronRight size={13} className={expanded ? 'rotate-90' : ''} aria-hidden />
-        <span className="ai-execution-process__label">
-          {locale === 'zh-CN' ? '执行过程' : 'Execution process'}
-        </span>
-        <span className="ai-execution-process__summary text-fg-faint">{summary}</span>
-      </button>
+      <ExecutionStepToggle
+        metrics={metrics}
+        summary={summary}
+        expanded={expanded}
+        bodyId={bodyId}
+        locale={locale}
+        onToggle={() => setOpen((value) => !value)}
+      />
       {activities.map((activity) => (
         <div key={`${activity.kind}:${activity.name}`} data-ugs-skill-activity="true" className="px-2 py-0.5 text-xs text-fg-dim">
           {locale === 'zh-CN'

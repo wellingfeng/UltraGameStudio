@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use super::Project;
@@ -34,7 +34,7 @@ pub(super) fn properties() -> Value {
         },
         "path": {
             "type": "string",
-            "description": "项目内相对路径（或 Engine/...、已授权路径、项目内绝对路径），支持文件或目录。blame 和 file 必填；status/log/diff 省略时查整个项目目录；P4 的 show 不支持 path 过滤"
+            "description": "相对路径或任意本机绝对路径（不限当前项目目录），支持文件或目录。blame 和 file 必填；status/log/diff 省略时查整个项目目录；P4 的 show 不支持 path 过滤"
         },
         "revision": {
             "type": "string",
@@ -200,12 +200,11 @@ fn p4_spec(resolved: &Path, recursive_dir: bool) -> String {
     }
 }
 
-fn git_pathspec(root: &Path, resolved: &Path, has_path: bool) -> Option<String> {
+fn git_pathspec(resolved: &Path, has_path: bool) -> Option<String> {
     if !has_path {
         return Some(".".into());
     }
-    let rel = crate::project_relative_marker(root, resolved);
-    (!rel.is_empty()).then_some(rel)
+    Some(crate::project_path_display(resolved).replace('\\', "/"))
 }
 
 fn push_git_tail(args: &mut Vec<String>, pathspec: Option<&str>) {
@@ -289,14 +288,19 @@ pub(super) fn run(project: &Project, args: Value) -> Result<Value, String> {
     }
 
     let has_path = opt_text(&args.path).is_some();
-    let (root, resolved): (&Path, PathBuf) = project.resolve(opt_text(&args.path).unwrap_or("."))?;
+    let resolved = project.resolve(opt_text(&args.path).unwrap_or("."))?;
+    let root = if resolved.is_dir() {
+        resolved.clone()
+    } else {
+        resolved.parent().map(Path::to_path_buf).unwrap_or_else(|| resolved.clone())
+    };
 
-    if is_git_repo(root) {
-        let mut out = run_git_op(project, op, root, &resolved, has_path, &args, limit)?;
+    if is_git_repo(&root) {
+        let mut out = run_git_op(project, op, &root, &resolved, has_path, &args, limit)?;
         fit_output(&mut out);
         Ok(out)
-    } else if let Some(info) = p4_client_info(root) {
-        let mut out = run_p4_op(project, op, root, &resolved, has_path, &args, limit, &info)?;
+    } else if let Some(info) = p4_client_info(&root) {
+        let mut out = run_p4_op(project, op, &root, &resolved, has_path, &args, limit, &info)?;
         fit_output(&mut out);
         Ok(out)
     } else {
@@ -329,7 +333,7 @@ fn p4_workspace_summary(info: &str) -> String {
 }
 
 fn run_git_op(project: &Project, op: &str, root: &Path, resolved: &Path, has_path: bool, args: &HistoryArgs, limit: usize) -> Result<Value, String> {
-    let pathspec = git_pathspec(root, resolved, has_path);
+    let pathspec = git_pathspec(resolved, has_path);
     match op {
         "status" => {
             let mut sub: Vec<String> = ["status", "--short", "--branch", "--untracked-files=normal"]
@@ -416,7 +420,7 @@ fn run_git_op(project: &Project, op: &str, root: &Path, resolved: &Path, has_pat
             push_git_tail(&mut sub, pathspec.as_deref());
             let text = collect_text("git", run_git_raw(root, &sub, GIT_TIMEOUT)?)?;
             Ok(paged_lines(
-                json!({"vcs":"git", "operation":"blame", "path":project.marker(root, resolved)}),
+                json!({"vcs":"git", "operation":"blame", "path":project.display_marker(resolved)}),
                 &text, start, start, end_default(args), false,
             ))
         }
@@ -445,7 +449,7 @@ fn run_git_op(project: &Project, op: &str, root: &Path, resolved: &Path, has_pat
                 return Err("该历史版本文件是二进制内容，不支持作为文本读取".into());
             }
             Ok(paged_lines(
-                json!({"vcs":"git", "operation":"file", "path":project.marker(root, resolved), "revision":rev}),
+                json!({"vcs":"git", "operation":"file", "path":project.display_marker(resolved), "revision":rev}),
                 &text, 1, start_default(args), end_default(args), true,
             ))
         }
@@ -539,7 +543,7 @@ fn run_p4_op(project: &Project, op: &str, root: &Path, resolved: &Path, has_path
             let sub = vec!["annotate".into(), "-c".into(), "-q".into(), spec];
             let text = collect_text("p4", run_p4_raw(root, &sub)?)?;
             Ok(paged_lines(
-                json!({"vcs":"p4", "operation":"blame", "path":project.marker(root, resolved), "format":"每行前缀为引入该行的 CL 号"}),
+                json!({"vcs":"p4", "operation":"blame", "path":project.display_marker(resolved), "format":"每行前缀为引入该行的 CL 号"}),
                 &text, 1, start_default(args), end_default(args), false,
             ))
         }
@@ -554,7 +558,7 @@ fn run_p4_op(project: &Project, op: &str, root: &Path, resolved: &Path, has_path
                 return Err("该历史版本文件是二进制内容，不支持作为文本读取".into());
             }
             Ok(paged_lines(
-                json!({"vcs":"p4", "operation":"file", "path":project.marker(root, resolved), "revision":args.revision.as_deref()}),
+                json!({"vcs":"p4", "operation":"file", "path":project.display_marker(resolved), "revision":args.revision.as_deref()}),
                 &text, 1, start_default(args), end_default(args), true,
             ))
         }

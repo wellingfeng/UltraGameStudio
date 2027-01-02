@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 
-type Surface = 'chat' | 'message-platforms' | 'scheduled-tasks' | 'artifacts';
+type Surface = 'chat' | 'bots' | 'message-platforms' | 'scheduled-tasks' | 'artifacts';
 const MainSurfaceContext = createContext<{ surface: Surface; setSurface: (surface: Surface) => void }>({
   surface: 'chat', setSurface: () => {},
 });
@@ -12,4 +12,3 @@ export function MainSurfaceProvider({ children, sessionKey = '' }: { children: R
   const value = useMemo(() => ({ surface, setSurface }), [surface]);
   return <MainSurfaceContext.Provider value={value}>{children}</MainSurfaceContext.Provider>;
 }
-

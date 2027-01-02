@@ -134,6 +134,10 @@ export type SettingsSlice = Pick<
   | 'setStreamSchemeId'
   | 'setFontFamilyId'
   | 'setFontSizePx'
+  | 'setStreamAsciiIntensity'
+  | 'setStreamAsciiCaret'
+  | 'setStreamTextFx'
+  | 'setExecutionStepFx'
 >;
 
 export type SettingsSliceSeeds = Pick<
@@ -336,6 +340,46 @@ export function createSettingsSlice(
       const appearance: AppearanceSettings = normalizeAppearanceSettings({
         ...get().appearance,
         fontSizePx,
+      });
+      set({ appearance });
+      settingsPersist.appearance.save(appearance);
+      applyAppearance(appearance);
+    },
+
+    setStreamAsciiIntensity: (streamAsciiIntensity) => {
+      const appearance: AppearanceSettings = normalizeAppearanceSettings({
+        ...get().appearance,
+        streamAsciiIntensity,
+      });
+      set({ appearance });
+      settingsPersist.appearance.save(appearance);
+      applyAppearance(appearance);
+    },
+
+    setStreamAsciiCaret: (streamAsciiCaret) => {
+      const appearance: AppearanceSettings = normalizeAppearanceSettings({
+        ...get().appearance,
+        streamAsciiCaret,
+      });
+      set({ appearance });
+      settingsPersist.appearance.save(appearance);
+      applyAppearance(appearance);
+    },
+
+    setStreamTextFx: (streamTextFx) => {
+      const appearance: AppearanceSettings = normalizeAppearanceSettings({
+        ...get().appearance,
+        streamTextFx,
+      });
+      set({ appearance });
+      settingsPersist.appearance.save(appearance);
+      applyAppearance(appearance);
+    },
+
+    setExecutionStepFx: (executionStepFx) => {
+      const appearance: AppearanceSettings = normalizeAppearanceSettings({
+        ...get().appearance,
+        executionStepFx,
       });
       set({ appearance });
       settingsPersist.appearance.save(appearance);

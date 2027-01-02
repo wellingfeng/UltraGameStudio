@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from 'react';
 import { RefreshCw, Sparkles } from 'lucide-react';
 import { t, type Locale } from '@/lib/i18n';
 import {
+  isTemporaryChatVisualsEnabled,
   loadTemporaryChatModels,
   loadTemporaryChatSettings,
   saveTemporaryChatSettings,
@@ -9,9 +10,11 @@ import {
   temporaryChatThinking,
   temporaryChatThinkingOptions,
   temporaryChatThinkingSource,
+  temporaryChatVisualTheme,
   type ChatModel,
   type TemporaryChatModelSelection,
   type TemporaryChatSettings as ChatSettings,
+  type TemporaryChatVisualTheme,
 } from '@/lib/temporaryChatSettings';
 import { THINKING_LEVEL_DEFAULT_ID, thinkingLevelLabelKey } from '@/lib/thinkingLevels';
 import { SelectControl } from './controls';
@@ -175,9 +178,52 @@ export default function TemporaryChatSettings({ locale }: { locale: Locale }) {
     </div>
   );
 
+  const visualsEnabled = isTemporaryChatVisualsEnabled(settings);
+  const visualTheme = temporaryChatVisualTheme(settings);
+
+  const visualSettings = (
+    <div className="space-y-4 rounded-lg border border-border-soft bg-bg-alt p-4">
+      <div className="space-y-1">
+        <h4 className="text-sm font-semibold text-fg">
+          {t(locale, 'settings.temporaryChat.visualsTitle')}
+        </h4>
+        <p className="text-xs leading-relaxed text-fg-faint">
+          {t(locale, 'settings.temporaryChat.visualsDescription')}
+        </p>
+      </div>
+      <div className="grid min-w-0 gap-3 md:grid-cols-2">
+        <div className="min-w-0 space-y-1.5">
+          <span className="text-[11px] font-semibold text-fg-dim">{t(locale, 'settings.temporaryChat.visualsMode')}</span>
+          <SelectControl
+            ariaLabel={t(locale, 'settings.temporaryChat.visualsMode')}
+            value={visualsEnabled ? 'on' : 'off'}
+            options={[
+              { id: 'on', label: t(locale, 'settings.temporaryChat.visualsOn') },
+              { id: 'off', label: t(locale, 'settings.temporaryChat.visualsOff') },
+            ]}
+            onChange={(value) => save({ ...settings, interactiveVisuals: value !== 'off' })}
+          />
+        </div>
+        <div className="min-w-0 space-y-1.5">
+          <span className="text-[11px] font-semibold text-fg-dim">{t(locale, 'settings.temporaryChat.visualTheme')}</span>
+          <SelectControl
+            ariaLabel={t(locale, 'settings.temporaryChat.visualTheme')}
+            value={visualTheme}
+            options={[
+              { id: 'paper', label: t(locale, 'settings.temporaryChat.visualThemePaper') },
+              { id: 'dark', label: t(locale, 'settings.temporaryChat.visualThemeDark') },
+            ]}
+            onChange={(value) => save({ ...settings, visualTheme: (value === 'dark' ? 'dark' : 'paper') as TemporaryChatVisualTheme })}
+          />
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <div className="space-y-4">
       {modelSettings}
+      {visualSettings}
       <div className="space-y-3 rounded-lg border border-border-soft bg-bg-alt p-4">
         <div className="space-y-1">
           <label htmlFor={replyPreferencesId} className="block text-sm font-semibold text-fg">

@@ -52,12 +52,15 @@ import {
   highlightSearchMarks,
   type SearchHighlightState,
 } from './lib/searchHighlight';
-import { Eye, FolderOpen, FolderTree } from 'lucide-react';
+import { Eye, FolderOpen, FolderTree, ImageOff } from 'lucide-react';
 import { useStore } from '@/store/useStore';
 import { t } from '@/lib/i18n';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { ensureLocalAssetScope } from '@/lib/tauri';
 import { createMarkdownChunks } from './lib/markdownChunks';
+import { detectTrailingOpenFence } from './lib/asciiStream';
+import { AsciiFrontierCluster } from './AsciiStreamWidgets';
+import { StreamTextFxOverlay } from './StreamTextFxOverlay';
 
 const imageMenuIconClass = 'shrink-0 text-fg-faint';
 
@@ -83,9 +86,14 @@ function MarkdownImage({
   const locale = useStore((s) => s.locale);
   const { open, element } = useFileActionsMenu();
   const [displaySrc, setDisplaySrc] = useState(source);
+  const [failed, setFailed] = useState(false);
   const directSource = /^(?:https?|data|blob|asset|tauri):/i.test(source);
   const fileRef = directSource ? null : parseFileRef(source, { allowSpaces: true });
   const resolvedSource = fileRef ? displayFileRefPath(fileRef, cwd) : source;
+
+  useEffect(() => {
+    setFailed(false);
+  }, [displaySrc]);
 
   // 本地图片先按文档目录解析成绝对路径，再开 asset scope 并转换 URL；
   // 否则相对路径会错误地按应用进程目录加载。无 Tauri IPC 时保留原 src。
@@ -114,8 +122,53 @@ function MarkdownImage({
       alt={alt}
       loading="lazy"
       className="ai-generated-image"
+      onError={() => setFailed(true)}
     />
   );
+  if (failed) {
+    const openFailedMenu = (event: ReactMouseEvent<HTMLSpanElement>) => {
+      const items: FileActionItem[] = [];
+      if (!directSource && onOpenFile) {
+        items.push(
+          {
+            key: 'open-containing-folder',
+            label: t(locale, 'chat.openContainingFolder'),
+            icon: <FolderTree size={13} className={imageMenuIconClass} />,
+            onSelect: () =>
+              void onOpenFile(
+                { path: resolvedSource, basename: alt || 'image' },
+                { openContainingFolder: true },
+              ),
+          },
+          {
+            key: 'reveal-in-folder',
+            label: t(locale, 'chat.reveal'),
+            icon: <FolderOpen size={13} className={imageMenuIconClass} />,
+            onSelect: () =>
+              void onOpenFile(
+                { path: resolvedSource, basename: alt || 'image' },
+                { reveal: true },
+              ),
+          },
+        );
+      }
+      if (items.length > 0) open(event, items);
+    };
+    return (
+      <>
+        <span
+          data-image-preview-failed="true"
+          className="my-2 inline-flex max-w-md flex-wrap items-center gap-2 rounded-md border border-border bg-panel-2 px-3 py-2 text-xs text-fg-dim"
+          onContextMenu={openFailedMenu}
+        >
+          <ImageOff size={14} className="shrink-0 text-fg-faint" />
+          <span>{t(locale, 'chat.imagePreviewFailed')}</span>
+          <span className="min-w-0 break-all font-mono text-[11px] text-fg-faint">{resolvedSource}</span>
+        </span>
+        {element}
+      </>
+    );
+  }
   if (!source || !onOpenFile) return image;
 
   const previewRef = createImagePreviewRef(resolvedSource, alt || undefined);
@@ -228,6 +281,7 @@ function MarkdownBlockImpl({
   text,
   citations = false,
   streaming = false,
+  liveFrontier = streaming,
   onOpenFile,
   cwd,
   searchState = null,
@@ -235,6 +289,8 @@ function MarkdownBlockImpl({
   text: string;
   citations?: boolean;
   streaming?: boolean;
+  /** True only when this markdown block is at the live trailing edge of the message. */
+  liveFrontier?: boolean;
   onOpenFile?: OpenFileFn;
   cwd?: string;
   searchState?: SearchHighlightState | null;
@@ -249,6 +305,11 @@ function MarkdownBlockImpl({
     () => derived?.source ?? rendererMarkdownSource(revision.text, revision.streaming),
         [revision.text, revision.streaming, derived],
   );
+  const openFence = useMemo(
+    () => (revision.streaming ? detectTrailingOpenFence(revision.text) : null),
+    [revision.text, revision.streaming],
+  );
+  const srcTrimmedLen = src.trimEnd().length;
   const defaultModelAnimations = useMemo(
     () => extractDefaultModelAnimations(src),
     [src],
@@ -280,6 +341,11 @@ function MarkdownBlockImpl({
     searchState,
     fileChipBudget,
     defaultModelAnimations,
+    streaming: revision.streaming,
+    liveFrontier: liveFrontier && revision.streaming,
+    openFence,
+    srcTrimmedLen,
+    rawLen: revision.text.length,
   });
   ctxRef.current = {
     references,
@@ -288,6 +354,11 @@ function MarkdownBlockImpl({
     searchState,
     fileChipBudget,
     defaultModelAnimations,
+    streaming: revision.streaming,
+    liveFrontier: liveFrontier && revision.streaming,
+    openFence,
+    srcTrimmedLen,
+    rawLen: revision.text.length,
   };
 
   const components = useMemo<Components>(() => {
@@ -473,14 +544,42 @@ function MarkdownBlockImpl({
     };
   };
 
+  const isTrailingNode = (node: unknown): boolean => {
+    const endOffset = (
+      node as { position?: { end?: { offset?: number } } } | undefined
+    )?.position?.end?.offset;
+    const len = ctxRef.current.srcTrimmedLen;
+    return endOffset != null && len > 0 && endOffset >= len - 2;
+  };
+
+  const hasBlockChild = (node: unknown): boolean => {
+    const children = (
+      node as { children?: Array<{ type?: string; tagName?: string }> } | undefined
+    )?.children;
+    if (!Array.isArray(children)) return false;
+    return children.some(
+      (c) =>
+        c.type === 'element' &&
+        (c.tagName === 'p' || c.tagName === 'ul' || c.tagName === 'ol' || c.tagName === 'pre'),
+    );
+  };
+
   return {
-    pre: ({ node }) => (
-      <CodeBlock
-        node={node as never}
-        onOpenFile={ctxRef.current.onOpenFile}
-        cwd={ctxRef.current.cwd}
-      />
-    ),
+    pre: ({ node }) => {
+      const streamingFence = Boolean(
+        ctxRef.current.streaming &&
+          ctxRef.current.openFence &&
+          isTrailingNode(node),
+      );
+      return (
+        <CodeBlock
+          node={node as never}
+          onOpenFile={ctxRef.current.onOpenFile}
+          cwd={ctxRef.current.cwd}
+          streamingFence={streamingFence}
+        />
+      );
+    },
     code: ({ className, children, ...props }) => {
       // Block code lives inside a <pre> (handled above). rehype-highlight tags
       // it with `language-*`/`hljs`; an indented or info-less fence has neither,
@@ -521,7 +620,7 @@ function MarkdownBlockImpl({
       </SmartLink>
       );
     },
-    p: ({ children }) => {
+    p: ({ node, children }) => {
       const tool = parseToolLine(plainText(children));
       if (tool) {
         return (
@@ -533,9 +632,30 @@ function MarkdownBlockImpl({
           />
         );
       }
-      return <p>{linkify(children)}</p>;
+      const isFrontier =
+        ctxRef.current.liveFrontier &&
+        !ctxRef.current.openFence &&
+        isTrailingNode(node);
+      return (
+        <p>
+          {linkify(children)}
+          {isFrontier && <AsciiFrontierCluster active />}
+        </p>
+      );
     },
-    li: ({ children }) => <li>{linkify(children)}</li>,
+    li: ({ node, children }) => {
+      const isFrontier =
+        ctxRef.current.liveFrontier &&
+        !ctxRef.current.openFence &&
+        isTrailingNode(node) &&
+        !hasBlockChild(node);
+      return (
+        <li>
+          {linkify(children)}
+          {isFrontier && <AsciiFrontierCluster active />}
+        </li>
+      );
+    },
     td: ({ children }) => <td>{linkify(children)}</td>,
     th: ({ children }) => <th>{linkify(children)}</th>,
     table: ({ children }) => (
@@ -587,6 +707,7 @@ function MarkdownBlockImpl({
         {derived ? '' : src}
       </ReactMarkdown>
   ), [src, rehypePlugins, components, onOpenFile, cwd, searchState, references,
+    revision.streaming, liveFrontier, openFence?.lang, openFence?.lineCount,
     budgetSensitive ? fileChipBudget : fileChipBudget?.expanded]);
   return <>{rendered}{revision.delayed && <span role="status" className="ai-markdown-delayed">Markdown 预览暂时停留在上次版本；生成结束或取消时会完整显示。</span>}</>;
 }
@@ -594,13 +715,17 @@ function MarkdownBlockImpl({
 const MarkdownBlock = memo(MarkdownBlockImpl);
 
 function MarkdownImpl(props: Parameters<typeof MarkdownBlockImpl>[0]) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const chunks = useRef<ReturnType<typeof createMarkdownChunks>>();
   if (!chunks.current) chunks.current = createMarkdownChunks();
   // Search uses one traversal/counter; no chunk-local memo may skip its hits.
   const parts = chunks.current(props.text, !!props.streaming && !props.searchState);
-  return <div className="ai-markdown ai-stream-markdown">
-    {parts.map((part) => <MarkdownBlock key={part.key} {...props} text={part.text}
-      streaming={props.searchState ? !!props.streaming : part.live} />)}
+  const liveStream = !!props.streaming && !props.searchState && (props.liveFrontier ?? true);
+  return <div ref={containerRef} className="ai-markdown ai-stream-markdown">
+    {parts.map((part, idx) => <MarkdownBlock key={part.key} {...props} text={part.text}
+      streaming={props.searchState ? !!props.streaming : part.live}
+      liveFrontier={(props.liveFrontier ?? !!props.streaming) && idx === parts.length - 1} />)}
+    <StreamTextFxOverlay containerRef={containerRef} text={props.text} streaming={liveStream} />
   </div>;
 }
 

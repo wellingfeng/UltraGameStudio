@@ -23,8 +23,12 @@ import type { AnimationProviderId } from '@/lib/animationGeneration';
 import type { SpeechProviderId } from '@/lib/speechGeneration';
 import type {
   AppearanceSettings,
+  ExecutionStepFxPreset,
   FontFamilyId,
+  StreamAsciiCaretStyle,
+  StreamAsciiIntensity,
   StreamSchemeId,
+  StreamTextFxPreset,
   StylePresetId,
 } from '@/lib/appearance';
 import type { Locale } from '@/lib/i18n';
@@ -303,6 +307,10 @@ export interface StoreState {
   setStreamSchemeId: (streamSchemeId: StreamSchemeId) => void;
   setFontFamilyId: (fontFamilyId: FontFamilyId) => void;
   setFontSizePx: (fontSizePx: number) => void;
+  setStreamAsciiIntensity: (intensity: StreamAsciiIntensity) => void;
+  setStreamAsciiCaret: (caret: StreamAsciiCaretStyle) => void;
+  setStreamTextFx: (fx: StreamTextFxPreset) => void;
+  setExecutionStepFx: (fx: ExecutionStepFxPreset) => void;
   selectNode: (id: string | null) => void;
   /** Drill into a composite node's subgraph (pushes onto graphPath). */
   enterComposite: (nodeId: string) => void;
@@ -328,13 +336,16 @@ export interface StoreState {
   /** Persist the Settings default run channel without rebinding the active session. */
   setDefaultRunSelection: (selection: GatewaySelection) => void;
   setGlobalRunSelection: (selection: GatewaySelection) => void;
-  setSessionRunSelection: (selection: GatewaySelection) => void;
+  setSessionRunSelection: (
+    selection: GatewaySelection,
+    target?: WorkflowSessionKey,
+  ) => void;
   /** Clear the composer model pin so it inherits the Settings-active provider. */
   clearGlobalRunSelection: () => void;
   runWorkflow: () => void;
   resumeWorkflow: () => void;
   stopWorkflow: () => void;
-  stopChat: () => void;
+  stopChat: (target?: WorkflowSessionKey) => void;
   newWorkflow: () => void;
   newSimpleWorkflow: () => void;
   newCaptainWorkflow: () => void;
@@ -491,7 +502,11 @@ export interface StoreState {
    */
   generateGddPrompt: (
     text: string,
-    options?: { finalize?: boolean },
+    options?: {
+      finalize?: boolean;
+      sessionKey?: WorkflowSessionKey;
+      baseMessages?: Message[];
+    },
   ) => void;
   /**
    * ComfyUI mode turn: ask the selected coding model to author a ComfyUI prompt
@@ -499,7 +514,10 @@ export interface StoreState {
    * renders as an embedded, expandable node graph. Wired to the
    * /comfyui-mode-start command and sticky comfyMode in AIDock.
    */
-  generateComfyPrompt: (text: string) => void;
+  generateComfyPrompt: (
+    text: string,
+    options?: { sessionKey?: WorkflowSessionKey; baseMessages?: Message[] },
+  ) => void;
   /**
    * World-model mode turn: ask the selected coding model to author an
    * interactive playable-world definition and emit it as a ```worldmodel fenced
@@ -515,18 +533,27 @@ export interface StoreState {
    * of editing the workflow blueprint. Wired to /ui-mode-start and sticky uiMode
    * in AIDock.
    */
-  generateUiPrompt: (text: string) => void;
+  generateUiPrompt: (
+    text: string,
+    options?: { sessionKey?: WorkflowSessionKey; baseMessages?: Message[] },
+  ) => void;
   /**
    * UE Blueprint mode turn: route the request through the selected coding model
    * with instructions to operate UE Blueprint assets via the editor plugin/MCP
    * when available, never UltraGameStudio workflow IRGraph.
    */
-  generateBlueprintPrompt: (text: string) => void;
+  generateBlueprintPrompt: (
+    text: string,
+    options?: { sessionKey?: WorkflowSessionKey; baseMessages?: Message[] },
+  ) => void;
   /**
    * MetaHuman MVP mode turn: route the request through the selected coding
    * model as a staged, user-confirmed local Unreal Engine MetaHuman pipeline.
    */
-  generateMetaHumanPrompt: (text: string) => void;
+  generateMetaHumanPrompt: (
+    text: string,
+    options?: { sessionKey?: WorkflowSessionKey; baseMessages?: Message[] },
+  ) => void;
   /**
    * Search the enabled online 3D model libraries (Settings > 在线模型库) for
    * the given query and render thumbnails / previews / downloads into the active
@@ -547,6 +574,7 @@ export interface StoreState {
       appAction?: Message['appAction'];
       interaction?: InteractionRequest;
       localOnly?: boolean;
+      target?: WorkflowSessionKey;
     },
   ) => string;
   /**
@@ -562,7 +590,7 @@ export interface StoreState {
     routeLabel?: string;
   }) => Promise<void>;
   /** Delete one message from the active conversation and persist the transcript. */
-  deleteMessage: (messageId: string) => void;
+  deleteMessage: (messageId: string, target?: WorkflowSessionKey) => void;
   /** Edit a simple-chat user message that is still waiting in the local queue. */
   updateQueuedChatMessage: (messageId: string, text: string) => boolean;
   /** Revise an already-sent input and answer again from that turn. */
@@ -585,13 +613,17 @@ export interface StoreState {
    * widget). Marks the message answered and unblocks the waiting run node so it
    * can continue with the user's choice/input. See core/interaction.ts.
    */
-  answerInteraction: (messageId: string, answer: InteractionAnswer) => void;
+  answerInteraction: (
+    messageId: string,
+    answer: InteractionAnswer,
+    target?: WorkflowSessionKey,
+  ) => void;
   /**
    * Skip a pending interaction without answering it (the widget's "跳过"). Marks
    * it cancelled and unblocks the waiting loop with a null answer — a node ends
    * quietly; the AI editor proceeds with what it has. See core/interaction.ts.
    */
-  dismissInteraction: (messageId: string) => void;
+  dismissInteraction: (messageId: string, target?: WorkflowSessionKey) => void;
   /**
    * Persist the widget's in-progress draft (typed text / toggled options) onto
    * the message so it survives session switches. Pass an empty object (or omit
@@ -600,8 +632,12 @@ export interface StoreState {
   setInteractionDraft: (
     messageId: string,
     draft: { values?: string[]; text?: string },
+    target?: WorkflowSessionKey,
   ) => void;
-  setComposer: (patch: Partial<ComposerSettings>) => void;
+  setComposer: (
+    patch: Partial<ComposerSettings>,
+    target?: WorkflowSessionKey,
+  ) => void;
   /**
    * If the active session was started in "worktree" mode and has not begun yet
    * (no messages), prepare an isolated working directory (git worktree or copy)
@@ -609,8 +645,11 @@ export interface StoreState {
    * web (no backend), or once the conversation has started. Resolves before the
    * caller sends the first message so the CLI runs in the isolated directory.
    */
-  ensureSessionStartupWorkspace: () => Promise<void>;
-  setComposerDraft: (text: string) => void;
+  ensureSessionStartupWorkspace: (
+    target?: WorkflowSessionKey,
+    baseMessages?: Message[],
+  ) => Promise<void>;
+  setComposerDraft: (text: string, target?: WorkflowSessionKey) => void;
   appendComposerDraft: (text: string) => void;
   setWorkspace: (path: string) => void;
   addWorkspaceFolder: (path: string) => void;
